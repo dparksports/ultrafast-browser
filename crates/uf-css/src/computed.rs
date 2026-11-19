@@ -13,6 +13,7 @@ pub enum Display {
     Block,
     Inline,
     ListItem,
+    Flex,
     None,
 }
 
@@ -49,6 +50,20 @@ pub enum WhiteSpace {
     Pre,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FlexDirection {
+    Row,
+    Column,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum JustifyContent {
+    FlexStart,
+    Center,
+    FlexEnd,
+    SpaceBetween,
+}
+
 pub type MarginSides = Sides<Option<Length>>;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +85,9 @@ pub struct ComputedStyle {
     pub height: Option<Length>,
     pub line_height: LineHeight,
     pub white_space: WhiteSpace,
+    pub flex_direction: FlexDirection,
+    pub justify_content: JustifyContent,
+    pub gap: Option<Length>,
 }
 
 fn zero_px() -> Length {
@@ -101,6 +119,9 @@ impl Default for ComputedStyle {
             height: None,
             line_height: LineHeight::Normal,
             white_space: WhiteSpace::Normal,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::FlexStart,
+            gap: None,
         }
     }
 }
@@ -138,6 +159,9 @@ struct Partial {
     height: Option<Length>,
     line_height: Option<LineHeight>,
     white_space: Option<WhiteSpace>,
+    flex_direction: Option<FlexDirection>,
+    justify_content: Option<JustifyContent>,
+    gap: Option<Length>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -338,6 +362,9 @@ fn finish(p: Partial, parent: Option<&ComputedStyle>) -> ComputedStyle {
             .white_space
             .or_else(|| parent.map(|x| x.white_space))
             .unwrap_or(def.white_space),
+        flex_direction: p.flex_direction.unwrap_or(def.flex_direction),
+        justify_content: p.justify_content.unwrap_or(def.justify_content),
+        gap: p.gap,
     }
 }
 
@@ -356,8 +383,9 @@ fn apply(p: &mut Partial, decl: &Declaration, parent: Option<&ComputedStyle>) {
                     "block" => Some(Display::Block),
                     "inline" => Some(Display::Inline),
                     "list-item" => Some(Display::ListItem),
+                    "flex" => Some(Display::Flex),
                     "none" => Some(Display::None),
-                    // table/flex/grid/... degrade to block for now
+                    // table/grid/... degrade to block for now
                     _ => Some(Display::Block),
                 },
                 Value::None => Some(Display::None),
@@ -503,6 +531,31 @@ fn apply(p: &mut Partial, decl: &Declaration, parent: Option<&ComputedStyle>) {
                     "normal" | "nowrap" => Some(WhiteSpace::Normal),
                     _ => None,
                 };
+            }
+        }
+        "flex-direction" => {
+            if let Value::Keyword(k) = v {
+                p.flex_direction = match k.as_str() {
+                    "row" => Some(FlexDirection::Row),
+                    "column" => Some(FlexDirection::Column),
+                    _ => None,
+                };
+            }
+        }
+        "justify-content" => {
+            if let Value::Keyword(k) = v {
+                p.justify_content = match k.as_str() {
+                    "flex-start" | "start" => Some(JustifyContent::FlexStart),
+                    "center" => Some(JustifyContent::Center),
+                    "flex-end" | "end" => Some(JustifyContent::FlexEnd),
+                    "space-between" => Some(JustifyContent::SpaceBetween),
+                    _ => None,
+                };
+            }
+        }
+        "gap" => {
+            if let Value::Length(l) = v {
+                p.gap = Some(*l);
             }
         }
         _ => {}

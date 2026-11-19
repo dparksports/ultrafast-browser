@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use uf_css::{
-    compute_styles, ua_stylesheet, Color, ComputedStyle, Display, FontStyle, Length, Stylesheet,
-    TextAlign, WhiteSpace,
+    compute_styles, ua_stylesheet, Color, ComputedStyle, Display, FlexDirection, FontStyle,
+    JustifyContent, Length, Stylesheet, TextAlign, WhiteSpace,
 };
 use uf_dom::{NodeId, NodeKind, NodeRef};
 use uf_text::{FontSpec, ShapedWord, TextSystem};
@@ -310,7 +310,7 @@ fn build_tree(
 
     match display {
         Display::None => unreachable!("pruned above"),
-        Display::Block | Display::ListItem | Display::Inline => {
+        Display::Block | Display::ListItem | Display::Inline | Display::Flex => {
             if display == Display::ListItem {
                 lb.marker = Some(marker_for(node));
             }
@@ -330,7 +330,8 @@ fn build_tree(
                         match cs.display {
                             Display::None => {}
                             Display::Inline
-                                if !element_has_block_child(c, ua, authors, &box_style) =>
+                                if !element_has_block_child(c, ua, authors, &box_style)
+                                    && box_style.display != Display::Flex =>
                             {
                                 append_atom(&mut cur, c, &box_style, ctx, false);
                             }
@@ -547,6 +548,119 @@ fn layout_box(b: &mut LayoutBox, containing_width: f32, x: f32, y_top: &mut f32,
     b.rect.x = bx;
     b.rect.y = by;
     b.rect.w = width;
+
+    // flex container (subset: row/column, gap, justify-content, auto-width
+    // children share free space, cross-stretch for row)
+    if b.style.display == Display::Flex {
+        let gap = b
+            .style
+            .gap
+            .map(|g| ctx.resolve_len(&g, b.style.font_size, width))
+            .unwrap_or(0.0);
+        let n = b.children.len();
+        let gaps_total = gap * n.saturating_sub(1) as f32;
+
+        if b.style.flex_direction == FlexDirection::Row {
+            // fixed vs auto child widths
+            let mut widths = Vec::with_capacity(n);
+            let mut fixed_total = 0.0f32;
+            let mut auto_count = 0usize;
+            for c in &b.children {
+                match c.style.width.as_ref() {
+                    Some(l) => {
+                        let w = ctx.resolve_len(l, c.style.font_size, width);
+                        fixed_total += w;
+                        widths.push(Some(w));
+                    }
+                    None => {
+                        widths.push(None);
+                        auto_count += 1;
+                    }
+                }
+            }
+            let free = (width - fixed_total - gaps_total).max(0.0);
+            let auto_w = if auto_count > 0 {
+                free / auto_count as f32
+            } else {
+                0.0
+            };
+            let total: f32 = widths.iter().map(|w| w.unwrap_or(auto_w)).sum::<f32>() + gaps_total;
+            let (start_x, spacing) = match b.style.justify_content {
+                JustifyContent::Center => (bx + (width - total) / 2.0, gap),
+                JustifyContent::FlexEnd => (bx + (width - total).max(0.0), gap),
+                JustifyContent::SpaceBetween => {
+                    let sp = if n > 1 { free / (n - 1) as f32 } else { 0.0 };
+                    (bx, sp)
+                }
+                JustifyContent::FlexStart => (bx, gap),
+            };
+            let mut x_cursor = start_x;
+            let mut max_h = 0.0f32;
+            for (i, child) in b.children.iter_mut().enumerate() {
+                let cw = widths[i].unwrap_or(auto_w);
+                let mut cy = by;
+                layout_box(child, cw, x_cursor, &mut cy, ctx);
+                max_h = max_h.max(cy - by);
+                x_cursor += cw + spacing;
+            }
+            // cross-stretch: equalize child heights (align-items: stretch)
+            for child in &mut b.children {
+                child.rect.h = max_h;
+            }
+            let mut inner_h = max_h;
+            if let Some(h) = &b.style.height {
+                let hh = ctx.resolve_len(h, b.style.font_size, width);
+                inner_h = inner_h.max(hh);
+            }
+            b.rect.h = inner_h;
+            *y_top += mt
+                + b.border.top
+                + b.padding.top
+                + inner_h
+                + b.padding.bottom
+                + b.border.bottom
+                + mb;
+            return;
+        }
+
+        // column: stack with gap, then vertical justify via shift
+        let mut inner_y = by;
+        for child in &mut b.children {
+            layout_box(child, width, bx, &mut inner_y, ctx);
+            inner_y += gap;
+        }
+        inner_y -= gap; // no trailing gap
+        if n > 1 && b.style.justify_content != JustifyContent::FlexStart {
+            let total = inner_y - by;
+            let container_h = b
+                .style
+                .height
+                .as_ref()
+                .map(|h| ctx.resolve_len(h, b.style.font_size, width))
+                .unwrap_or(total);
+            let free = (container_h - total).max(0.0);
+            let dy = match b.style.justify_content {
+                JustifyContent::Center => free / 2.0,
+                JustifyContent::FlexEnd => free,
+                _ => 0.0,
+            };
+            if dy > 0.0 {
+                for child in &mut b.children {
+                    shift_box(child, dy);
+                }
+                inner_y += dy;
+            }
+        }
+        let mut inner_h = inner_y - by;
+        if let Some(h) = &b.style.height {
+            let hh = ctx.resolve_len(h, b.style.font_size, width);
+            inner_h = inner_h.max(hh);
+        }
+        b.rect.h = inner_h;
+        *y_top +=
+            mt + b.border.top + b.padding.top + inner_h + b.padding.bottom + b.border.bottom + mb;
+        return;
+    }
 
     // flow content: inline segments + block children interleaved in DOM order
     if !b.flow.is_empty() {
@@ -1078,5 +1192,174 @@ mod tests {
         // 16px UA font at scale 2 -> 32px shaped words
         let word_w = p.lines[0].runs[0].width;
         assert!(word_w > 15.0, "scaled word width {word_w}");
+    }
+}
+
+/// Translate a laid-out subtree vertically by `dy` (used by column justify).
+fn shift_box(b: &mut LayoutBox, dy: f32) {
+    b.rect.y += dy;
+    for line in &mut b.all_lines {
+        line.y += dy;
+    }
+    b.lines = b.all_lines.clone();
+    for c in &mut b.children {
+        shift_box(c, dy);
+    }
+}
+
+#[cfg(test)]
+mod flex_tests {
+    use super::*;
+    use uf_dom::{append_child, append_text, Node};
+
+    fn div(style: &str, text: &str) -> NodeRef {
+        let d = Node::element("div");
+        if let NodeKind::Element(e) = &mut d.borrow_mut().kind {
+            e.set_attr("style", style);
+        }
+        append_text(&d, text);
+        d
+    }
+
+    fn lay_raw(doc_children: &[NodeRef], width: f32) -> LayoutResult {
+        let doc = Node::new(NodeKind::Document);
+        let html = Node::element("html");
+        let body = Node::element("body");
+        append_child(&doc, html.clone());
+        append_child(&html, body.clone());
+        for c in doc_children {
+            append_child(&body, c.clone());
+        }
+        let mut text = TextSystem::new();
+        layout(&doc, &[], width, 1.0, &mut text, &HashMap::new())
+    }
+
+    fn lay(children: &[NodeRef], width: f32) -> LayoutResult {
+        let flex = Node::element("div");
+        if let NodeKind::Element(e) = &mut flex.borrow_mut().kind {
+            e.set_attr("style", "display: flex; width: 100%");
+        }
+        for c in children {
+            append_child(&flex, c.clone());
+        }
+        lay_raw(&[flex], width)
+    }
+
+    fn flex_children(r: &LayoutResult) -> &[LayoutBox] {
+        let html = r.root.as_ref().unwrap();
+        let body = &html.children[0];
+        &body.children[0].children
+    }
+
+    #[test]
+    fn flex_row_places_children_side_by_side() {
+        let a = div("width: 100px; height: 30px", "a");
+        let b = div("width: 120px; height: 30px", "b");
+        let r = lay(&[a, b], 400.0);
+        let kids = flex_children(&r);
+        assert_eq!(kids.len(), 2);
+        assert_eq!(kids[0].rect.x, 8.0); // body margin
+        assert!((kids[1].rect.x - (kids[0].rect.x + 100.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn flex_gap_separates_children() {
+        let flex = Node::element("div");
+        if let NodeKind::Element(e) = &mut flex.borrow_mut().kind {
+            e.set_attr("style", "display: flex; width: 100%; gap: 20px");
+        }
+        append_child(&flex, div("width: 100px", "a"));
+        append_child(&flex, div("width: 100px", "b"));
+        let r = lay_raw(&[flex], 400.0);
+        let kids = flex_children(&r);
+        assert!((kids[1].rect.x - kids[0].rect.x - kids[0].rect.w - 20.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn flex_auto_children_share_free_space() {
+        let r = lay(&[div("", "a"), div("", "b"), div("", "c")], 400.0);
+        let kids = flex_children(&r);
+        // body content 784 -> each child 784/3
+        let w = kids[0].rect.w;
+        assert!((w - 384.0 / 3.0).abs() < 0.5, "auto width {w}");
+        assert!((kids[1].rect.x - kids[0].rect.x - w).abs() < 0.5);
+    }
+
+    #[test]
+    fn flex_justify_center() {
+        let flex = Node::element("div");
+        if let NodeKind::Element(e) = &mut flex.borrow_mut().kind {
+            e.set_attr(
+                "style",
+                "display: flex; width: 100%; justify-content: center",
+            );
+        }
+        append_child(&flex, div("width: 100px", "x"));
+        let r = lay_raw(&[flex], 400.0);
+        let kids = flex_children(&r);
+        // centered in 384: x = 8 + (384-100)/2
+        assert!(
+            (kids[0].rect.x - (8.0 + (384.0 - 100.0) / 2.0)).abs() < 0.01,
+            "center x={}",
+            kids[0].rect.x
+        );
+    }
+
+    #[test]
+    fn flex_space_between_pushes_last_to_edge() {
+        let flex = Node::element("div");
+        if let NodeKind::Element(e) = &mut flex.borrow_mut().kind {
+            e.set_attr(
+                "style",
+                "display: flex; width: 100%; justify-content: space-between",
+            );
+        }
+        append_child(&flex, div("width: 100px", "l"));
+        append_child(&flex, div("width: 100px", "r"));
+        let r = lay_raw(&[flex], 400.0);
+        let kids = flex_children(&r);
+        let right_edge = kids[1].rect.x + kids[1].rect.w;
+        assert!((right_edge - (8.0 + 384.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn flex_column_stacks_with_gap() {
+        let flex = Node::element("div");
+        if let NodeKind::Element(e) = &mut flex.borrow_mut().kind {
+            e.set_attr(
+                "style",
+                "display: flex; flex-direction: column; width: 100%; gap: 10px",
+            );
+        }
+        append_child(&flex, div("height: 40px", "a"));
+        append_child(&flex, div("height: 40px", "b"));
+        let doc = Node::new(NodeKind::Document);
+        let html = Node::element("html");
+        let body = Node::element("body");
+        append_child(&doc, html.clone());
+        append_child(&html, body.clone());
+        append_child(&body, flex);
+        let mut text = TextSystem::new();
+        let r = layout(&doc, &[], 400.0, 1.0, &mut text, &HashMap::new());
+        let html_box = r.root.as_ref().unwrap();
+        let body = &html_box.children[0];
+        let flex = &body.children[0];
+        let kids = &flex.children;
+        assert!(kids[1].rect.y >= kids[0].rect.y + kids[0].rect.h + 9.0);
+    }
+
+    #[test]
+    fn css_flex_properties_parse() {
+        let sheet = uf_css::Stylesheet::parse(
+            "div { display: flex; flex-direction: column; justify-content: center; gap: 8px; }",
+        );
+        let doc = Node::new(NodeKind::Document);
+        let el = Node::element("div");
+        append_child(&doc, el.clone());
+        let style = uf_css::compute_styles(&el, uf_css::ua_stylesheet(), &[&sheet], None);
+        assert_eq!(style.display, Display::Flex);
+        assert_eq!(style.flex_direction, FlexDirection::Column);
+        assert_eq!(style.justify_content, JustifyContent::Center);
+        assert_eq!(style.gap, Some(Length(8.0, uf_css::LengthUnit::Px)));
     }
 }
