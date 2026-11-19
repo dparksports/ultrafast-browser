@@ -212,7 +212,7 @@ pub fn layout(
         links: Vec::new(),
         images: Vec::new(),
     };
-    let built = build_tree(dom_root, None, &ua_stylesheet(), author_sheets, &mut ctx);
+    let built = build_tree(dom_root, None, ua_stylesheet(), author_sheets, &mut ctx);
     let mut box_root = match built {
         Some(b) => b,
         None => {
@@ -350,19 +350,6 @@ fn build_tree(
             flush_segment(&mut lb, &mut cur);
             Some(lb)
         }
-        Display::Inline => {
-            // standalone inline root (rare) — lay out its content as atoms
-            let box_style = lb.style.clone();
-            let mut cur: Vec<Atom> = Vec::new();
-            for c in node.borrow().children.iter() {
-                match &c.borrow().kind {
-                    NodeKind::Comment(_) | NodeKind::Doctype(_) => {}
-                    _ => append_atom(&mut cur, c, &box_style, ctx, false),
-                }
-            }
-            flush_segment(&mut lb, &mut cur);
-            Some(lb)
-        }
     }
 }
 
@@ -451,7 +438,7 @@ fn append_atom(
             }
         }
         NodeKind::Element(_) => {
-            let child_style = compute_styles(node, &ua_stylesheet(), &[], Some(style));
+            let child_style = compute_styles(node, ua_stylesheet(), &[], Some(style));
             if child_style.display == Display::None {
                 return;
             }
@@ -507,7 +494,7 @@ fn layout_box(b: &mut LayoutBox, containing_width: f32, x: f32, y_top: &mut f32,
         bottom: b.style.border_width.bottom * ctx.scale,
         left: b.style.border_width.left * ctx.scale,
     };
-    let margin_res = |l: &Option<Length>| l.as_ref().map(|l| res(l));
+    let margin_res = |l: &Option<Length>| l.as_ref().map(&res);
     let mt = margin_res(&b.style.margin.top).unwrap_or(0.0);
     let mb = margin_res(&b.style.margin.bottom).unwrap_or(0.0);
     let ml_resolved = margin_res(&b.style.margin.left);
@@ -994,7 +981,7 @@ mod tests {
         let r = lay(&doc, 800.0, &mut text);
         let body = &r.root.unwrap().children[0];
         let p = &body.children[0];
-        assert!(p.lines.len() >= 1);
+        assert!(!p.lines.is_empty());
         let line = &p.lines[0];
         assert!(line.runs.len() >= 2, "expected words from both spans");
     }

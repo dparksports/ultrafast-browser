@@ -134,31 +134,18 @@ impl TextSystem {
                 patches.push(GlyphPatch {
                     x,
                     y,
-                    w: w as u32,
-                    h: h as u32,
+                    w,
+                    h,
                     color: [color.r(), color.g(), color.b(), color.a()],
                 });
             },
         );
 
         // measure: first layout run gives baseline + line width
-        let mut baseline_y = metrics.line_height * 0.75;
-        let mut width = 0.0f32;
-        let mut found = false;
-        let mut line_height = metrics.line_height;
-        for run in buffer.layout_runs() {
-            baseline_y = run.line_y;
-            line_height = run.line_height;
-            width = run.line_w;
-            found = true;
-            break;
-        }
-        if !found {
-            return None;
-        }
-        // zero-width invisible runs (pure spaces) still have advance via glyphs;
-        // if line_w reads 0 but we shaped something, fall back below.
-        let _ = width;
+        let run = buffer.layout_runs().next()?;
+        let baseline_y = run.line_y;
+        let line_height = run.line_height;
+        let width = run.line_w;
         Some(ShapedWord {
             patches,
             width,
