@@ -2,7 +2,9 @@
 //! rasterization via swash). Words are shaped once and cached — layout packs
 //! cached shaped words into lines, rendering blends glyph bitmaps.
 
-use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight};
+use cosmic_text::{
+    Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight,
+};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -124,15 +126,20 @@ impl TextSystem {
         buffer.shape_until_scroll(&mut font_system, true);
 
         let mut patches = Vec::new();
-        buffer.draw(&mut font_system, &mut self.swash.borrow_mut(), Color::rgb(0, 0, 0), |x, y, w, h, color| {
-            patches.push(GlyphPatch {
-                x,
-                y,
-                w: w as u32,
-                h: h as u32,
-                color: [color.r(), color.g(), color.b(), color.a()],
-            });
-        });
+        buffer.draw(
+            &mut font_system,
+            &mut self.swash.borrow_mut(),
+            Color::rgb(0, 0, 0),
+            |x, y, w, h, color| {
+                patches.push(GlyphPatch {
+                    x,
+                    y,
+                    w: w as u32,
+                    h: h as u32,
+                    color: [color.r(), color.g(), color.b(), color.a()],
+                });
+            },
+        );
 
         // measure: first layout run gives baseline + line width
         let mut baseline_y = metrics.line_height * 0.75;
@@ -251,8 +258,18 @@ mod tests {
         if !has_fonts(&mut ts) {
             return;
         }
-        let regular = FontSpec { size_px: 16.0, weight: 400, italic: false, family: FamilyKind::Sans };
-        let bold = FontSpec { size_px: 16.0, weight: 700, italic: false, family: FamilyKind::Sans };
+        let regular = FontSpec {
+            size_px: 16.0,
+            weight: 400,
+            italic: false,
+            family: FamilyKind::Sans,
+        };
+        let bold = FontSpec {
+            size_px: 16.0,
+            weight: 700,
+            italic: false,
+            family: FamilyKind::Sans,
+        };
         let w1 = ts.shape_word("M", &regular);
         let w2 = ts.shape_word("M", &bold);
         // widths may differ per family availability; just ensure both shape

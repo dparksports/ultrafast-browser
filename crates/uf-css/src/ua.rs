@@ -6,6 +6,8 @@ use std::sync::OnceLock;
 pub const UA_CSS: &str = r#"
 html { display: block; }
 body { display: block; margin: 8px; }
+div, main, section, article, aside, nav, header, footer, details, summary,
+hgroup, dialog, search { display: block; }
 head, title, meta, link, script, style, template, base, noscript { display: none; }
 
 p { display: block; margin: 1em 0; }
