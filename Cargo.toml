@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/dparksports/ultrafast-browser"
+
+[workspace.dependencies]
+# internal crates
+uf-dom = { path = "crates/uf-dom" }
+uf-html = { path = "crates/uf-html" }
+uf-css = { path = "crates/uf-css" }
+uf-text = { path = "crates/uf-text" }
+uf-layout = { path = "crates/uf-layout" }
+uf-render = { path = "crates/uf-render" }
+uf-net = { path = "crates/uf-net" }
+uf-js = { path = "crates/uf-js" }
+
+# external
+url = "2"
+encoding_rs = "0.8"
+image = "0.25"
+tiny-skia = "0.11"
+cosmic-text = "0.12"
+softbuffer = "0.4"
+winit = "0.30"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

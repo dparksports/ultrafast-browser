@@ -1,0 +1,14 @@
+[package]
+name = "uf-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+uf-dom = { workspace = true }
+uf-css = { workspace = true }
+uf-text = { workspace = true }
+uf-layout = { workspace = true }
+tiny-skia = { workspace = true }
+image = { workspace = true }

@@ -1,0 +1,23 @@
+[package]
+name = "ultrafast"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+uf-dom = { workspace = true }
+uf-html = { workspace = true }
+uf-css = { workspace = true }
+uf-text = { workspace = true }
+uf-layout = { workspace = true }
+uf-render = { workspace = true }
+uf-net = { workspace = true }
+uf-js = { workspace = true }
+winit = { workspace = true }
+softbuffer = { workspace = true }
+url = { workspace = true }
+
+[[bin]]
+name = "ultrafast"
+path = "src/main.rs"

@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Local CI — mirrors .github/workflows/ci.yml
+set -euo pipefail
+export PATH="$HOME/.cargo/bin:$PATH"
+# ring (rustls TLS) needs a C compiler on the windows-gnu toolchain.
+[ -d "$HOME/tools/mingw64/bin" ] && export PATH="$HOME/tools/mingw64/bin:$PATH"
+# Windows schannel can fail TLS revocation checks behind proxies; relax for cargo downloads.
+export CARGO_HTTP_CHECK_REVOKE=false
+
+echo "[ci] cargo fmt --check"
+cargo fmt --all --check
+
+echo "[ci] cargo clippy -D warnings"
+cargo clippy --workspace --all-targets -- -D warnings
+
+echo "[ci] cargo test (windowless crates)"
+cargo test --workspace --exclude ultrafast
+
+echo "[ci] cargo build"
+cargo build --workspace
+
+echo "[ci] OK"
