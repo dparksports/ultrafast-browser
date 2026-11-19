@@ -462,6 +462,14 @@ impl ApplicationHandler<ShellEvent> for App {
             event_loop.set_control_flow(ControlFlow::WaitUntil(next));
         }
         // screenshot mode: fire capture once the doc (and best-effort images) settled
+        if self.browser.borrow().just_ingested && !self.doc_loaded {
+            self.doc_loaded = true;
+            self.browser.borrow_mut().just_ingested = false;
+            // grace period for late images and timers
+            self.capture_wait = Some(
+                std::time::Instant::now() + std::time::Duration::from_millis(1200),
+            );
+        }
         if self.screenshot.is_some() && self.doc_loaded && !self.capture_now {
             let settled = self.browser.borrow().pending_images.is_empty();
             let expired = self

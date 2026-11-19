@@ -40,7 +40,7 @@ a { color: #4338ca; }
 <h1>ultrafast</h1>
 <p>A from-scratch HTML/CSS/JS engine in Rust. No Chromium, no WebView2 &mdash;
 the tokenizer, cascade engine, layout, rasterizer and JS interpreter are all
-hand-built in this ~20&nbsp;MB binary.</p>
+hand-built in this ~7~20&nbsp;MB binarynbsp;MB binary.</p>
 <div class="card">
 <strong>Milestones shipped:</strong>
 <ul>
@@ -84,6 +84,8 @@ pub struct Browser {
     pub status: String,
     pub loading: bool,
     pub pending_images: Vec<String>,
+    /// set at the end of every ingest_document (sync or event-driven)
+    pub just_ingested: bool,
     /// queued navigation requested from JS (applied after script returns)
     /// queued navigation requested from JS (M4; wired next milestone)
     #[allow(dead_code)]
@@ -166,6 +168,7 @@ impl Browser {
             status: String::from("ready"),
             loading: false,
             pending_images: Vec::new(),
+            just_ingested: false,
             js_navigate: None,
             document_bg: PAGE_BG,
         }
@@ -335,6 +338,7 @@ impl Browser {
             format!("{} — HTTP {}", final_url, status)
         };
         self.fetch_pending_images();
+        self.just_ingested = true;
     }
 
     fn fetch_pending_images(&mut self) {

@@ -44,7 +44,7 @@ Same pipeline runs in GitHub Actions on every push (Windows + Ubuntu).
 | M2 | CSS cascade, selectors, UA sheet | ✅ |
 | M3 | Shaped text (cosmic-text), inline layout, images | ✅ |
 | M4 | JS interpreter + DOM bindings + events | ✅ |
-| M5 | Flexbox subset | 🚧 |
+| M5 | Flexbox subset (row/column, gap, justify-content) | ✅ subset |
 
 ## Known limits (by design)
 
