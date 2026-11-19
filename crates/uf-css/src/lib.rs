@@ -1,15 +1,20 @@
-//! CSS tokenizer, parser, selectors, cascade.
+//! CSS engine: tokenizer/parser, selectors, cascade, UA stylesheet.
 
-/// Placeholder UA stylesheet (real sheet lands with the cascade engine).
-pub fn default_stylesheet_text() -> &'static str {
-    ""
-}
+pub mod computed;
+pub mod parser;
+pub mod ua;
+pub mod values;
+
+pub use computed::{
+    compute_styles, ComputedStyle, Display, FamilyKind, FontStyle, LineHeight, TextAlign,
+    WhiteSpace,
+};
+pub use parser::{
+    parse_declarations, parse_selector, parse_value, Combinator, Compound, Declaration, Rule,
+    Selector, Specificity, Stylesheet,
+};
+pub use ua::{ua_stylesheet, UA_CSS};
+pub use values::{parse_color, Color, Length, LengthUnit, Sides, Value};
 
 #[cfg(test)]
-mod smoke {
-    #[test]
-    fn uses_dom() {
-        let el = uf_dom::Node::element("div");
-        assert_eq!(uf_dom::tag_name(&el), "div");
-    }
-}
+mod tests;
