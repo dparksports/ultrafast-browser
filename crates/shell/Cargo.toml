@@ -14,9 +14,11 @@ uf-layout = { workspace = true }
 uf-render = { workspace = true }
 uf-net = { workspace = true }
 uf-js = { workspace = true }
+url = { workspace = true }
+tiny-skia = { workspace = true }
+reqwest = { workspace = true }
 winit = { workspace = true }
 softbuffer = { workspace = true }
-url = { workspace = true }
 
 [[bin]]
 name = "ultrafast"

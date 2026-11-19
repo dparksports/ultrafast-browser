@@ -393,6 +393,13 @@ fn flush_segment(lb: &mut LayoutBox, cur: &mut Vec<Atom>) {
     }
 }
 
+// Push a space atom, collapsing consecutive spaces.
+fn push_space(atoms: &mut Vec<Atom>, spec: &FontSpec) {
+    if !matches!(atoms.last(), Some(Atom::Space(_))) {
+        atoms.push(Atom::Space(spec.clone()));
+    }
+}
+
 /// Depth-first collection of inline atoms (words/images/breaks/spaces).
 fn append_atom(
     atoms: &mut Vec<Atom>,
@@ -422,7 +429,15 @@ fn append_atom(
                 }
                 return;
             }
-            for raw in text.split_ascii_whitespace() {
+            // space before the node if it starts with whitespace
+            if !atoms.is_empty() && text.starts_with(|c: char| c.is_ascii_whitespace()) {
+                push_space(atoms, &spec);
+            }
+            // words separated by single spaces
+            for (i, raw) in text.split_ascii_whitespace().enumerate() {
+                if i > 0 {
+                    push_space(atoms, &spec);
+                }
                 atoms.push(Atom::Word(
                     ctx.text.shape_word(raw, &spec),
                     style.color,
@@ -430,11 +445,9 @@ fn append_atom(
                     node.borrow().id,
                 ));
             }
-            if !atoms.is_empty()
-                && (text.starts_with(|c: char| c.is_ascii_whitespace())
-                    || text.ends_with(|c: char| c.is_ascii_whitespace()))
-            {
-                atoms.push(Atom::Space(spec));
+            // trailing space flows into the next node
+            if !atoms.is_empty() && text.ends_with(|c: char| c.is_ascii_whitespace()) {
+                push_space(atoms, &spec);
             }
         }
         NodeKind::Element(_) => {

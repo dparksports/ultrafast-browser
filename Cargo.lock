@@ -3178,7 +3178,9 @@ dependencies = [
 name = "ultrafast"
 version = "0.1.0"
 dependencies = [
+ "reqwest",
  "softbuffer",
+ "tiny-skia",
  "uf-css",
  "uf-dom",
  "uf-html",

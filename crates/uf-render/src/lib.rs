@@ -158,13 +158,7 @@ fn paint_box(
         let y0 = baseline - shaped.baseline_y - scroll_y;
         if visible(y0, shaped.line_height, view_h) {
             for patch in &shaped.patches {
-                blend_patch(
-                    pixmap,
-                    mx + patch.x as f32,
-                    y0 + patch.y as f32,
-                    patch,
-                    b.style.color,
-                );
+                blend_patch(pixmap, mx, y0, patch, b.style.color);
             }
         }
     }
@@ -202,13 +196,8 @@ fn paint_line(
                 // align run baseline to line baseline
                 let run_top = line_y + line.baseline - shaped.baseline_y;
                 for patch in &shaped.patches {
-                    blend_patch(
-                        pixmap,
-                        run.x + patch.x as f32,
-                        run_top + patch.y as f32,
-                        patch,
-                        *color,
-                    );
+                    // blend_patch adds patch.x/y internally
+                    blend_patch(pixmap, run.x, run_top, patch, *color);
                 }
                 if *underline {
                     let uy = line_y + line.baseline + 1.5;
@@ -382,6 +371,30 @@ pub fn hit_link(
 }
 
 pub use uf_layout::Rect as PaintRect;
+
+/// Copy `src` onto `dst` at (x, y), clipped. Both are premultiplied RGBA8.
+pub fn blit_pixmap(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
+    let (dw, dh) = (dst.width() as i32, dst.height() as i32);
+    let (sw, sh) = (src.width() as i32, src.height() as i32);
+    let sdata = src.data();
+    let ddata = dst.data_mut();
+    for row in 0..sh {
+        let dy = y + row;
+        if dy < 0 || dy >= dh {
+            continue;
+        }
+        for col in 0..sw {
+            let dx = x + col;
+            if dx < 0 || dx >= dw {
+                continue;
+            }
+            let sidx = ((row * sw + col) * 4) as usize;
+            let didx = ((dy * dw + dx) * 4) as usize;
+            // opaque copy (page renders with its own solid background)
+            ddata[didx..didx + 4].copy_from_slice(&sdata[sidx..sidx + 4]);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
