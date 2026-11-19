@@ -28,19 +28,47 @@ pub enum LengthUnit {
     Em,
     Rem,
     Percent,
+    Vh,
+    Vw,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Length(pub f32, pub LengthUnit);
 
+/// Full resolution context (viewport-aware units need it).
+pub struct ResolveCtx {
+    pub parent_font: f32,
+    pub root_font: f32,
+    pub container_width: f32,
+    /// CSS-pixel viewport (width, height)
+    pub viewport: (f32, f32),
+}
+
 impl Length {
     /// Resolve against `parent_font_size` / `root_font_size` / `container_width`.
+    /// Viewport units resolve to 0 here — use `resolve_in` when the viewport
+    /// is known (layout time).
     pub fn resolve(&self, parent_font: f32, root_font: f32, container_width: f32) -> f32 {
         match self.1 {
+            LengthUnit::Vh | LengthUnit::Vw => 0.0,
+            _ => self.resolve_in(&ResolveCtx {
+                parent_font,
+                root_font,
+                container_width,
+                viewport: (0.0, 0.0),
+            }),
+        }
+    }
+
+    /// Resolve with a full context.
+    pub fn resolve_in(&self, c: &ResolveCtx) -> f32 {
+        match self.1 {
             LengthUnit::Px => self.0,
-            LengthUnit::Em => self.0 * parent_font,
-            LengthUnit::Rem => self.0 * root_font,
-            LengthUnit::Percent => self.0 / 100.0 * container_width,
+            LengthUnit::Em => self.0 * c.parent_font,
+            LengthUnit::Rem => self.0 * c.root_font,
+            LengthUnit::Percent => self.0 / 100.0 * c.container_width,
+            LengthUnit::Vh => self.0 / 100.0 * c.viewport.1,
+            LengthUnit::Vw => self.0 / 100.0 * c.viewport.0,
         }
     }
 }

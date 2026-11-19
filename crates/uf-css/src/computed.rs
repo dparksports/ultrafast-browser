@@ -51,6 +51,14 @@ pub enum WhiteSpace {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TextTransform {
+    None,
+    Uppercase,
+    Lowercase,
+    Capitalize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FlexDirection {
     Row,
     Column,
@@ -82,8 +90,11 @@ pub struct ComputedStyle {
     pub border_width: Sides<f32>,
     pub border_color: Color,
     pub width: Option<Length>,
+    pub max_width: Option<Length>,
+    pub min_width: Option<Length>,
     pub height: Option<Length>,
     pub line_height: LineHeight,
+    pub text_transform: TextTransform,
     pub white_space: WhiteSpace,
     pub flex_direction: FlexDirection,
     pub justify_content: JustifyContent,
@@ -116,8 +127,11 @@ impl Default for ComputedStyle {
             border_width: Sides::uniform(0.0),
             border_color: Color::BLACK,
             width: None,
+            max_width: None,
+            min_width: None,
             height: None,
             line_height: LineHeight::Normal,
+            text_transform: TextTransform::None,
             white_space: WhiteSpace::Normal,
             flex_direction: FlexDirection::Row,
             justify_content: JustifyContent::FlexStart,
@@ -136,7 +150,10 @@ impl ComputedStyle {
 
     /// True when left+right margins are both `auto` (centering request).
     pub fn margins_auto_center(&self) -> bool {
-        self.width.is_some() && self.margin.left.is_none() && self.margin.right.is_none()
+        // `width` OR a clamping `max-width` + auto side margins = centering request
+        (self.width.is_some() || self.max_width.is_some())
+            && self.margin.left.is_none()
+            && self.margin.right.is_none()
     }
 }
 
@@ -156,9 +173,12 @@ struct Partial {
     border_width: Option<Sides<f32>>,
     border_color: Option<Color>,
     width: Option<Length>,
+    max_width: Option<Length>,
+    min_width: Option<Length>,
     height: Option<Length>,
     line_height: Option<LineHeight>,
     white_space: Option<WhiteSpace>,
+    text_transform: Option<TextTransform>,
     flex_direction: Option<FlexDirection>,
     justify_content: Option<JustifyContent>,
     gap: Option<Length>,
@@ -353,6 +373,8 @@ fn finish(p: Partial, parent: Option<&ComputedStyle>) -> ComputedStyle {
         border_width: p.border_width.unwrap_or(def.border_width),
         border_color: p.border_color.unwrap_or(def.border_color),
         width: p.width,
+        max_width: p.max_width,
+        min_width: p.min_width,
         height: p.height,
         line_height: p
             .line_height
@@ -362,6 +384,10 @@ fn finish(p: Partial, parent: Option<&ComputedStyle>) -> ComputedStyle {
             .white_space
             .or_else(|| parent.map(|x| x.white_space))
             .unwrap_or(def.white_space),
+        text_transform: p
+            .text_transform
+            .or_else(|| parent.map(|x| x.text_transform))
+            .unwrap_or(def.text_transform),
         flex_direction: p.flex_direction.unwrap_or(def.flex_direction),
         justify_content: p.justify_content.unwrap_or(def.justify_content),
         gap: p.gap,
@@ -513,6 +539,27 @@ fn apply(p: &mut Partial, decl: &Declaration, parent: Option<&ComputedStyle>) {
             Value::Auto | Value::None => p.width = None,
             _ => {}
         },
+        "max-width" => match v {
+            Value::Length(l) => p.max_width = Some(*l),
+            Value::None => p.max_width = None,
+            _ => {}
+        },
+        "min-width" => match v {
+            Value::Length(l) => p.min_width = Some(*l),
+            Value::None => p.min_width = None,
+            _ => {}
+        },
+        "text-transform" => {
+            if let Value::Keyword(k) = v {
+                p.text_transform = match k.as_str() {
+                    "uppercase" => Some(TextTransform::Uppercase),
+                    "lowercase" => Some(TextTransform::Lowercase),
+                    "capitalize" => Some(TextTransform::Capitalize),
+                    "none" => Some(TextTransform::None),
+                    _ => None,
+                };
+            }
+        }
         "height" => match v {
             Value::Length(l) => p.height = Some(*l),
             Value::Auto | Value::None => p.height = None,
@@ -574,6 +621,7 @@ fn margin_sides_from(v: &Value) -> Option<MarginSides> {
     let conv = |x: Value| -> Option<Option<Length>> {
         match x {
             Value::Length(l) => Some(Some(l)),
+            Value::Number(0.0) => Some(Some(zero_px())), // unitless 0
             Value::Auto | Value::None => Some(None),
             _ => None,
         }
@@ -598,6 +646,7 @@ fn length_sides_from(v: &Value) -> Option<Sides<Length>> {
     let conv = |x: Value| -> Option<Length> {
         match x {
             Value::Length(l) => Some(l),
+            Value::Number(0.0) => Some(zero_px()),
             Value::Auto | Value::None => Some(zero_px()),
             _ => None,
         }

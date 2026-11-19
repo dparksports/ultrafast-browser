@@ -479,11 +479,13 @@ pub fn parse_value(text: &str) -> Option<Value> {
     if let Some(c) = parse_color(text) {
         return Some(Value::Color(c));
     }
-    if let Some(v) = parse_length(text) {
-        return Some(Value::Length(v));
-    }
+    // unitless numbers are Number (line-height multipliers etc.);
+    // CSS lengths require units
     if let Ok(n) = text.parse::<f32>() {
         return Some(Value::Number(n));
+    }
+    if let Some(v) = parse_length(text) {
+        return Some(Value::Length(v));
     }
     // url(...)
     if lower.starts_with("url(") {
@@ -509,6 +511,10 @@ pub fn parse_length(text: &str) -> Option<Length> {
         (x.parse().ok(), LengthUnit::Em)
     } else if let Some(x) = t.strip_suffix("rem") {
         (x.parse().ok(), LengthUnit::Rem)
+    } else if let Some(x) = t.strip_suffix("vh") {
+        (x.parse().ok(), LengthUnit::Vh)
+    } else if let Some(x) = t.strip_suffix("vw") {
+        (x.parse().ok(), LengthUnit::Vw)
     } else if let Some(x) = t.strip_suffix("pt") {
         (x.parse::<f32>().ok().map(|v| v * 4.0 / 3.0), LengthUnit::Px)
     } else if t.ends_with(|c: char| c.is_ascii_digit() || c == '.') {

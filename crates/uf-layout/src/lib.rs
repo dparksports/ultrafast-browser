@@ -165,6 +165,8 @@ pub struct LayoutResult {
 struct Ctx<'a> {
     scale: f32,
     root_font_px: f32,
+    // CSS-pixel viewport (for vh/vw)
+    viewport: (f32, f32),
     text: &'a mut TextSystem,
     image_dims: &'a HashMap<String, (u32, u32)>,
     /// text-node-id / img-id -> href, precomputed from the DOM
@@ -188,7 +190,12 @@ impl Ctx<'_> {
     }
 
     fn resolve_len(&self, l: &Length, parent_font: f32, container_w: f32) -> f32 {
-        l.resolve(parent_font, self.root_font_px, container_w) * self.scale
+        l.resolve_in(&uf_css::ResolveCtx {
+            parent_font,
+            root_font: self.root_font_px,
+            container_width: container_w,
+            viewport: self.viewport,
+        }) * self.scale
     }
 }
 
@@ -197,6 +204,7 @@ pub fn layout(
     dom_root: &NodeRef,
     author_sheets: &[&Stylesheet],
     viewport_width: f32,
+    viewport_height: f32,
     scale: f32,
     text: &mut TextSystem,
     image_dims: &HashMap<String, (u32, u32)>,
@@ -206,6 +214,7 @@ pub fn layout(
     let mut ctx = Ctx {
         scale,
         root_font_px,
+        viewport: (viewport_width / scale, viewport_height / scale),
         text,
         image_dims,
         hrefs: &hrefs,
@@ -373,6 +382,7 @@ fn marker_for(node: &NodeRef) -> String {
     let parent = node.borrow().parent.as_ref().and_then(|w| w.upgrade());
     if let Some(p) = parent {
         if uf_dom::tag_name(&p) == "ol" {
+            let start = uf_dom::int_attr(&p, "start").unwrap_or(1);
             let n = uf_dom::child_elements(&p)
                 .iter()
                 .position(|c| {
@@ -380,7 +390,7 @@ fn marker_for(node: &NodeRef) -> String {
                     c.borrow().id == pid
                 })
                 .unwrap_or(0);
-            return format!("{}.", n + 1);
+            return format!("{}.", start + n as i64);
         }
     }
     "\u{2022}".to_string()
@@ -435,12 +445,27 @@ fn append_atom(
                 push_space(atoms, &spec);
             }
             // words separated by single spaces
+            // text-transform applies at shaping time
+            let transform_word = |w: &str| -> String {
+                match style.text_transform {
+                    uf_css::TextTransform::None => w.to_string(),
+                    uf_css::TextTransform::Uppercase => w.to_uppercase(),
+                    uf_css::TextTransform::Lowercase => w.to_lowercase(),
+                    uf_css::TextTransform::Capitalize => {
+                        let mut c = w.chars();
+                        match c.next() {
+                            Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                            None => String::new(),
+                        }
+                    }
+                }
+            };
             for (i, raw) in text.split_ascii_whitespace().enumerate() {
                 if i > 0 {
                     push_space(atoms, &spec);
                 }
                 atoms.push(Atom::Word(
-                    ctx.text.shape_word(raw, &spec),
+                    ctx.text.shape_word(&transform_word(raw), &spec),
                     style.color,
                     style.underline,
                     node.borrow().id,
@@ -525,6 +550,14 @@ fn layout_box(b: &mut LayoutBox, containing_width: f32, x: f32, y_top: &mut f32,
             - b.border.right,
     );
     width = width.max(0.0);
+
+    // clamp to min/max-width (max-width + auto margins centers too)
+    if let Some(mw) = &b.style.max_width {
+        width = width.min(ctx.resolve_len(mw, b.style.font_size, containing_width));
+    }
+    if let Some(mw) = &b.style.min_width {
+        width = width.max(ctx.resolve_len(mw, b.style.font_size, containing_width));
+    }
 
     let mut ml = ml_resolved.unwrap_or(0.0);
     let mut mr = mr_resolved.unwrap_or(0.0);
@@ -763,6 +796,12 @@ fn build_lines(
     style: &ComputedStyle,
     ctx: &mut Ctx,
 ) -> (Vec<LineBox>, f32) {
+    // author line-height: minimum line-box height (Number × font, or Length)
+    let lh_min = match &style.line_height {
+        uf_css::LineHeight::Normal => 0.0,
+        uf_css::LineHeight::Number(n) => *n * style.font_size * ctx.scale,
+        uf_css::LineHeight::Length(l) => ctx.resolve_len(l, style.font_size, line_width),
+    };
     struct Pending {
         runs: Vec<PositionedRun>,
         cur_x: f32,
@@ -818,7 +857,7 @@ fn build_lines(
                 if !fits {
                     flush!();
                 }
-                pending.max_h = pending.max_h.max(shaped.line_height);
+                pending.max_h = pending.max_h.max(shaped.line_height).max(lh_min);
                 pending.baseline = pending.baseline.max(shaped.baseline_y);
                 pending.runs.push(PositionedRun {
                     x: x_start + pending.cur_x,
@@ -889,7 +928,7 @@ mod tests {
     }
 
     fn lay(doc: &NodeRef, width: f32, text: &mut TextSystem) -> LayoutResult {
-        layout(doc, &[], width, 1.0, text, &HashMap::new())
+        layout(doc, &[], width, 600.0, 1.0, text, &HashMap::new())
     }
 
     #[test]
@@ -1186,10 +1225,9 @@ mod tests {
     fn scale_factor_applies() {
         let doc = doc_with(&[p_with_text("hello world hello world hello world")]);
         let mut text = make_text();
-        let r = layout(&doc, &[], 1600.0, 2.0, &mut text, &HashMap::new());
+        let r = layout(&doc, &[], 1600.0, 900.0, 2.0, &mut text, &HashMap::new());
         let body = &r.root.unwrap().children[0];
         let p = &body.children[0];
-        // 16px UA font at scale 2 -> 32px shaped words
         let word_w = p.lines[0].runs[0].width;
         assert!(word_w > 15.0, "scaled word width {word_w}");
     }
@@ -1231,7 +1269,7 @@ mod flex_tests {
             append_child(&body, c.clone());
         }
         let mut text = TextSystem::new();
-        layout(&doc, &[], width, 1.0, &mut text, &HashMap::new())
+        layout(&doc, &[], width, 600.0, 1.0, &mut text, &HashMap::new())
     }
 
     fn lay(children: &[NodeRef], width: f32) -> LayoutResult {
@@ -1334,13 +1372,13 @@ mod flex_tests {
         append_child(&flex, div("height: 40px", "a"));
         append_child(&flex, div("height: 40px", "b"));
         let doc = Node::new(NodeKind::Document);
-        let html = Node::element("html");
         let body = Node::element("body");
+        let html = Node::element("html");
         append_child(&doc, html.clone());
         append_child(&html, body.clone());
         append_child(&body, flex);
         let mut text = TextSystem::new();
-        let r = layout(&doc, &[], 400.0, 1.0, &mut text, &HashMap::new());
+        let r = layout(&doc, &[], 400.0, 600.0, 1.0, &mut text, &HashMap::new());
         let html_box = r.root.as_ref().unwrap();
         let body = &html_box.children[0];
         let flex = &body.children[0];
@@ -1361,5 +1399,159 @@ mod flex_tests {
         assert_eq!(style.flex_direction, FlexDirection::Column);
         assert_eq!(style.justify_content, JustifyContent::Center);
         assert_eq!(style.gap, Some(Length(8.0, uf_css::LengthUnit::Px)));
+    }
+}
+
+#[cfg(test)]
+mod iter1_tests {
+    use super::*;
+    use uf_dom::{append_child, append_text, Node};
+
+    fn make_text() -> TextSystem {
+        TextSystem::new()
+    }
+
+    fn doc_with(children: &[NodeRef]) -> NodeRef {
+        let doc = Node::new(NodeKind::Document);
+        let html = Node::element("html");
+        let body = Node::element("body");
+        append_child(&doc, html.clone());
+        append_child(&html, body.clone());
+        for c in children {
+            append_child(&body, c.clone());
+        }
+        doc
+    }
+
+    fn lay(doc: &NodeRef, w: f32, h: f32, text: &mut TextSystem) -> LayoutResult {
+        layout(doc, &[], w, h, 1.0, text, &HashMap::new())
+    }
+
+    #[test]
+    fn max_width_clamps_auto_width() {
+        let d = Node::element("div");
+        if let NodeKind::Element(e) = &mut d.borrow_mut().kind {
+            e.set_attr("style", "max-width: 300px");
+        }
+        append_text(&d, "auto width child");
+        let doc = doc_with(&[d]);
+        let mut text = make_text();
+        let r = lay(&doc, 800.0, 600.0, &mut text);
+        let body = &r.root.unwrap().children[0];
+        let d = &body.children[0];
+        assert_eq!(d.rect.w, 300.0);
+    }
+
+    #[test]
+    fn max_width_with_auto_margins_centers() {
+        let d = Node::element("div");
+        if let NodeKind::Element(e) = &mut d.borrow_mut().kind {
+            e.set_attr("style", "max-width: 300px; margin: 0 auto");
+        }
+        append_text(&d, "centered");
+        let doc = doc_with(&[d]);
+        let mut text = make_text();
+        let r = lay(&doc, 800.0, 600.0, &mut text);
+        let body = &r.root.unwrap().children[0];
+        let d = &body.children[0];
+        assert_eq!(d.rect.w, 300.0);
+        // centered in 784 body content: x = 8 + (784-300)/2
+        assert!((d.rect.x - (8.0 + 242.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn vh_padding_resolves_against_viewport() {
+        let d = Node::element("div");
+        if let NodeKind::Element(e) = &mut d.borrow_mut().kind {
+            e.set_attr("style", "padding-top: 25vh");
+        }
+        append_text(&d, "x");
+        let doc = doc_with(&[d]);
+        let mut text = make_text();
+        // 25% of 600 = 150
+        let r = lay(&doc, 800.0, 600.0, &mut text);
+        let body = &r.root.unwrap().children[0];
+        let d = &body.children[0];
+        assert_eq!(d.padding.top, 150.0);
+    }
+
+    #[test]
+    fn line_height_number_grows_lines() {
+        let p = Node::element("p");
+        if let NodeKind::Element(e) = &mut p.borrow_mut().kind {
+            e.set_attr("style", "line-height: 2");
+        }
+        append_text(&p, "one two three");
+        let doc = doc_with(&[p]);
+        let mut text = make_text();
+        let r = lay(&doc, 800.0, 600.0, &mut text);
+        let body = &r.root.unwrap().children[0];
+        let p = &body.children[0];
+        assert!(
+            matches!(p.style.line_height, uf_css::LineHeight::Number(n) if (n - 2.0).abs() < 0.01),
+            "computed lh = {:?}",
+            p.style.line_height
+        );
+        // 2 * 16px = 32px line boxes
+        assert!(
+            p.lines[0].height >= 31.0,
+            "line height {}",
+            p.lines[0].height
+        );
+    }
+
+    #[test]
+    fn ol_start_attr_numbers_markers() {
+        let ol = Node::element("ol");
+        if let NodeKind::Element(e) = &mut ol.borrow_mut().kind {
+            e.set_attr("start", "5");
+        }
+        for _ in 0..2 {
+            let li = Node::element("li");
+            append_text(&li, "x");
+            append_child(&ol, li);
+        }
+        let doc = doc_with(&[ol]);
+        let mut text = make_text();
+        let r = lay(&doc, 800.0, 600.0, &mut text);
+        let body = &r.root.unwrap().children[0];
+        let ol = &body.children[0];
+        assert_eq!(ol.children[0].marker.as_deref(), Some("5."));
+        assert_eq!(ol.children[1].marker.as_deref(), Some("6."));
+    }
+
+    #[test]
+    fn table_rows_lay_out_side_by_side() {
+        // UA sheet maps tr -> flex, td -> block cell
+        let table = Node::element("table");
+        let tr = Node::element("tr");
+        let td1 = Node::element("td");
+        append_text(&td1, "left");
+        let td2 = Node::element("td");
+        append_text(&td2, "right");
+        append_child(&tr, td1);
+        append_child(&tr, td2);
+        append_child(&table, tr);
+        let doc = doc_with(&[table]);
+        let mut text = make_text();
+        let r = lay(&doc, 800.0, 600.0, &mut text);
+        let body = &r.root.unwrap().children[0];
+        let table = &body.children[0];
+        let tr = &table.children[0];
+        let tds = &tr.children;
+        assert_eq!(tds.len(), 2);
+        assert_eq!(tds[0].rect.y, tds[1].rect.y, "cells share a row");
+        assert!(tds[1].rect.x > tds[0].rect.x, "cells advance horizontally");
+    }
+
+    #[test]
+    fn text_transform_uppercase_styles_parse() {
+        let sheet = uf_css::Stylesheet::parse("h1 { text-transform: uppercase; max-width: 50em; }");
+        let doc = Node::new(NodeKind::Document);
+        let el = Node::element("h1");
+        append_child(&doc, el.clone());
+        let s = uf_css::compute_styles(&el, uf_css::ua_stylesheet(), &[&sheet], None);
+        assert_eq!(s.text_transform, uf_css::TextTransform::Uppercase);
+        assert!(s.max_width.is_some());
     }
 }

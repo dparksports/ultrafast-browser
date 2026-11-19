@@ -51,7 +51,9 @@ hr { display: block; margin: 8px auto; border: 1px solid rgb(128,128,128); }
 img { display: inline; }
 br { display: inline; }
 
-table, thead, tbody, tfoot, tr, td, th { display: block; }
+table, thead, tbody, tfoot { display: block; }
+tr { display: flex; }
+td, th { display: block; padding: 2px 8px; }
 th { font-weight: bold; }
 caption { display: block; text-align: center; }
 

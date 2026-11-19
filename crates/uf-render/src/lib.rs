@@ -413,7 +413,7 @@ mod tests {
         append_text(&p, "hello render");
         append_child(&body, p);
         let mut text = TextSystem::new();
-        uf_layout::layout(&doc, &[], 400.0, 1.0, &mut text, &HashMap::new())
+        uf_layout::layout(&doc, &[], 400.0, 600.0, 1.0, &mut text, &HashMap::new())
     }
 
     #[test]

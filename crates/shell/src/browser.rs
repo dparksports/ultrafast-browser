@@ -83,6 +83,8 @@ pub struct Browser {
     pub history_idx: usize,
     pub status: String,
     pub loading: bool,
+    /// <title> text of the current document (window title)
+    pub doc_title: String,
     pub pending_images: Vec<String>,
     /// set at the end of every ingest_document (sync or event-driven)
     pub just_ingested: bool,
@@ -167,6 +169,7 @@ impl Browser {
             history_idx: 0,
             status: String::from("ready"),
             loading: false,
+            doc_title: String::new(),
             pending_images: Vec::new(),
             just_ingested: false,
             js_navigate: None,
@@ -213,6 +216,27 @@ impl Browser {
     /// Start loading a URL (async fetch for network, sync for about:).
     pub fn navigate(&mut self, target: &str) {
         let url = Self::normalize_url(target);
+
+        // same-document fragment navigation (#anchor on the current page)
+        if let Some(cur_url) = self.doc.as_ref().map(|d| d.url.clone()) {
+            if let Some(hash) = url.find('#') {
+                let base = &url[..hash];
+                let frag = &url[hash + 1..];
+                let base = if base.is_empty() {
+                    cur_url.clone()
+                } else {
+                    base.to_string()
+                };
+                if base == cur_url && !frag.is_empty() {
+                    self.scroll_to_fragment(frag);
+                    return;
+                }
+            }
+            if url == cur_url {
+                return; // same document, nothing to do
+            }
+        }
+
         if let Some(cur) = self.history.get(self.history_idx) {
             if *cur == url {
                 // reload-ish: just repaint
@@ -292,6 +316,7 @@ impl Browser {
             &dom,
             &authors,
             self.viewport.0 as f32,
+            self.viewport.1 as f32,
             self.scale,
             &mut self.text,
             &dims,
@@ -332,6 +357,22 @@ impl Browser {
             layout,
         });
         self.loading = false;
+        self.doc_title = self
+            .doc
+            .as_ref()
+            .and_then(|d| uf_dom::find_by_tag(&d.dom, "title"))
+            .map(|t| {
+                t.borrow()
+                    .children
+                    .iter()
+                    .filter_map(|c| match &c.borrow().kind {
+                        NodeKind::Text(t) => Some(t.trim().to_string()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default();
         self.status = if status == 200 {
             format!("{} — done", final_url)
         } else {
@@ -339,6 +380,34 @@ impl Browser {
         };
         self.fetch_pending_images();
         self.just_ingested = true;
+    }
+
+    /// Scroll to a named fragment (#id or <a name>) in the current document.
+    pub fn scroll_to_fragment(&mut self, frag: &str) -> bool {
+        let Some(doc) = self.doc.as_ref() else {
+            return false;
+        };
+        let target = uf_dom::find_by_id(&doc.dom, frag).or_else(|| {
+            // <a name="frag"> legacy
+            uf_dom::walk(&doc.dom)
+                .into_iter()
+                .find(|n| uf_dom::attr(n, "name").map(|v| v == frag).unwrap_or(false))
+        });
+        let Some(node) = target else {
+            return false;
+        };
+        let node_id = node.borrow().id;
+        let rect = doc
+            .layout
+            .root
+            .as_ref()
+            .and_then(|root| find_layout_rect(root, node_id));
+        if let Some(r) = rect {
+            self.scroll = (r.y - 12.0).max(0.0);
+            self.clamp_scroll();
+            return true;
+        }
+        false
     }
 
     fn fetch_pending_images(&mut self) {
@@ -373,6 +442,7 @@ impl Browser {
             &dom,
             &authors,
             self.viewport.0 as f32,
+            self.viewport.1 as f32,
             self.scale,
             &mut self.text,
             &dims,
@@ -604,4 +674,20 @@ fn dump_lines(b: &uf_layout::LayoutBox, depth: usize) {
     for c in &b.children {
         dump_lines(c, depth + 1);
     }
+}
+
+/// Find the border-box of the first layout box for a DOM node id.
+fn find_layout_rect(root: &uf_layout::LayoutBox, id: uf_dom::NodeId) -> Option<uf_layout::Rect> {
+    fn walk(b: &uf_layout::LayoutBox, id: uf_dom::NodeId) -> Option<uf_layout::Rect> {
+        if b.node_id == id {
+            return Some(b.border_box());
+        }
+        for c in &b.children {
+            if let Some(r) = walk(c, id) {
+                return Some(r);
+            }
+        }
+        None
+    }
+    walk(root, id)
 }

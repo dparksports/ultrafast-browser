@@ -75,12 +75,14 @@ impl App {
         if let Some(w) = &self.window {
             let b = self.browser.borrow();
             let prefix = if b.loading { "⏳ " } else { "" };
-            let title = if b.omnibox_focus {
-                format!("{prefix}{} — ultrafast", b.url_bar)
+            let body = if b.omnibox_focus {
+                b.url_bar.clone()
+            } else if !b.doc_title.is_empty() {
+                b.doc_title.clone()
             } else {
-                format!("{prefix}{} — ultrafast", b.status)
+                b.status.clone()
             };
-            w.set_title(&title);
+            w.set_title(&format!("{prefix}{body} — ultrafast"));
         }
     }
 
@@ -466,9 +468,8 @@ impl ApplicationHandler<ShellEvent> for App {
             self.doc_loaded = true;
             self.browser.borrow_mut().just_ingested = false;
             // grace period for late images and timers
-            self.capture_wait = Some(
-                std::time::Instant::now() + std::time::Duration::from_millis(1200),
-            );
+            self.capture_wait =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(1200));
         }
         if self.screenshot.is_some() && self.doc_loaded && !self.capture_now {
             let settled = self.browser.borrow().pending_images.is_empty();
