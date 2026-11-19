@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html><head><style>
+h1 { color: #2b3a67; }
+#out { background-color: #fef3c7; border: 2px solid #f59e0b; padding: 10px; }
+button { background-color: #5865f2; color: white; }
+</style></head>
+<body>
+<h1>JS Engine Test</h1>
+<p id="status">script did not run</p>
+<button id="btn" onclick="bump()">Click me (onclick)</button>
+<p id="out">waiting…</p>
+<script>
+var clicks = 0;
+document.getElementById("status").textContent = "inline script ran OK";
+function bump() {
+  clicks += 1;
+  document.getElementById("out").textContent = "button clicked " + clicks + " time(s)!";
+}
+document.getElementById("btn").addEventListener("click", function () {
+  document.getElementById("out").style.backgroundColor = "#dcfce7";
+});
+setTimeout(function () {
+  document.getElementById("status").textContent = "setTimeout fired after 400ms";
+}, 400);
+bump();
+</script>
+</body></html>

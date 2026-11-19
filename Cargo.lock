@@ -3136,6 +3136,9 @@ dependencies = [
 [[package]]
 name = "uf-js"
 version = "0.1.0"
+dependencies = [
+ "uf-dom",
+]
 
 [[package]]
 name = "uf-layout"

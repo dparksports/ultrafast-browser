@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use tiny_skia::Pixmap;
 use uf_css::{Color, Stylesheet};
-use uf_dom::{NodeKind, NodeRef};
+use uf_dom::{NodeId, NodeKind, NodeRef};
 use uf_layout::{layout, LayoutResult};
 use uf_render::{clamp_scroll, hit_link, paint, ImageStore};
 use uf_text::TextSystem;
@@ -107,6 +107,46 @@ pub enum ShellEvent {
         src: String,
         bytes: Vec<u8>,
     },
+    ScriptLoaded {
+        code: String,
+    },
+}
+
+/// Deepest-last layout node under a document-space point (hit testing).
+pub fn node_at(root: &Option<uf_layout::LayoutBox>, x: f32, y_doc: f32) -> Option<NodeId> {
+    let root = root.as_ref()?;
+    fn walk(b: &uf_layout::LayoutBox, x: f32, y: f32, out: &mut Option<NodeId>) {
+        for c in &b.children {
+            walk(c, x, y, out);
+        }
+        for line in &b.all_lines {
+            if y >= line.y && y <= line.y + line.height {
+                for r in &line.runs {
+                    if x >= r.x && x <= r.x + r.width {
+                        match &r.run {
+                            uf_layout::Run::Text { node_id, .. } => *out = Some(*node_id),
+                            uf_layout::Run::Image { node_id, .. } => *out = Some(*node_id),
+                        }
+                    }
+                }
+            }
+        }
+        // box body itself counts (backgrounds/buttons)
+        let bb = b.border_box();
+        if b.tag != "html"
+            && b.tag != "body"
+            && x >= bb.x
+            && x <= bb.x + bb.w
+            && y >= bb.y
+            && y <= bb.y + bb.h
+            && out.is_none()
+        {
+            *out = Some(b.node_id);
+        }
+    }
+    let mut out = None;
+    walk(root, x, y_doc, &mut out);
+    out
 }
 
 impl Browser {

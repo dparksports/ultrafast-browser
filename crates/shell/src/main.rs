@@ -2,6 +2,7 @@
 //! omnibox + scroll + link navigation.
 
 mod browser;
+mod js;
 
 use std::cell::RefCell;
 use std::num::NonZeroU32;
@@ -15,10 +16,12 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
-use browser::{Browser, ShellEvent, OMNIBOX_H, SCROLLBAR_W, WELCOME_URL};
+use browser::{node_at, Browser, ShellEvent, OMNIBOX_H, SCROLLBAR_W, WELCOME_URL};
+use js::JsState;
 
 struct App {
     browser: Rc<RefCell<Browser>>,
+    proxy: winit::event_loop::EventLoopProxy<ShellEvent>,
     window: Option<Rc<Window>>,
     context: Option<softbuffer::Context<Rc<Window>>>,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
@@ -30,6 +33,7 @@ struct App {
     start_url: String,
     need_layout: bool,
     exit_requested: bool,
+    js: Rc<RefCell<JsState>>,
     /// screenshot state machine: wait for load (+ images) before capture
     doc_loaded: bool,
     capture_wait: Option<std::time::Instant>,
@@ -52,6 +56,15 @@ enum KeyAction {
 }
 
 impl App {
+    /// Relayout + repaint after JS touched the DOM or styles.
+    fn after_js_mutation(&mut self) {
+        let dirty = self.js.borrow().dirty.get();
+        if dirty {
+            self.js.borrow().dirty.set(false);
+            self.browser.borrow_mut().relayout();
+        }
+    }
+
     fn request_frame(&self) {
         if let Some(w) = &self.window {
             w.request_redraw();
@@ -219,8 +232,30 @@ impl ApplicationHandler<ShellEvent> for App {
                 ShellEvent::ImageLoaded { src, bytes } => {
                     b.on_image_loaded(&src, &bytes);
                 }
+                ShellEvent::ScriptLoaded { code } => {
+                    drop(b);
+                    if let Err(e) = self.js.borrow().run_code(&code) {
+                        eprintln!("[js] external script error: {e}");
+                    }
+                    self.after_js_mutation();
+                    self.sync_title();
+                    self.request_frame();
+                    return;
+                }
             }
         }
+        // run inline scripts + queue externals after every document load
+        let externals = js::run_page_scripts(&self.js, &self.browser);
+        for src in externals {
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || match uf_net::fetch(&src) {
+                Ok(resp) => {
+                    let _ = proxy.send_event(ShellEvent::ScriptLoaded { code: resp.body });
+                }
+                Err(e) => eprintln!("[js] failed to fetch script {src}: {e}"),
+            });
+        }
+        self.after_js_mutation();
         self.sync_title();
         self.request_frame();
         let _ = _loop;
@@ -266,14 +301,19 @@ impl ApplicationHandler<ShellEvent> for App {
             WindowEvent::MouseInput { state, button, .. } => {
                 if state == ElementState::Pressed && button == MouseButton::Left {
                     let (mx, my) = self.cursor;
-                    let (s, viewport_w, in_bar, over_scrollbar, link) = {
+                    let (s, in_bar, over_scrollbar, link, target_id) = {
                         let b = self.browser.borrow();
+                        let page_y = my - OMNIBOX_H * b.scale + b.scroll;
+                        let target = b
+                            .doc
+                            .as_ref()
+                            .and_then(|d| node_at(&d.layout.root, mx, page_y));
                         (
                             b.scale,
-                            b.viewport.0 as f32,
                             my < OMNIBOX_H * b.scale,
                             mx >= b.viewport.0 as f32 - SCROLLBAR_W * b.scale,
                             b.link_at(mx, my),
+                            target,
                         )
                     };
                     if in_bar {
@@ -293,19 +333,42 @@ impl ApplicationHandler<ShellEvent> for App {
                         }
                         drop(b);
                         self.request_frame();
-                    } else if let Some(link) = link {
-                        self.browser.borrow_mut().navigate(&link.href);
-                        self.sync_title();
-                        self.request_frame();
                     } else {
-                        let mut b = self.browser.borrow_mut();
-                        if b.omnibox_focus {
-                            b.omnibox_focus = false;
+                        // dispatch click through the DOM (JS may preventDefault)
+                        let mut prevent = false;
+                        if let Some(id) = target_id {
+                            let node = {
+                                let b = self.browser.borrow();
+                                b.doc.as_ref().and_then(|d| find_node_by_id(&d.dom, id))
+                            };
+                            if let Some(node) = node {
+                                self.js.borrow_mut().dispatch(
+                                    "click",
+                                    &node,
+                                    mx as f64,
+                                    my as f64,
+                                    &self.browser,
+                                );
+                                prevent = self.js.borrow().prevent_default.get();
+                                self.after_js_mutation();
+                            }
+                        }
+                        if prevent {
                             self.sync_title();
                             self.request_frame();
+                        } else if let Some(link) = link {
+                            self.browser.borrow_mut().navigate(&link.href);
+                            self.sync_title();
+                            self.request_frame();
+                        } else {
+                            let mut b = self.browser.borrow_mut();
+                            if b.omnibox_focus {
+                                b.omnibox_focus = false;
+                                self.sync_title();
+                                self.request_frame();
+                            }
                         }
                     }
-                    let _ = viewport_w;
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -373,6 +436,31 @@ impl ApplicationHandler<ShellEvent> for App {
             event_loop.exit();
             return;
         }
+        // JS timers
+        let due = self.js.borrow_mut().take_due();
+        for (_id, interval, func) in &due {
+            let f = func.clone();
+            let res = self
+                .js
+                .borrow()
+                .interp
+                .borrow_mut()
+                .call_value(&f, vec![], None);
+            if let Err(e) = res {
+                eprintln!("[js] timer error: {e}");
+            }
+            if let Some(ms) = interval {
+                self.js.borrow_mut().set_timer(f.clone(), *ms, Some(*ms));
+            }
+        }
+        if !due.is_empty() {
+            self.after_js_mutation();
+            self.sync_title();
+            self.request_frame();
+        }
+        if let Some(next) = self.js.borrow().next_due() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+        }
         // screenshot mode: fire capture once the doc (and best-effort images) settled
         if self.screenshot.is_some() && self.doc_loaded && !self.capture_now {
             let settled = self.browser.borrow().pending_images.is_empty();
@@ -380,7 +468,8 @@ impl ApplicationHandler<ShellEvent> for App {
                 .capture_wait
                 .map(|t| std::time::Instant::now() >= t)
                 .unwrap_or(true);
-            if settled || expired {
+            // require the full grace period: covers late images AND timers
+            if settled && expired {
                 self.capture_now = true;
                 if let Some(w) = &self.window {
                     w.request_redraw();
@@ -391,6 +480,11 @@ impl ApplicationHandler<ShellEvent> for App {
             }
         }
     }
+}
+
+// find a DOM node by id (small helper; dom::find_by_id needs the root)
+fn find_node_by_id(root: &uf_dom::NodeRef, id: uf_dom::NodeId) -> Option<uf_dom::NodeRef> {
+    uf_dom::walk(root).into_iter().find(|n| n.borrow().id == id)
 }
 
 fn main() {
@@ -421,12 +515,15 @@ fn main() {
         EventLoop::with_user_event().build().expect("event loop");
     let proxy = event_loop.create_proxy();
     let browser = Rc::new(RefCell::new(Browser::new(proxy.clone())));
+    let js = JsState::new(&browser);
 
     let app = App {
         browser,
+        proxy: proxy.clone(),
         window: None,
         context: None,
         surface: None,
+        js,
         cursor: (0.0, 0.0),
         modifiers: Default::default(),
         screenshot,
