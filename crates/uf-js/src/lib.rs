@@ -13,6 +13,7 @@ pub use interp::{
 pub use lexer::Tok;
 pub use parser::{parse, Expr, FuncDef, Prop, Stmt};
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 /// Install standard globals: Math, console, parseInt/parseFloat, isNaN,
@@ -224,6 +225,31 @@ pub fn install_builtins(it: &mut Interp) {
 
     g.declare("NaN", Value::Num(f64::NAN));
     g.declare("Infinity", Value::Num(f64::INFINITY));
+
+    // JSON
+    let json = Rc::new(std::cell::RefCell::new(Obj::default()));
+    json.borrow_mut().set(
+        "parse",
+        Value::Native(Rc::new(NativeVal {
+            name: "parse".into(),
+            f: Rc::new(|_it, args| {
+                let s = args.first().map(|v| v.str_value()).unwrap_or_default();
+                json_parse(&s)
+            }),
+        })),
+    );
+    json.borrow_mut().set(
+        "stringify",
+        Value::Native(Rc::new(NativeVal {
+            name: "stringify".into(),
+            f: Rc::new(|_it, args| {
+                Ok(Value::Str(json_stringify(
+                    &args.first().cloned().unwrap_or(Value::Undefined),
+                )))
+            }),
+        })),
+    );
+    g.declare("JSON", Value::Object(json));
 
     // timers: host (shell) overrides these with real implementations
     g.declare(
@@ -463,4 +489,296 @@ mod tests {
         assert!(matches!(run("var o = {}; o.nope"), Ok(Value::Undefined)));
         assert!(num("var x; x + 1").is_nan());
     }
+}
+
+/// JSON.parse / JSON.stringify (recursive, no reviver/indent options).
+fn json_parse(text: &str) -> Result<Value, String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut pos = 0usize;
+    let v = json_value(&chars, &mut pos)?;
+    json_skip_ws(&chars, &mut pos);
+    if pos != chars.len() {
+        return Err("trailing characters in JSON".into());
+    }
+    Ok(v)
+}
+
+fn json_skip_ws(c: &[char], pos: &mut usize) {
+    while *pos < c.len() && c[*pos].is_whitespace() {
+        *pos += 1;
+    }
+}
+
+fn json_value(c: &[char], pos: &mut usize) -> Result<Value, String> {
+    json_skip_ws(c, pos);
+    match c.get(*pos) {
+        Some('{') => {
+            *pos += 1;
+            let o = Rc::new(RefCell::new(Obj::default()));
+            json_skip_ws(c, pos);
+            if c.get(*pos) == Some(&'}') {
+                *pos += 1;
+                return Ok(Value::Object(o));
+            }
+            loop {
+                json_skip_ws(c, pos);
+                let key = match json_value(c, pos)? {
+                    Value::Str(s) => s,
+                    _ => return Err("object keys must be strings".into()),
+                };
+                json_skip_ws(c, pos);
+                if c.get(*pos) != Some(&':') {
+                    return Err("expected ':'".into());
+                }
+                *pos += 1;
+                let v = json_value(c, pos)?;
+                o.borrow_mut().set(&key, v);
+                json_skip_ws(c, pos);
+                match c.get(*pos) {
+                    Some(',') => {
+                        *pos += 1;
+                    }
+                    Some('}') => {
+                        *pos += 1;
+                        return Ok(Value::Object(o));
+                    }
+                    _ => return Err("expected ',' or '}'".into()),
+                }
+            }
+        }
+        Some('[') => {
+            *pos += 1;
+            let a = Rc::new(RefCell::new(Vec::new()));
+            json_skip_ws(c, pos);
+            if c.get(*pos) == Some(&']') {
+                *pos += 1;
+                return Ok(Value::Array(a));
+            }
+            loop {
+                let v = json_value(c, pos)?;
+                a.borrow_mut().push(v);
+                json_skip_ws(c, pos);
+                match c.get(*pos) {
+                    Some(',') => {
+                        *pos += 1;
+                    }
+                    Some(']') => {
+                        *pos += 1;
+                        return Ok(Value::Array(a));
+                    }
+                    _ => return Err("expected ',' or ']'".into()),
+                }
+            }
+        }
+        Some('"') => {
+            *pos += 1;
+            let mut s = String::new();
+            while *pos < c.len() {
+                let ch = c[*pos];
+                *pos += 1;
+                match ch {
+                    '"' => return Ok(Value::Str(s)),
+                    '\\' => match c.get(*pos) {
+                        Some('n') => s.push('\n'),
+                        Some('t') => s.push('\t'),
+                        Some('r') => s.push('\r'),
+                        Some(other) => s.push(*other),
+                        None => return Err("bad escape".into()),
+                    },
+                    other => s.push(other),
+                }
+            }
+            Err("unterminated string".into())
+        }
+        Some(_) => {
+            // number / true / false / null
+            let start = *pos;
+            while *pos < c.len()
+                && (c[*pos].is_ascii_alphanumeric()
+                    || c[*pos] == '-'
+                    || c[*pos] == '+'
+                    || c[*pos] == '.')
+            {
+                *pos += 1;
+            }
+            let tok: String = c[start..*pos].iter().collect();
+            match tok.as_str() {
+                "true" => Ok(Value::Bool(true)),
+                "false" => Ok(Value::Bool(false)),
+                "null" => Ok(Value::Null),
+                _ => tok
+                    .parse::<f64>()
+                    .map(Value::Num)
+                    .map_err(|_| format!("bad json token {tok:?}")),
+            }
+        }
+        None => Err("unexpected end of json".into()),
+    }
+}
+
+fn json_stringify_value(v: &Value, out: &mut String) {
+    match v {
+        Value::Str(s) => {
+            out.push('"');
+            for ch in s.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\t' => out.push_str("\\t"),
+                    '\r' => out.push_str("\\r"),
+                    other => out.push(other),
+                }
+            }
+            out.push('"');
+        }
+        Value::Num(n) => out.push_str(&fmt_num(*n)),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Null | Value::Undefined => out.push_str("null"),
+        Value::Array(a) => {
+            out.push('[');
+            for (i, item) in a.borrow().iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                json_stringify_value(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(o) => {
+            out.push('{');
+            let mut first = true;
+            for (k, val) in o.borrow().props.iter() {
+                if matches!(
+                    val,
+                    Value::Undefined | Value::Function(_) | Value::Native(_)
+                ) {
+                    continue;
+                }
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                out.push('"');
+                out.push_str(k);
+                out.push_str("\":");
+                json_stringify_value(val, out);
+            }
+            out.push('}');
+        }
+        _ => out.push_str("null"),
+    }
+}
+
+pub fn json_stringify(v: &Value) -> String {
+    let mut out = String::new();
+    json_stringify_value(v, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod iter2_tests {
+    use super::*;
+
+    #[test]
+    fn block_scoped_let() {
+        // let inside a block does NOT leak (var does)
+        let v = run(
+            "{ let x = 1; } { var y = 2; }\n            typeof_x = typeof x; typeof_y = typeof y; y",
+        )
+        .expect("run");
+        let _ = v;
+        // check via separate expressions:
+        assert!(matches!(
+            run("{ let x = 1; }\n                 typeof x"),
+            Ok(Value::Str(s)) if s == "undefined"
+        ));
+        assert!(matches!(
+            run("{ var y = 2; }\n                 y"),
+            Ok(Value::Num(n)) if n == 2.0
+        ));
+    }
+
+    #[test]
+    fn template_literals() {
+        assert_eq!(str_of("`hello ${1 + 2}`"), "hello 3");
+        let name = "uf";
+        assert_eq!(
+            str_of(&format!("var name = '{name}'; `hi ${{name}}!`")),
+            "hi uf!"
+        );
+        assert_eq!(num("`line1\nline2`.length"), 11.0);
+    }
+
+    #[test]
+    fn arrow_functions() {
+        assert_eq!(str_of("[1,2,3].map(x => x * 2).join(',')"), "2,4,6");
+        assert_eq!(num("var add = (a, b) => a + b; add(20, 22)"), 42.0);
+        assert_eq!(num("var f = () => { return 7; }; f()"), 7.0);
+    }
+
+    #[test]
+    fn for_of_loops() {
+        assert_eq!(
+            num("var s = 0; for (const v of [1, 2, 3]) { s += v; } s"),
+            6.0
+        );
+        assert_eq!(
+            str_of("var out = ''; for (const ch of 'abc') out += ch; out"),
+            "abc"
+        );
+        assert_eq!(num("var s = 0; for (x of [5, 5]) { s += x; } s"), 10.0);
+    }
+
+    #[test]
+    fn default_params() {
+        assert_eq!(num("function f(a, b = 10) { return a + b; } f(1)"), 11.0);
+        assert_eq!(num("function f(a, b = 10) { return a + b; } f(1, 2)"), 3.0);
+        assert_eq!(num("var g = (x = 3) => x * 2; g()"), 6.0);
+    }
+
+    #[test]
+    fn json_round_trip() {
+        assert_eq!(num("JSON.parse('{\"a\": 1, \"b\": [2, 3]}').a"), 1.0);
+        assert_eq!(num("JSON.parse('{\"a\": 1, \"b\": [2, 3]}').b[1]"), 3.0);
+        assert_eq!(str_of("JSON.stringify({x: 5})"), "{\"x\":5}");
+        assert_eq!(str_of("JSON.stringify([1, 'a', null])"), "[1,\"a\",null]");
+    }
+
+    #[test]
+    fn array_extras() {
+        assert_eq!(num("[1, 2, 3, 4].filter(x => x % 2 === 0).length"), 2.0);
+        assert_eq!(num("[1, 2, 3].reduce((acc, v) => acc + v, 0)"), 6.0);
+        assert_eq!(num("[1, 2, 3].find(x => x > 1)"), 2.0);
+        assert!(matches!(
+            run("[1, 2].some(x => x === 2)"),
+            Ok(Value::Bool(true))
+        ));
+        assert!(matches!(
+            run("[1, 2].every(x => x === 2)"),
+            Ok(Value::Bool(false))
+        ));
+        var_counter_via_for_each();
+    }
+
+    fn var_counter_via_for_each() {
+        let v = run("var t = 0; [1, 2, 3].forEach(function (v, i) { t += v + i; }); t").unwrap();
+        assert_eq!(v, Value::Num(9.0)); // (1+0)+(2+1)+(3+2)
+    }
+}
+
+#[test]
+fn scratch_parse() {
+    for src in ["x => x % 2 === 0", "[1, 2, 3].map(x => x * 2)", "`a${1}b`"] {
+        match crate::parser::parse(src) {
+            Ok(_) => println!("OK   {src}"),
+            Err(e) => println!("FAIL {src} -> {e}"),
+        }
+    }
+}
+
+#[test]
+fn scratch_lex() {
+    let t = crate::lexer::tokenize("x => x % 2 === 0").unwrap();
+    println!("{:?}", t);
 }

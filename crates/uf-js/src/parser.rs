@@ -1,6 +1,6 @@
 //! JS parser: recursive descent over the token stream -> AST.
 
-use crate::lexer::{Kw, Tok};
+use crate::lexer::{Kw, Tok, TplPart};
 
 #[derive(Debug, Clone)]
 pub enum Expr {
@@ -62,16 +62,29 @@ pub enum Prop {
 }
 
 #[derive(Debug, Clone)]
+pub struct Param {
+    pub name: String,
+    pub default: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
 pub struct FuncDef {
     pub name: Option<String>,
-    pub params: Vec<String>,
+    pub params: Vec<Param>,
     pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VarKind {
+    Var,
+    Let,
+    Const,
 }
 
 #[derive(Debug, Clone)]
 pub enum Stmt {
     Expr(Expr),
-    Var(Vec<(String, Option<Expr>)>),
+    Var(Vec<(String, Option<Expr>)>, VarKind),
     Func(Rc<FuncDef>),
     If {
         c: Expr,
@@ -86,6 +99,11 @@ pub enum Stmt {
         init: Option<ForInit>,
         cond: Option<Expr>,
         update: Option<Expr>,
+        body: Box<Stmt>,
+    },
+    ForOf {
+        decl: Option<(VarKind, String)>,
+        iterable: Expr,
         body: Box<Stmt>,
     },
     Return(Option<Expr>),
@@ -104,7 +122,7 @@ pub enum Stmt {
 
 #[derive(Debug, Clone)]
 pub enum ForInit {
-    Var(Vec<(String, Option<Expr>)>),
+    Var(Vec<(String, Option<Expr>)>, VarKind),
     Expr(Expr),
 }
 
@@ -126,6 +144,10 @@ struct Parser {
 impl Parser {
     fn peek(&self) -> &Tok {
         self.toks.get(self.pos).unwrap_or(&Tok::Eof)
+    }
+
+    fn peek_at(&self, off: usize) -> &Tok {
+        self.toks.get(self.pos + off).unwrap_or(&Tok::Eof)
     }
 
     fn next(&mut self) -> Tok {
@@ -186,9 +208,10 @@ impl Parser {
                 Ok(Stmt::Block(body))
             }
             Tok::Keyword(Kw::Var) | Tok::Keyword(Kw::Let) | Tok::Keyword(Kw::Const) => {
+                let kind = var_kind_of(self.peek());
                 let decl = self.var_decl()?;
                 self.eat_punct(";");
-                Ok(Stmt::Var(decl))
+                Ok(Stmt::Var(decl, kind))
             }
             Tok::Keyword(Kw::Function) => {
                 self.pos += 1;
@@ -233,10 +256,15 @@ impl Parser {
             Tok::Keyword(Kw::For) => {
                 self.pos += 1;
                 self.expect_punct("(")?;
+                // for-of: `for (var x of it)` / `for (x of it)`
+                if let Some(forof) = self.try_for_of()? {
+                    return Ok(forof);
+                }
                 let init = if self.eat_punct(";") {
                     None
                 } else if matches!(self.peek(), Tok::Keyword(Kw::Var | Kw::Let | Kw::Const)) {
-                    Some(ForInit::Var(self.var_decl()?))
+                    let kind = var_kind_of(self.peek());
+                    Some(ForInit::Var(self.var_decl()?, kind))
                 } else {
                     Some(ForInit::Expr(self.expression()?))
                 };
@@ -351,7 +379,16 @@ impl Parser {
         self.expect_punct("(")?;
         let mut params = Vec::new();
         while !matches!(self.peek(), Tok::Punct(")")) {
-            params.push(self.expect_ident()?);
+            let pname = self.expect_ident()?;
+            let default = if self.eat_punct("=") {
+                Some(self.assignment()?)
+            } else {
+                None
+            };
+            params.push(Param {
+                name: pname,
+                default,
+            });
             if !self.eat_punct(",") {
                 break;
             }
@@ -371,6 +408,10 @@ impl Parser {
     }
 
     fn assignment(&mut self) -> Result<Expr, String> {
+        // arrow functions: `x => body` or `(a, b) => body`
+        if let Some(arrow) = self.try_arrow()? {
+            return Ok(arrow);
+        }
         let lhs = self.conditional()?;
         let op = match self.peek() {
             Tok::Punct("=") => Some("="),
@@ -391,6 +432,100 @@ impl Parser {
             });
         }
         Ok(lhs)
+    }
+
+    // Detect arrow functions at the current position without committing.
+    fn try_arrow(&mut self) -> Result<Option<Expr>, String> {
+        let mut params: Vec<Param> = Vec::new();
+        match self.peek() {
+            Tok::Ident(name) if matches!(self.peek_at(1), Tok::Punct("=>")) => {
+                // single-param arrow: consume ident + =>
+                params.push(Param {
+                    name: name.clone(),
+                    default: None,
+                });
+                self.pos += 2;
+                let def = if self.eat_punct("{") {
+                    let body = self.block_body()?;
+                    self.expect_punct("}")?;
+                    FuncDef {
+                        name: None,
+                        params,
+                        body,
+                    }
+                } else {
+                    let e = self.assignment()?;
+                    FuncDef {
+                        name: None,
+                        params,
+                        body: vec![Stmt::Return(Some(e))],
+                    }
+                };
+                Ok(Some(Expr::Func(Rc::new(def))))
+            }
+            Tok::Punct("(") => {
+                // lookahead scan: matching ")" followed by "=>"
+                let mut j = self.pos + 1;
+                let mut depth = 0usize;
+                let mut is_arrow = false;
+                while let Some(t) = self.toks.get(j) {
+                    match t {
+                        Tok::Punct("(") | Tok::Punct("[") | Tok::Punct("{") => depth += 1,
+                        Tok::Punct(")") => {
+                            if depth == 0 {
+                                is_arrow = matches!(self.toks.get(j + 1), Some(Tok::Punct("=>")));
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                        Tok::Punct(",") if depth == 0 => {}
+                        Tok::Ident(_) | Tok::Punct("=") | Tok::Num(_) if depth == 0 => {}
+                        _ if depth > 0 => {}
+                        _ => return Ok(None),
+                    }
+                    j += 1;
+                }
+                if !is_arrow {
+                    return Ok(None);
+                }
+                self.pos += 1; // (
+                while !matches!(self.peek(), Tok::Punct(")")) {
+                    let pname = self.expect_ident()?;
+                    let default = if self.eat_punct("=") {
+                        Some(self.assignment()?)
+                    } else {
+                        None
+                    };
+                    params.push(Param {
+                        name: pname,
+                        default,
+                    });
+                    if !self.eat_punct(",") {
+                        break;
+                    }
+                }
+                self.expect_punct(")")?;
+                self.expect_punct("=>")?;
+                let def = if self.eat_punct("{") {
+                    let body = self.block_body()?;
+                    self.expect_punct("}")?;
+                    FuncDef {
+                        name: None,
+                        params,
+                        body,
+                    }
+                } else {
+                    let e = self.assignment()?;
+                    FuncDef {
+                        name: None,
+                        params,
+                        body: vec![Stmt::Return(Some(e))],
+                    }
+                };
+                Ok(Some(Expr::Func(Rc::new(def))))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn conditional(&mut self) -> Result<Expr, String> {
@@ -554,6 +689,32 @@ impl Parser {
         match self.next() {
             Tok::Num(v) => Ok(Expr::Num(v)),
             Tok::Str(s) => Ok(Expr::Str(s)),
+            Tok::Template(parts) => {
+                // fold template parts into a + chain
+                let mut out: Option<Expr> = None;
+                for part in parts {
+                    let piece = match part {
+                        TplPart::Str(s) => Expr::Str(s.clone()),
+                        TplPart::ExprSrc(src) => {
+                            let stmts = crate::parser::parse(&src)?;
+                            let e = match stmts.as_slice() {
+                                [Stmt::Expr(e)] => e.clone(),
+                                _ => return Err(format!("bad template expr: {src:?}")),
+                            };
+                            e
+                        }
+                    };
+                    out = Some(match out {
+                        None => piece,
+                        Some(prev) => Expr::Binary {
+                            op: "+",
+                            l: Box::new(prev),
+                            r: Box::new(piece),
+                        },
+                    });
+                }
+                Ok(out.unwrap_or(Expr::Str(String::new())))
+            }
             Tok::Keyword(Kw::True) => Ok(Expr::Bool(true)),
             Tok::Keyword(Kw::False) => Ok(Expr::Bool(false)),
             Tok::Keyword(Kw::Null) => Ok(Expr::Null),
@@ -622,5 +783,54 @@ impl Parser {
             }
             other => Err(format!("unexpected token {other:?}")),
         }
+    }
+}
+
+/// Map a var/let/const token to its kind.
+fn var_kind_of(t: &Tok) -> VarKind {
+    match t {
+        Tok::Keyword(Kw::Let) => VarKind::Let,
+        Tok::Keyword(Kw::Const) => VarKind::Const,
+        _ => VarKind::Var,
+    }
+}
+
+impl Parser {
+    /// Detect and parse `for (… of …)` headers. Returns None for classic for.
+    fn try_for_of(&mut self) -> Result<Option<Stmt>, String> {
+        // patterns: [var|let|const] Ident `of`  |  Ident `of`
+        let decl = match self.peek() {
+            Tok::Keyword(k @ (Kw::Var | Kw::Let | Kw::Const)) => {
+                let kind = match k {
+                    Kw::Let => VarKind::Let,
+                    Kw::Const => VarKind::Const,
+                    _ => VarKind::Var,
+                };
+                let name = match self.peek_at(1) {
+                    Tok::Ident(s) => s.clone(),
+                    _ => return Ok(None),
+                };
+                if matches!(self.peek_at(2), Tok::Ident(s) if s == "of") {
+                    self.pos += 3;
+                    Some((kind, name))
+                } else {
+                    return Ok(None);
+                }
+            }
+            Tok::Ident(name) if matches!(self.peek_at(1), Tok::Ident(s) if s == "of") => {
+                let name = name.clone();
+                self.pos += 2;
+                Some((VarKind::Let, name))
+            }
+            _ => return Ok(None),
+        };
+        let iterable = self.expression()?;
+        self.expect_punct(")")?;
+        let body = Box::new(self.statement()?);
+        Ok(Some(Stmt::ForOf {
+            decl,
+            iterable,
+            body,
+        }))
     }
 }

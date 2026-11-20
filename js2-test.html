@@ -1,0 +1,19 @@
+<!DOCTYPE html><html><head><style>
+h1 { color: #2b3a67; } .r { background-color: #fee2e2; border: 1px solid #ef4444; padding: 6px; }
+.g { background-color: #dcfce7; border: 1px solid #22c55e; padding: 6px; }
+</style></head><body>
+<h1>JS v2 features</h1>
+<p id="tpl">?</p><p id="arr">?</p><p id="json">?</p><p id="tmr">?</p>
+<script>
+const who = "world";
+document.getElementById("tpl").textContent = `hello ${who} — ${2 + 3}!`;
+const nums = [1, 2, 3, 4];
+const doubled = nums.filter(x => x % 2 === 0).map(x => x * 10);
+document.getElementById("arr").textContent = "evens×10: " + doubled.join(", ");
+const cfg = JSON.parse('{"host": "uf", "port": 8080}');
+document.getElementById("json").textContent = `json: ${cfg.host}:${cfg.port}`;
+let total = nums.reduce((acc, v) => acc + v, 0);
+for (const v of nums) total += v;
+document.getElementById("tmr").textContent = "sum: " + total;
+setTimeout(() => { document.getElementById("tmr").style.color = "#22c55e"; }, 300);
+</script></body></html>

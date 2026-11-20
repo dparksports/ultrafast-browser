@@ -4,10 +4,18 @@
 pub enum Tok {
     Num(f64),
     Str(String),
+    /// template literal: alternating literal text and raw `${}` expressions
+    Template(Vec<TplPart>),
     Ident(String),
     Keyword(Kw),
     Punct(&'static str),
     Eof,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TplPart {
+    Str(String),
+    ExprSrc(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +130,71 @@ pub fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 i += 1;
             }
             i = (i + 2).min(n);
+            continue;
+        }
+        // template literals
+        if c == '`' {
+            i += 1;
+            let mut parts: Vec<TplPart> = Vec::new();
+            let mut text = String::new();
+            loop {
+                if i >= n {
+                    return Err("unterminated template literal".into());
+                }
+                let ch = chars[i];
+                if ch == '`' {
+                    i += 1;
+                    break;
+                }
+                if ch == '\\' && i + 1 < n {
+                    let esc = chars[i + 1];
+                    text.push(match esc {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        '\\' => '\\',
+                        '`' => '`',
+                        '$' => '$',
+                        other => other,
+                    });
+                    i += 2;
+                    continue;
+                }
+                if ch == '$' && peek!(1) == Some('{') {
+                    // interpolation: scan to matching brace (depth-aware)
+                    if !text.is_empty() {
+                        parts.push(TplPart::Str(std::mem::take(&mut text)));
+                    }
+                    i += 2; // ${
+                    let mut depth = 1usize;
+                    let start = i;
+                    while i < n {
+                        match chars[i] {
+                            '{' => depth += 1,
+                            '}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    if i >= n {
+                        return Err("unterminated ${} in template".into());
+                    }
+                    parts.push(TplPart::ExprSrc(chars[start..i].iter().collect()));
+                    i += 1; // }
+                    continue;
+                }
+                text.push(ch);
+                i += 1;
+            }
+            if !text.is_empty() || parts.is_empty() {
+                parts.push(TplPart::Str(text));
+            }
+            toks.push(Tok::Template(parts));
             continue;
         }
         // strings

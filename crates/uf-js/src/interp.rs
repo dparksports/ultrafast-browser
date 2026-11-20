@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
-use crate::parser::{Expr, ForInit, FuncDef, Prop, Stmt};
+use crate::parser::{Expr, ForInit, FuncDef, Prop, Stmt, VarKind};
 use uf_dom::NodeRef;
 
 // ---------------------------------------------------------------- values
@@ -60,6 +60,8 @@ pub struct Closure {
 pub struct Env {
     vars: RefCell<HashMap<String, Value>>,
     parent: Option<Rc<Env>>,
+    // true at function/global scope: `var` declarations hoist here
+    pub fn_scope: bool,
 }
 
 impl Env {
@@ -67,7 +69,28 @@ impl Env {
         Rc::new(Env {
             vars: RefCell::new(HashMap::new()),
             parent,
+            fn_scope: false,
         })
+    }
+
+    // function-scope environment (var hoisting target)
+    pub fn new_function(parent: Option<Rc<Env>>) -> Rc<Env> {
+        Rc::new(Env {
+            vars: RefCell::new(HashMap::new()),
+            parent,
+            fn_scope: true,
+        })
+    }
+
+    // declare in the nearest function-or-global scope (`var` hoisting)
+    pub fn declare_var(&self, name: &str, v: Value) {
+        if self.fn_scope {
+            self.declare(name, v);
+        } else if let Some(p) = &self.parent {
+            p.declare_var(name, v);
+        } else {
+            self.declare(name, v);
+        }
     }
 
     pub fn lookup(&self, name: &str) -> Option<Value> {
@@ -266,13 +289,17 @@ impl Interp {
                 let v = self.eval(e, env)?;
                 Ok((v, Flow::Normal))
             }
-            Stmt::Var(decls) => {
+            Stmt::Var(decls, kind) => {
                 for (name, init) in decls {
                     let v = match init {
                         Some(e) => self.eval(e, env)?,
                         None => Value::Undefined,
                     };
-                    env.declare(name, v);
+                    // var hoists to function scope; let/const are block-scoped
+                    match kind {
+                        VarKind::Var => env.declare_var(name, v),
+                        _ => env.declare(name, v),
+                    }
                 }
                 Ok((Value::Undefined, Flow::Normal))
             }
@@ -307,6 +334,36 @@ impl Interp {
                 }
                 Ok((Value::Undefined, Flow::Normal))
             }
+            Stmt::ForOf {
+                decl,
+                iterable,
+                body,
+            } => {
+                let it_val = self.eval(iterable, env)?;
+                let items: Vec<Value> = match &it_val {
+                    Value::Array(a) => a.borrow().clone(),
+                    Value::Str(s) => s.chars().map(|c| Value::Str(c.into())).collect(),
+                    other => {
+                        return Err(format!("{} is not iterable", other.str_value()));
+                    }
+                };
+                for item in items {
+                    let loop_env = Env::new(Some(env.clone()));
+                    if let Some((kind, name)) = decl {
+                        match kind {
+                            VarKind::Var => loop_env.declare_var(name, item.clone()),
+                            _ => loop_env.declare(name, item.clone()),
+                        }
+                    }
+                    let (_, f) = self.exec_stmt(body, &loop_env)?;
+                    match f {
+                        Flow::Break => break,
+                        Flow::Return => return Ok((Value::Undefined, Flow::Return)),
+                        _ => {}
+                    }
+                }
+                Ok((Value::Undefined, Flow::Normal))
+            }
             Stmt::For {
                 init,
                 cond,
@@ -315,13 +372,16 @@ impl Interp {
             } => {
                 let loop_env = Env::new(Some(env.clone()));
                 match init {
-                    Some(ForInit::Var(decls)) => {
+                    Some(ForInit::Var(decls, kind)) => {
                         for (name, e) in decls {
                             let v = match e {
                                 Some(e) => self.eval(e, &loop_env)?,
                                 None => Value::Undefined,
                             };
-                            loop_env.declare(name, v);
+                            match kind {
+                                VarKind::Var => loop_env.declare_var(name, v),
+                                _ => loop_env.declare(name, v),
+                            }
                         }
                     }
                     Some(ForInit::Expr(e)) => {
@@ -625,6 +685,105 @@ impl Interp {
                             recv.borrow().iter().any(|v| strict_eq(v, &want)),
                         ))
                     })),
+                    "map" => Ok(native("map", move |it, args| {
+                        let cb = args.first().cloned().unwrap_or(Value::Undefined);
+                        let items: Vec<Value> = recv
+                            .borrow()
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                it.call_value(&cb, vec![v.clone(), Value::Num(i as f64)], None)
+                                    .unwrap_or(Value::Undefined)
+                            })
+                            .collect();
+                        Ok(Value::Array(Rc::new(RefCell::new(items))))
+                    })),
+                    "filter" => Ok(native("filter", move |it, args| {
+                        let cb = args.first().cloned().unwrap_or(Value::Undefined);
+                        let items: Vec<Value> = recv
+                            .borrow()
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, v)| {
+                                it.call_value(&cb, vec![(*v).clone(), Value::Num(*i as f64)], None)
+                                    .map(|r| r.truthy())
+                                    .unwrap_or(false)
+                            })
+                            .map(|(_, v)| v.clone())
+                            .collect();
+                        Ok(Value::Array(Rc::new(RefCell::new(items))))
+                    })),
+                    "forEach" => Ok(native("forEach", move |it, args| {
+                        let cb = args.first().cloned().unwrap_or(Value::Undefined);
+                        let items = recv.borrow().clone();
+                        for (i, v) in items.iter().enumerate() {
+                            let _ = it.call_value(&cb, vec![v.clone(), Value::Num(i as f64)], None);
+                        }
+                        Ok(Value::Undefined)
+                    })),
+                    "reduce" => Ok(native("reduce", move |it, args| {
+                        let cb = args.first().cloned().unwrap_or(Value::Undefined);
+                        let init = args.get(1).cloned();
+                        let items = recv.borrow().clone();
+                        let had_init = init.is_some();
+                        let mut acc = match init {
+                            Some(v) => v,
+                            None => match items.first() {
+                                Some(v) => v.clone(),
+                                None => {
+                                    return Err("reduce of empty array with no initial value".into())
+                                }
+                            },
+                        };
+                        let start = if had_init { 0 } else { 1 };
+                        for (i, v) in items.iter().enumerate().skip(start) {
+                            acc = it.call_value(
+                                &cb,
+                                vec![acc.clone(), v.clone(), Value::Num(i as f64)],
+                                None,
+                            )?;
+                        }
+                        Ok(acc)
+                    })),
+                    "find" => Ok(native("find", move |it, args| {
+                        let cb = args.first().cloned().unwrap_or(Value::Undefined);
+                        for (i, v) in recv.borrow().iter().enumerate() {
+                            if it
+                                .call_value(&cb, vec![v.clone(), Value::Num(i as f64)], None)
+                                .map(|r| r.truthy())
+                                .unwrap_or(false)
+                            {
+                                return Ok(v.clone());
+                            }
+                        }
+                        Ok(Value::Undefined)
+                    })),
+                    "some" => Ok(native("some", move |it, args| {
+                        let cb = args.first().cloned().unwrap_or(Value::Undefined);
+                        for (i, v) in recv.borrow().iter().enumerate() {
+                            if it
+                                .call_value(&cb, vec![v.clone(), Value::Num(i as f64)], None)
+                                .map(|r| r.truthy())
+                                .unwrap_or(false)
+                            {
+                                return Ok(Value::Bool(true));
+                            }
+                        }
+                        Ok(Value::Bool(false))
+                    })),
+                    "every" => Ok(native("every", move |it, args| {
+                        let cb = args.first().cloned().unwrap_or(Value::Undefined);
+                        for (i, v) in recv.borrow().iter().enumerate() {
+                            if !it
+                                .call_value(&cb, vec![v.clone(), Value::Num(i as f64)], None)
+                                .map(|r| r.truthy())
+                                .unwrap_or(true)
+                            {
+                                return Ok(Value::Bool(false));
+                            }
+                        }
+                        Ok(Value::Bool(true))
+                    })),
                     "slice" => Ok(native("slice", move |_it, args| {
                         let len = recv.borrow().len() as f64;
                         let start = norm_index(args.first().map(|v| v.num()).unwrap_or(0.0), len);
@@ -757,10 +916,16 @@ impl Interp {
                     return Err("maximum call depth exceeded".into());
                 }
                 self.depth += 1;
-                let env = Env::new(Some(cl.env.clone()));
+                let env = Env::new_function(Some(cl.env.clone()));
                 for (i, p) in cl.def.params.iter().enumerate() {
-                    let v = args.get(i).cloned().unwrap_or(Value::Undefined);
-                    env.declare(p, v);
+                    let v = match args.get(i) {
+                        Some(v) => v.clone(),
+                        None => match &p.default {
+                            Some(d) => self.eval(d, &env)?,
+                            None => Value::Undefined,
+                        },
+                    };
+                    env.declare(&p.name, v);
                 }
                 // call-site receiver wins over creation-time binding
                 if let Some(t) = &this {
