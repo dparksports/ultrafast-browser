@@ -162,6 +162,33 @@ pub struct Declaration {
 pub struct Rule {
     pub selectors: Vec<Selector>,
     pub declarations: Vec<Declaration>,
+    /// `@media` condition the rule was nested under (None = unconditional).
+    pub media: Option<MediaQuery>,
+}
+
+/// Supported subset of media-query conditions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MediaQuery {
+    pub min_width: Option<f32>,
+    pub max_width: Option<f32>,
+}
+
+impl MediaQuery {
+    /// Evaluate against a CSS-pixel viewport width. Unknown features are
+    /// treated as satisfied (bias toward desktop stylesheets).
+    pub fn matches(&self, viewport_width: f32) -> bool {
+        if let Some(min) = self.min_width {
+            if viewport_width < min {
+                return false;
+            }
+        }
+        if let Some(max) = self.max_width {
+            if viewport_width > max {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -172,7 +199,7 @@ pub struct Stylesheet {
 impl Stylesheet {
     pub fn parse(css: &str) -> Stylesheet {
         let mut sheet = Stylesheet::default();
-        for (selectors_text, body) in split_rules(css) {
+        for (selectors_text, body, media) in split_rules(css) {
             let selectors = selectors_text
                 .split(',')
                 .map(|s| parse_selector(s.trim()))
@@ -185,15 +212,80 @@ impl Stylesheet {
             sheet.rules.push(Rule {
                 selectors,
                 declarations,
+                media,
             });
         }
         sheet
     }
 }
 
-/// Split top-level `selector { body }` chunks; at-rules with blocks (@media …)
-/// are skipped entirely; `@import x;` style statements skipped to `;`.
-fn split_rules(css: &str) -> Vec<(String, String)> {
+/// Outcome of parsing an  condition: Never = block is skipped,
+/// Conditional(mq) = rules apply when mq matches the viewport.
+enum MediaParse {
+    Never,
+    Conditional(Option<MediaQuery>),
+}
+
+/// Parse `screen and (max-width: 400px)` style conditions.
+fn parse_media_condition(head: &str) -> MediaParse {
+    let cond = head
+        .trim_start_matches("@media")
+        .trim()
+        .to_ascii_lowercase();
+    let mut mq = MediaQuery {
+        min_width: None,
+        max_width: None,
+    };
+    let mut saw_print = false;
+    for term in cond.split(" and ") {
+        let term = term.trim();
+        let inner = term
+            .strip_prefix('(')
+            .and_then(|t| t.strip_suffix(')'))
+            .map(|t| t.trim());
+        match inner {
+            Some(feat) => {
+                let Some((name, val)) = feat.split_once(':') else {
+                    return MediaParse::Never;
+                };
+                let name = name.trim().to_ascii_lowercase();
+                let Some(v) = crate::parser::parse_length(val.trim()) else {
+                    return MediaParse::Never;
+                };
+                let px = v.0;
+                match name.as_str() {
+                    "max-width" => {
+                        mq.max_width = Some(mq.max_width.unwrap_or(f32::INFINITY).min(px))
+                    }
+                    "min-width" => mq.min_width = Some(mq.min_width.unwrap_or(0.0).max(px)),
+                    _ => { /* unknown feature: satisfied */ }
+                }
+            }
+            None => {
+                if term == "print" {
+                    saw_print = true;
+                } else if term == "screen" || term == "all" {
+                }
+            }
+        }
+    }
+    if saw_print {
+        MediaParse::Never
+    } else {
+        MediaParse::Conditional(Some(mq))
+    }
+}
+
+/// Split top-level `selector { body }` chunks; `@media` blocks recurse with
+/// their condition attached; other at-rules are skipped.
+fn split_rules(css: &str) -> Vec<(String, String, Option<MediaQuery>)> {
+    split_rules_media(css, None)
+}
+
+fn split_rules_media(
+    css: &str,
+    media: Option<MediaQuery>,
+) -> Vec<(String, String, Option<MediaQuery>)> {
     let text = strip_comments(css);
     let mut out = Vec::new();
     let bytes = text.as_bytes();
@@ -218,7 +310,44 @@ fn split_rules(css: &str) -> Vec<(String, String)> {
         }
         // it's a block: check if at-rule (skip) or normal rule
         if head.starts_with('@') {
-            // skip balanced braces
+            if head
+                .trim_start_matches('@')
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("media")
+            {
+                // recurse into the media block with its condition attached
+                let mut depth = 1;
+                let mut k = j + 1;
+                while k < bytes.len() && depth > 0 {
+                    match bytes[k] {
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                let body_end = if depth == 0 { k - 1 } else { k };
+                let cond_head = if head.len() > 6 { &head[6..] } else { "" };
+                match parse_media_condition(&format!("@media{cond_head}")) {
+                    MediaParse::Never => {
+                        // e.g. @media print — skip the block entirely
+                        i = k;
+                        continue;
+                    }
+                    MediaParse::Conditional(mq) => {
+                        for (sel, body, inner_media) in
+                            split_rules_media(&text[j + 1..body_end], mq)
+                        {
+                            // inner media (nested @media) wins if present
+                            out.push((sel, body, inner_media.or(mq)));
+                        }
+                    }
+                }
+                i = k;
+                continue;
+            }
+            // other at-rules: skip balanced braces
             let mut depth = 1;
             let mut k = j + 1;
             while k < bytes.len() && depth > 0 {
@@ -244,7 +373,7 @@ fn split_rules(css: &str) -> Vec<(String, String)> {
             k += 1;
         }
         let body_end = if depth == 0 { k - 1 } else { k };
-        out.push((head.to_string(), text[j + 1..body_end].to_string()));
+        out.push((head.to_string(), text[j + 1..body_end].to_string(), media));
         i = k;
     }
     out

@@ -50,8 +50,10 @@ fn at_rules_and_comments_skipped() {
         "/* comment */ @media screen { .x { color: red; } } @import url(a.css); \
          p { color: blue; } @supports (a: b) { div { color: green; } }",
     );
-    assert_eq!(sheet.rules.len(), 1);
-    assert_eq!(sheet.rules[0].declarations[0].name, "color");
+    //  rules now parse with their condition attached
+    assert_eq!(sheet.rules.len(), 2);
+    assert!(sheet.rules[0].media.is_some());
+    assert_eq!(sheet.rules[1].declarations[0].name, "color");
 }
 
 #[test]
@@ -130,7 +132,7 @@ fn cascade_for(
     }
     append_child(&doc, el.clone());
     let author = Stylesheet::parse(author_css);
-    compute_styles(&el, ua_stylesheet(), &[&author], None)
+    compute_styles(&el, ua_stylesheet(), &[&author], None, 800.0)
 }
 
 #[test]
@@ -202,9 +204,15 @@ fn em_resolution_against_parent() {
     append_child(&doc, outer.clone());
     append_child(&outer, inner.clone());
     let author = Stylesheet::parse("");
-    let outer_style = compute_styles(&outer, ua_stylesheet(), &[&author], None);
+    let outer_style = compute_styles(&outer, ua_stylesheet(), &[&author], None, 800.0);
     assert_eq!(outer_style.font_size, 20.0);
-    let inner_style = compute_styles(&inner, ua_stylesheet(), &[&author], Some(&outer_style));
+    let inner_style = compute_styles(
+        &inner,
+        ua_stylesheet(),
+        &[&author],
+        Some(&outer_style),
+        800.0,
+    );
     assert_eq!(inner_style.font_size, 30.0);
     assert_eq!(inner_style.margin.left, Some(Length(2.0, LengthUnit::Em))); // unresolved, resolved in layout
 }
@@ -220,8 +228,14 @@ fn inheritance_of_inheritables() {
     append_child(&doc, outer.clone());
     append_child(&outer, inner.clone());
     let author = Stylesheet::parse("");
-    let outer_style = compute_styles(&outer, ua_stylesheet(), &[&author], None);
-    let inner_style = compute_styles(&inner, ua_stylesheet(), &[&author], Some(&outer_style));
+    let outer_style = compute_styles(&outer, ua_stylesheet(), &[&author], None, 800.0);
+    let inner_style = compute_styles(
+        &inner,
+        ua_stylesheet(),
+        &[&author],
+        Some(&outer_style),
+        800.0,
+    );
     // p's UA rule doesn't set color → inherits red; font-size inherits 24px
     assert_eq!(inner_style.color, Color::rgb(255, 0, 0));
     assert_eq!(inner_style.font_size, 24.0);
@@ -249,6 +263,6 @@ fn descendant_selector_against_tree() {
     append_child(&doc, outer.clone());
     append_child(&outer, inner.clone());
     let author = Stylesheet::parse(".wrapper a { color: purple; }");
-    let style = compute_styles(&inner, ua_stylesheet(), &[&author], None);
+    let style = compute_styles(&inner, ua_stylesheet(), &[&author], None, 800.0);
     assert_eq!(style.color, Color::rgb(128, 0, 128));
 }

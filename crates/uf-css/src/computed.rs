@@ -235,6 +235,7 @@ fn collect_sheet<'a>(
     origin: Origin,
     order: &mut usize,
     out: &mut Vec<Candidate<'a>>,
+    viewport_width: f32,
     tag: &str,
     node_id: Option<&str>,
     node_classes: &[String],
@@ -243,6 +244,11 @@ fn collect_sheet<'a>(
     chain_classes: &[Vec<String>],
 ) {
     for rule in &sheet.rules {
+        if let Some(mq) = &rule.media {
+            if !mq.matches(viewport_width) {
+                continue;
+            }
+        }
         for sel in &rule.selectors {
             if sel.matches(
                 tag,
@@ -274,6 +280,7 @@ pub fn compute_styles(
     ua: &Stylesheet,
     authors: &[&Stylesheet],
     parent: Option<&ComputedStyle>,
+    viewport_width: f32,
 ) -> ComputedStyle {
     let Some(elem) = element_data(node) else {
         return parent.cloned().unwrap_or_default();
@@ -306,6 +313,7 @@ pub fn compute_styles(
         Origin::UserAgent,
         &mut order,
         &mut candidates,
+        viewport_width,
         &tag,
         node_id,
         &classes,
@@ -319,6 +327,7 @@ pub fn compute_styles(
             Origin::Author,
             &mut order,
             &mut candidates,
+            viewport_width,
             &tag,
             node_id,
             &classes,

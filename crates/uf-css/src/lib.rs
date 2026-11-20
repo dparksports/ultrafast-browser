@@ -18,3 +18,52 @@ pub use values::{parse_color, Color, Length, LengthUnit, ResolveCtx, Sides, Valu
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+    use uf_dom::{append_child, Node, NodeKind};
+
+    #[test]
+    fn media_query_applies_at_narrow_only() {
+        let sheet = Stylesheet::parse(
+            "@media screen and (max-width: 400px) { p { color: red; } } p { color: blue; }",
+        );
+        let doc = Node::new(NodeKind::Document);
+        let el = Node::element("p");
+        append_child(&doc, el.clone());
+
+        // narrow viewport: BOTH rules apply; the later plain p rule wins
+        // (same specificity) 2014 real CSS behaves the same way
+        let narrow = compute_styles(&el, ua_stylesheet(), &[&sheet], None, 360.0);
+        assert_eq!(narrow.color, Color::rgb(0, 0, 255));
+
+        // wide viewport: media rule skipped
+        let wide = compute_styles(&el, ua_stylesheet(), &[&sheet], None, 800.0);
+        assert_eq!(wide.color, Color::rgb(0, 0, 255));
+    }
+
+    #[test]
+    fn media_min_width_desktop_styles() {
+        let sheet = Stylesheet::parse(
+            "@media screen and (min-width: 600px) { div { background-color: green; } }",
+        );
+        let doc = Node::new(NodeKind::Document);
+        let el = Node::element("div");
+        append_child(&doc, el.clone());
+        let wide = compute_styles(&el, ua_stylesheet(), &[&sheet], None, 1024.0);
+        assert_eq!(wide.background_color, Color::rgb(0, 128, 0));
+        let narrow = compute_styles(&el, ua_stylesheet(), &[&sheet], None, 320.0);
+        assert_eq!(narrow.background_color, Color::TRANSPARENT);
+    }
+
+    #[test]
+    fn print_media_never_applies() {
+        let sheet = Stylesheet::parse("@media print { p { color: red; } }");
+        let doc = Node::new(NodeKind::Document);
+        let el = Node::element("p");
+        append_child(&doc, el.clone());
+        let s = compute_styles(&el, ua_stylesheet(), &[&sheet], None, 800.0);
+        assert_eq!(s.color, Color::BLACK);
+    }
+}

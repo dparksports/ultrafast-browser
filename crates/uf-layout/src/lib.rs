@@ -307,7 +307,7 @@ fn build_tree(
         }
         return None;
     }
-    let style = compute_styles(node, ua, authors, parent_style);
+    let style = compute_styles(node, ua, authors, parent_style, ctx.viewport.0);
     if style.display == Display::None {
         return None;
     }
@@ -315,9 +315,9 @@ fn build_tree(
     let tag = uf_dom::tag_name(node);
     let node_id = node.borrow().id;
     let children = uf_dom::child_elements(node);
-    let has_block_child = children
-        .iter()
-        .any(|c| compute_styles(c, ua, authors, Some(&style)).display == Display::Block);
+    let has_block_child = children.iter().any(|c| {
+        compute_styles(c, ua, authors, Some(&style), ctx.viewport.0).display == Display::Block
+    });
 
     // `a > div` and friends: inline element with block content behaves as block
     let display = if style.display == Display::Inline && has_block_child {
@@ -360,12 +360,17 @@ fn build_tree(
                     }
                     NodeKind::Comment(_) | NodeKind::Doctype(_) => {}
                     NodeKind::Element(_) => {
-                        let cs = compute_styles(c, ua, authors, Some(&box_style));
+                        let cs = compute_styles(c, ua, authors, Some(&box_style), ctx.viewport.0);
                         match cs.display {
                             Display::None => {}
                             Display::Inline
-                                if !element_has_block_child(c, ua, authors, &box_style)
-                                    && box_style.display != Display::Flex =>
+                                if !element_has_block_child(
+                                    c,
+                                    ua,
+                                    authors,
+                                    &box_style,
+                                    ctx.viewport.0,
+                                ) && box_style.display != Display::Flex =>
                             {
                                 append_atom(&mut cur, c, &box_style, ctx, false);
                             }
@@ -394,10 +399,11 @@ fn element_has_block_child(
     ua: &Stylesheet,
     authors: &[&Stylesheet],
     parent: &ComputedStyle,
+    viewport: f32,
 ) -> bool {
     uf_dom::child_elements(node).iter().any(|c| {
         matches!(
-            compute_styles(c, ua, authors, Some(parent)).display,
+            compute_styles(c, ua, authors, Some(parent), viewport).display,
             Display::Block | Display::ListItem
         )
     })
@@ -502,7 +508,8 @@ fn append_atom(
             }
         }
         NodeKind::Element(_) => {
-            let child_style = compute_styles(node, ua_stylesheet(), &[], Some(style));
+            let child_style =
+                compute_styles(node, ua_stylesheet(), &[], Some(style), ctx.viewport.0);
             if child_style.display == Display::None {
                 return;
             }
@@ -1558,7 +1565,7 @@ mod flex_tests {
         let doc = Node::new(NodeKind::Document);
         let el = Node::element("div");
         append_child(&doc, el.clone());
-        let style = uf_css::compute_styles(&el, uf_css::ua_stylesheet(), &[&sheet], None);
+        let style = uf_css::compute_styles(&el, uf_css::ua_stylesheet(), &[&sheet], None, 800.0);
         assert_eq!(style.display, Display::Flex);
         assert_eq!(style.flex_direction, FlexDirection::Column);
         assert_eq!(style.justify_content, JustifyContent::Center);
@@ -1714,7 +1721,7 @@ mod iter1_tests {
         let doc = Node::new(NodeKind::Document);
         let el = Node::element("h1");
         append_child(&doc, el.clone());
-        let s = uf_css::compute_styles(&el, uf_css::ua_stylesheet(), &[&sheet], None);
+        let s = uf_css::compute_styles(&el, uf_css::ua_stylesheet(), &[&sheet], None, 800.0);
         assert_eq!(s.text_transform, uf_css::TextTransform::Uppercase);
         assert!(s.max_width.is_some());
     }
