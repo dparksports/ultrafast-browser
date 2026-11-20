@@ -90,6 +90,8 @@ pub struct Browser {
     pub pending_images: Vec<String>,
     /// set at the end of every ingest_document (sync or event-driven)
     pub just_ingested: bool,
+    /// author stylesheets fetched via <link rel=stylesheet>
+    pub extra_sheets: Vec<uf_css::Stylesheet>,
     /// queued navigation requested from JS (applied after script returns)
     /// queued navigation requested from JS (M4; wired next milestone)
     #[allow(dead_code)]
@@ -115,6 +117,9 @@ pub enum ShellEvent {
     },
     ScriptLoaded {
         code: String,
+    },
+    StylesheetLoaded {
+        css: String,
     },
 }
 
@@ -175,6 +180,7 @@ impl Browser {
             hover: None,
             pending_images: Vec::new(),
             just_ingested: false,
+            extra_sheets: Vec::new(),
             js_navigate: None,
             document_bg: PAGE_BG,
         }
@@ -255,6 +261,8 @@ impl Browser {
     pub fn load(&mut self, url: &str) {
         self.scroll = 0.0;
         self.hover = None;
+        // per-document stylesheets
+        self.extra_sheets.clear();
         self.url_bar = url.to_string();
         if url == WELCOME_URL {
             self.ingest_document(url, WELCOME_HTML.to_string(), url.to_string(), 200);
@@ -316,9 +324,13 @@ impl Browser {
 
         // layout pass 1 (image dims may be unknown)
         let dims = self.images.dims_map();
+        let authors_all: Vec<&uf_css::Stylesheet> = authors
+            .into_iter()
+            .chain(self.extra_sheets.iter())
+            .collect();
         let layout = layout(
             &dom,
-            &authors,
+            &authors_all,
             self.viewport.0 as f32,
             self.viewport.1 as f32,
             self.scale,
@@ -457,12 +469,12 @@ impl Browser {
     pub fn relayout(&mut self) {
         let Some(doc) = &self.doc else { return };
         let author = author_sheets(&doc.dom);
-        let authors: Vec<&Stylesheet> = author.iter().collect();
+        let authors_all: Vec<&Stylesheet> = author.iter().chain(self.extra_sheets.iter()).collect();
         let dims = self.images.dims_map();
         let dom = doc.dom.clone();
         let new_layout = layout(
             &dom,
-            &authors,
+            &authors_all,
             self.viewport.0 as f32,
             self.viewport.1 as f32,
             self.scale,
@@ -728,4 +740,26 @@ fn find_layout_rect(root: &uf_layout::LayoutBox, id: uf_dom::NodeId) -> Option<u
         None
     }
     walk(root, id)
+}
+
+/// Collect `<link rel=stylesheet>` hrefs from the current document.
+pub fn collect_stylesheet_links(dom: &NodeRef, base_url: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for node in uf_dom::walk(dom) {
+        if uf_dom::tag_name(&node) == "link" {
+            let rel = uf_dom::attr(&node, "rel")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if rel.split_whitespace().any(|r| r == "stylesheet") {
+                if let Some(href) = uf_dom::attr(&node, "href") {
+                    if let Some(resolved) = uf_net::resolve(base_url, &href) {
+                        if !out.contains(&resolved) {
+                            out.push(resolved);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }

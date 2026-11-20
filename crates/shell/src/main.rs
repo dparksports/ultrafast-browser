@@ -244,9 +244,17 @@ impl ApplicationHandler<ShellEvent> for App {
                     self.request_frame();
                     return;
                 }
+                ShellEvent::StylesheetLoaded { css } => {
+                    drop(b);
+                    let sheet = uf_css::Stylesheet::parse(&css);
+                    self.browser.borrow_mut().extra_sheets.push(sheet);
+                    self.browser.borrow_mut().relayout();
+                    self.request_frame();
+                    return;
+                }
             }
         }
-        // run inline scripts + queue externals after every document load
+        // run inline scripts + queue externals and external stylesheets
         let externals = js::run_page_scripts(&self.js, &self.browser);
         for src in externals {
             let proxy = self.proxy.clone();
@@ -255,6 +263,22 @@ impl ApplicationHandler<ShellEvent> for App {
                     let _ = proxy.send_event(ShellEvent::ScriptLoaded { code: resp.body });
                 }
                 Err(e) => eprintln!("[js] failed to fetch script {src}: {e}"),
+            });
+        }
+        let css_links = {
+            let b = self.browser.borrow();
+            b.doc
+                .as_ref()
+                .map(|d| browser::collect_stylesheet_links(&d.dom, &d.url))
+                .unwrap_or_default()
+        };
+        for href in css_links {
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || match uf_net::fetch(&href) {
+                Ok(resp) => {
+                    let _ = proxy.send_event(ShellEvent::StylesheetLoaded { css: resp.body });
+                }
+                Err(e) => eprintln!("[css] failed to fetch stylesheet {href}: {e}"),
             });
         }
         self.after_js_mutation();

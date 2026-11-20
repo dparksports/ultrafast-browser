@@ -868,9 +868,9 @@ pub fn run_page_scripts(js: &Rc<RefCell<JsState>>, browser: &Rc<RefCell<Browser>
         refresh_document(js, browser);
         let result = js.borrow().run_code(&code);
         if let Err(e) = result {
+            // keep stderr only: a broken third-party script should not
+            // monopolize the omnibox status
             eprintln!("[js] script error: {e}");
-            let mut b = browser.borrow_mut();
-            b.status = format!("js error: {e}");
         }
     }
     externals
