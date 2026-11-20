@@ -89,6 +89,10 @@ pub fn paint(
         return;
     };
     paint_box(root, pixmap, scroll_y, images, text);
+    // position:fixed boxes are viewport-anchored: painted without scroll
+    for fb in &result.fixed {
+        paint_box(fb, pixmap, 0.0, images, text);
+    }
 }
 
 fn visible(y: f32, h: f32, view_h: f32) -> bool {

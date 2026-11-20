@@ -115,6 +115,25 @@ pub struct LayoutBox {
 }
 
 impl LayoutBox {
+    /// Empty placeholder (used to vacate slots when moving children).
+    pub fn empty_box() -> LayoutBox {
+        LayoutBox {
+            node_id: 0,
+            tag: String::new(),
+            style: ComputedStyle::default(),
+            rect: Rect::default(),
+            padding: SidesF::default(),
+            border: SidesF::default(),
+            margin: SidesF::default(),
+            children: Vec::new(),
+            lines: Vec::new(),
+            all_lines: Vec::new(),
+            marker: None,
+            inline_segments: Vec::new(),
+            flow: Vec::new(),
+        }
+    }
+
     /// Border box = content box expanded by padding + border.
     pub fn border_box(&self) -> Rect {
         Rect {
@@ -160,6 +179,8 @@ pub struct LayoutResult {
     pub content_height: f32,
     pub links: Vec<LinkRect>,
     pub images: Vec<ImageRect>,
+    // position:fixed boxes laid out in viewport coordinates (painted without scroll)
+    pub fixed: Vec<LayoutBox>,
 }
 
 struct Ctx<'a> {
@@ -173,6 +194,7 @@ struct Ctx<'a> {
     hrefs: &'a HashMap<NodeId, String>,
     links: Vec<LinkRect>,
     images: Vec<ImageRect>,
+    fixed_boxes: Vec<LayoutBox>,
 }
 
 impl Ctx<'_> {
@@ -220,6 +242,7 @@ pub fn layout(
         hrefs: &hrefs,
         links: Vec::new(),
         images: Vec::new(),
+        fixed_boxes: Vec::new(),
     };
     let built = build_tree(dom_root, None, ua_stylesheet(), author_sheets, &mut ctx);
     let mut box_root = match built {
@@ -228,6 +251,7 @@ pub fn layout(
             return LayoutResult {
                 root: None,
                 content_height: 0.0,
+                fixed: Vec::new(),
                 links: Vec::new(),
                 images: Vec::new(),
             }
@@ -240,6 +264,7 @@ pub fn layout(
         content_height: y,
         links: ctx.links,
         images: ctx.images,
+        fixed: ctx.fixed_boxes,
     }
 }
 
@@ -576,11 +601,64 @@ fn layout_box(b: &mut LayoutBox, containing_width: f32, x: f32, y_top: &mut f32,
         left: ml,
     };
 
-    let bx = x + ml + b.border.left + b.padding.left;
-    let by = *y_top + mt + b.border.top + b.padding.top;
+    // position:relative shifts the box (and everything in it) from its
+    // normal spot; children laid after this point follow the shift.
+    let (mut bx, mut by) = (
+        x + ml + b.border.left + b.padding.left,
+        *y_top + mt + b.border.top + b.padding.top,
+    );
+    if b.style.position == uf_css::Position::Relative {
+        let off = |l: &Length| ctx.resolve_len(l, b.style.font_size, containing_width);
+        if let Some(t) = b.style.offsets.top {
+            by += off(&t);
+        }
+        if let Some(bt) = b.style.offsets.bottom {
+            by -= off(&bt);
+        }
+        if let Some(lf) = b.style.offsets.left {
+            bx += off(&lf);
+        }
+        if let Some(rt) = b.style.offsets.right {
+            bx -= off(&rt);
+        }
+    }
     b.rect.x = bx;
     b.rect.y = by;
     b.rect.w = width;
+
+    // partition out-of-flow children (absolute/fixed) from the flow
+    let mut positioned: Vec<LayoutBox> = Vec::new();
+    {
+        let mut children = std::mem::take(&mut b.children);
+        let mut flow = std::mem::take(&mut b.flow);
+        let mut new_children: Vec<LayoutBox> = Vec::new();
+        let mut new_flow: Vec<Flow> = Vec::new();
+        for item in flow.drain(..) {
+            match item {
+                Flow::Block(ci) => {
+                    let child = std::mem::replace(&mut children[ci], LayoutBox::empty_box());
+                    if matches!(
+                        child.style.position,
+                        uf_css::Position::Absolute | uf_css::Position::Fixed
+                    ) {
+                        positioned.push(child);
+                    } else {
+                        new_children.push(child);
+                        new_flow.push(Flow::Block(new_children.len() - 1));
+                    }
+                }
+                other => new_flow.push(other),
+            }
+        }
+        // preserve any children not represented in flow (defensive)
+        for c in children.into_iter().rev() {
+            if c.node_id != 0 {
+                new_children.insert(0, c);
+            }
+        }
+        b.children = new_children;
+        b.flow = new_flow;
+    }
 
     // flex container (subset: row/column, gap, justify-content, auto-width
     // children share free space, cross-stretch for row)
@@ -653,6 +731,31 @@ fn layout_box(b: &mut LayoutBox, containing_width: f32, x: f32, y_top: &mut f32,
                 + b.padding.bottom
                 + b.border.bottom
                 + mb;
+            // out-of-flow children against the flex box
+            if !positioned.is_empty() {
+                let cw = b.rect.w;
+                let ch = b.rect.h;
+                let cx = b.rect.x;
+                let cy = b.rect.y;
+                for pb in positioned.iter_mut() {
+                    if pb.style.position == uf_css::Position::Fixed {
+                        let vw = ctx.viewport.0 * ctx.scale;
+                        let vh = ctx.viewport.1 * ctx.scale;
+                        let mut yy = 0.0;
+                        layout_box(pb, vw, 0.0, &mut yy, ctx);
+                        apply_offsets(pb, 0.0, 0.0, vw, vh, ctx);
+                        ctx.fixed_boxes
+                            .push(std::mem::replace(pb, LayoutBox::empty_box()));
+                    } else {
+                        let mut yy = cy;
+                        layout_box(pb, cw, cx, &mut yy, ctx);
+                        apply_offsets(pb, cx, cy, cw, ch, ctx);
+                        // retain the laid-out box for painting (document-anchored)
+                        let laid = std::mem::replace(pb, LayoutBox::empty_box());
+                        b.children.push(laid);
+                    }
+                }
+            }
             return;
         }
 
@@ -679,7 +782,7 @@ fn layout_box(b: &mut LayoutBox, containing_width: f32, x: f32, y_top: &mut f32,
             };
             if dy > 0.0 {
                 for child in &mut b.children {
-                    shift_box(child, dy);
+                    shift_box(child, 0.0, dy);
                 }
                 inner_y += dy;
             }
@@ -737,17 +840,51 @@ fn layout_box(b: &mut LayoutBox, containing_width: f32, x: f32, y_top: &mut f32,
         *y_top +=
             mt + b.border.top + b.padding.top + inner_h + b.padding.bottom + b.border.bottom + mb;
         collect_own_paintables(b, ctx);
-        return;
+    } else {
+        // block children
+        let mut inner_y = by;
+        for child in &mut b.children {
+            layout_box(child, width, bx, &mut inner_y, ctx);
+        }
+        let mut inner_h = if b.children.is_empty() {
+            0.0
+        } else {
+            inner_y - by
+        };
+        if let Some(h) = &b.style.height {
+            let hh = ctx.resolve_len(h, b.style.font_size, containing_width);
+            inner_h = inner_h.max(hh);
+        }
+        b.rect.h = inner_h;
+        *y_top +=
+            mt + b.border.top + b.padding.top + inner_h + b.padding.bottom + b.border.bottom + mb;
     }
 
-    // empty box (or height-only)
-    let mut inner_h = 0.0f32;
-    if let Some(h) = &b.style.height {
-        let hh = ctx.resolve_len(h, b.style.font_size, containing_width);
-        inner_h = inner_h.max(hh);
+    // out-of-flow children: absolute against this box, fixed against viewport
+    if !positioned.is_empty() {
+        let cw = b.rect.w;
+        let ch = b.rect.h;
+        let cx = b.rect.x;
+        let cy = b.rect.y;
+        for pb in positioned.iter_mut() {
+            if pb.style.position == uf_css::Position::Fixed {
+                let vw = ctx.viewport.0 * ctx.scale;
+                let vh = ctx.viewport.1 * ctx.scale;
+                let mut yy = 0.0;
+                layout_box(pb, vw, 0.0, &mut yy, ctx);
+                apply_offsets(pb, 0.0, 0.0, vw, vh, ctx);
+                ctx.fixed_boxes
+                    .push(std::mem::replace(pb, LayoutBox::empty_box()));
+            } else {
+                let mut yy = cy;
+                layout_box(pb, cw, cx, &mut yy, ctx);
+                apply_offsets(pb, cx, cy, cw, ch, ctx);
+                // retain the laid-out box for painting (document-anchored)
+                let laid = std::mem::replace(pb, LayoutBox::empty_box());
+                b.children.push(laid);
+            }
+        }
     }
-    b.rect.h = inner_h;
-    *y_top += mt + b.border.top + b.padding.top + inner_h + b.padding.bottom + b.border.bottom + mb;
 }
 
 /// Register links/images for this box's own lines (no recursion; children are
@@ -1234,14 +1371,41 @@ mod tests {
 }
 
 /// Translate a laid-out subtree vertically by `dy` (used by column justify).
-fn shift_box(b: &mut LayoutBox, dy: f32) {
+fn shift_box(b: &mut LayoutBox, dx: f32, dy: f32) {
+    b.rect.x += dx;
     b.rect.y += dy;
     for line in &mut b.all_lines {
         line.y += dy;
+        for r in &mut line.runs {
+            r.x += dx;
+        }
     }
     b.lines = b.all_lines.clone();
     for c in &mut b.children {
-        shift_box(c, dy);
+        shift_box(c, dx, dy);
+    }
+}
+
+// Apply absolute/fixed offset properties, shifting the laid-out subtree.
+fn apply_offsets(child: &mut LayoutBox, cx: f32, cy: f32, cw: f32, ch: f32, ctx: &Ctx) {
+    let off = &child.style.offsets;
+    let f = child.style.font_size;
+    let res = |l: &Length| ctx.resolve_len(l, f, cw);
+    let bb = child.border_box();
+    let mut dx = 0.0;
+    let mut dy = 0.0;
+    if let Some(l) = &off.left {
+        dx = cx + res(l) - bb.x;
+    } else if let Some(r) = &off.right {
+        dx = cx + cw - bb.w - res(r) - bb.x;
+    }
+    if let Some(t) = &off.top {
+        dy = cy + res(t) - bb.y;
+    } else if let Some(bt) = &off.bottom {
+        dy = cy + ch - bb.h - res(bt) - bb.y;
+    }
+    if dx != 0.0 || dy != 0.0 {
+        shift_box(child, dx, dy);
     }
 }
 
@@ -1553,5 +1717,113 @@ mod iter1_tests {
         let s = uf_css::compute_styles(&el, uf_css::ua_stylesheet(), &[&sheet], None);
         assert_eq!(s.text_transform, uf_css::TextTransform::Uppercase);
         assert!(s.max_width.is_some());
+    }
+}
+
+#[cfg(test)]
+mod position_tests {
+    use super::*;
+    use uf_dom::{append_child, append_text, Node};
+
+    fn make_text() -> TextSystem {
+        TextSystem::new()
+    }
+
+    fn doc_with(children: &[NodeRef]) -> NodeRef {
+        let doc = Node::new(NodeKind::Document);
+        let html = Node::element("html");
+        let body = Node::element("body");
+        append_child(&doc, html.clone());
+        append_child(&html, body.clone());
+        for c in children {
+            append_child(&body, c.clone());
+        }
+        doc
+    }
+
+    fn styled_div(style: &str, text: &str) -> NodeRef {
+        let d = Node::element("div");
+        if let NodeKind::Element(e) = &mut d.borrow_mut().kind {
+            e.set_attr("style", style);
+        }
+        append_text(&d, text);
+        d
+    }
+
+    fn plain_div() -> NodeRef {
+        let d = Node::element("div");
+        append_text(&d, "flow");
+        d
+    }
+
+    #[test]
+    fn absolute_offsets_position_and_skip_flow() {
+        let abs = styled_div(
+            "position: absolute; top: 40px; left: 100px; width: 50px; height: 20px",
+            "abs",
+        );
+        let flow = plain_div();
+        let doc = doc_with(&[abs, flow]);
+        let mut text = make_text();
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        let body = &r.root.unwrap().children[0];
+        let kids = &body.children;
+        assert_eq!(kids.len(), 2);
+        // laid absolute box is appended after in-flow children
+        let abs_box = &kids[1];
+        assert_eq!(abs_box.rect.x, 100.0 + 8.0); // body margin offset
+        assert_eq!(abs_box.rect.y, 40.0 + 8.0);
+        // flow sibling is NOT pushed down by the absolute box
+        assert_eq!(kids[0].rect.y, 8.0);
+    }
+
+    #[test]
+    fn fixed_boxes_collected_viewport_anchored() {
+        let bar = styled_div(
+            "position: fixed; top: 0; left: 0; width: 100%; height: 30px",
+            "bar",
+        );
+        let doc = doc_with(&[bar, plain_div()]);
+        let mut text = make_text();
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        assert_eq!(r.fixed.len(), 1, "fixed box moved out of flow");
+        let fb = &r.fixed[0];
+        assert_eq!(fb.rect.y, 0.0, "viewport-anchored");
+        assert_eq!(fb.rect.x, 0.0);
+        assert_eq!(fb.rect.w, 800.0);
+        // not painted inside the scrolling tree
+        let body = &r.root.unwrap().children[0];
+        assert_eq!(body.children.len(), 1, "only the flow sibling remains");
+    }
+
+    #[test]
+    fn relative_offsets_shift_box() {
+        let rel = styled_div("position: relative; top: 15px; left: 25px", "rel");
+        let plain = plain_div();
+        let doc = doc_with(&[rel, plain]);
+        let mut text = make_text();
+        let _r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        let body = &r.root.unwrap().children[0];
+        let kids = &body.children;
+        assert_eq!(kids[0].rect.x, 8.0 + 25.0);
+        assert_eq!(kids[0].rect.y, 8.0 + 15.0);
+        // in-flow: the sibling still stacks right below the ORIGINAL slot
+        assert_eq!(kids[1].rect.y, kids[0].rect.y - 15.0 + kids[0].rect.h);
+    }
+
+    #[test]
+    fn absolute_bottom_right_align() {
+        let abs = styled_div(
+            "position: absolute; bottom: 10px; right: 10px; width: 60px; height: 20px",
+            "corner",
+        );
+        let doc = doc_with(&[abs]);
+        let mut text = make_text();
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        let body = &r.root.unwrap().children[0];
+        let abs_box = &body.children[0];
+        // body content spans x 8..792, y 8..8+h; container height = 20
+        assert!((abs_box.rect.x + abs_box.rect.w - (792.0 - 10.0)).abs() < 0.01);
     }
 }

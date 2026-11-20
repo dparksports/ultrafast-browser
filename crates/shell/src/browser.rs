@@ -507,6 +507,7 @@ impl Browser {
 
     pub fn paint(&mut self, pixmap: &mut Pixmap) {
         let empty = LayoutResult {
+            fixed: Vec::new(),
             root: None,
             content_height: 0.0,
             links: Vec::new(),

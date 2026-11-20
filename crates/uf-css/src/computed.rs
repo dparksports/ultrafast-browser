@@ -51,6 +51,14 @@ pub enum WhiteSpace {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Position {
+    Static,
+    Relative,
+    Absolute,
+    Fixed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TextTransform {
     None,
     Uppercase,
@@ -102,6 +110,8 @@ pub struct ComputedStyle {
     pub border_radius: Option<Length>,
     pub background_image: Option<String>,
     pub opacity: f32,
+    pub position: Position,
+    pub offsets: Sides<Option<Length>>,
 }
 
 fn zero_px() -> Length {
@@ -142,6 +152,13 @@ impl Default for ComputedStyle {
             border_radius: None,
             background_image: None,
             opacity: 1.0,
+            position: Position::Static,
+            offsets: Sides {
+                top: None,
+                right: None,
+                bottom: None,
+                left: None,
+            },
         }
     }
 }
@@ -191,6 +208,8 @@ struct Partial {
     border_radius: Option<Length>,
     background_image: Option<String>,
     opacity: Option<f32>,
+    position: Option<Position>,
+    offsets: Option<Sides<Option<Length>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -405,6 +424,8 @@ fn finish(p: Partial, parent: Option<&ComputedStyle>) -> ComputedStyle {
         background_image: p.background_image.clone(),
         // opacity is NOT inherited (spec)
         opacity: p.opacity.unwrap_or(1.0),
+        position: p.position.unwrap_or(def.position),
+        offsets: p.offsets.unwrap_or(def.offsets),
     }
 }
 
@@ -640,6 +661,34 @@ fn apply(p: &mut Partial, decl: &Declaration, parent: Option<&ComputedStyle>) {
             if let Value::Number(n) = v {
                 p.opacity = Some(n.clamp(0.0, 1.0));
             }
+        }
+        "position" => {
+            if let Value::Keyword(k) = v {
+                p.position = match k.as_str() {
+                    "relative" => Some(Position::Relative),
+                    "absolute" => Some(Position::Absolute),
+                    "fixed" => Some(Position::Fixed),
+                    // static and sticky (degraded) are normal-flow
+                    "sticky" | "static" => Some(Position::Static),
+                    _ => None,
+                };
+            }
+        }
+        "top" | "right" | "bottom" | "left" => {
+            let mut s = p.offsets.unwrap_or_default();
+            let slot = match name {
+                "top" => &mut s.top,
+                "right" => &mut s.right,
+                "bottom" => &mut s.bottom,
+                _ => &mut s.left,
+            };
+            *slot = match v {
+                Value::Length(l) => Some(*l),
+                Value::Number(n) if *n == 0.0 => Some(Length(0.0, LengthUnit::Px)),
+                Value::Auto | Value::None => None,
+                _ => None,
+            };
+            p.offsets = Some(s);
         }
         _ => {}
     }
