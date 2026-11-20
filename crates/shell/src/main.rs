@@ -298,6 +298,24 @@ impl ApplicationHandler<ShellEvent> for App {
                     } else {
                         CursorIcon::Default
                     });
+                    // hover feedback: remember link; repaint if it changed
+                    let changed = {
+                        let mut b = self.browser.borrow_mut();
+                        let same = match (&b.hover, &over_link) {
+                            (Some(a), Some(nl)) => a.href == nl.href && a.node_id == nl.node_id,
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if !same {
+                            b.hover = over_link.clone();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        self.request_frame();
+                    }
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {

@@ -78,12 +78,14 @@ pub struct TextSystem {
     font_system: RefCell<FontSystem>,
     swash: RefCell<SwashCache>,
     cache: HashMap<FontSpec, CacheSlot>,
+    total_words: usize,
 }
 
 impl TextSystem {
     pub fn new() -> Self {
         TextSystem {
             font_system: RefCell::new(FontSystem::new()),
+            total_words: 0,
             swash: RefCell::new(SwashCache::new()),
             cache: HashMap::new(),
         }
@@ -171,7 +173,14 @@ impl TextSystem {
         });
         let rc = Rc::new(shaped);
         self.slot(spec).words.insert(key, rc.clone());
+        self.total_words += 1;
         rc
+    }
+
+    // Drop all cached shaping (called per document load).
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+        self.total_words = 0;
     }
 
     /// Space advance for a font spec.
@@ -261,5 +270,30 @@ mod tests {
         let w2 = ts.shape_word("M", &bold);
         // widths may differ per family availability; just ensure both shape
         assert!(w1.width > 0.0 && w2.width > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn cache_cap_drops_entries() {
+        let mut ts = TextSystem::new();
+        if ts.font_count() == 0 {
+            return;
+        }
+        let spec = FontSpec {
+            size_px: 16.0,
+            weight: 400,
+            italic: false,
+            family: FamilyKind::Sans,
+        };
+        for i in 0..200 {
+            ts.shape_word(&format!("word{i}"), &spec);
+        }
+        assert!(ts.total_words > 0);
+        ts.clear_cache();
+        assert_eq!(ts.total_words, 0);
     }
 }

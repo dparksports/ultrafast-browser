@@ -85,6 +85,8 @@ pub struct Browser {
     pub loading: bool,
     /// <title> text of the current document (window title)
     pub doc_title: String,
+    /// link currently under the cursor (hover feedback)
+    pub hover: Option<uf_layout::LinkRect>,
     pub pending_images: Vec<String>,
     /// set at the end of every ingest_document (sync or event-driven)
     pub just_ingested: bool,
@@ -170,6 +172,7 @@ impl Browser {
             status: String::from("ready"),
             loading: false,
             doc_title: String::new(),
+            hover: None,
             pending_images: Vec::new(),
             just_ingested: false,
             js_navigate: None,
@@ -251,6 +254,7 @@ impl Browser {
 
     pub fn load(&mut self, url: &str) {
         self.scroll = 0.0;
+        self.hover = None;
         self.url_bar = url.to_string();
         if url == WELCOME_URL {
             self.ingest_document(url, WELCOME_HTML.to_string(), url.to_string(), 200);
@@ -379,6 +383,7 @@ impl Browser {
             format!("{} — HTTP {}", final_url, status)
         };
         self.queue_background_images();
+        self.text.clear_cache();
         self.fetch_pending_images();
         self.just_ingested = true;
     }
@@ -510,6 +515,20 @@ impl Browser {
             );
             uf_render::blit_pixmap(pixmap, &page, 0, bar as i32);
         }
+        // hover highlight under the cursor
+        if let Some(hv) = &self.hover {
+            let page_y = hv.rect.y - self.scroll + bar as f32;
+            if page_y + hv.rect.h > bar as f32 && page_y < pixmap.height() as f32 {
+                uf_render::fill_rect(
+                    pixmap,
+                    hv.rect.x,
+                    page_y,
+                    hv.rect.w,
+                    hv.rect.h,
+                    uf_css::Color::rgba(88, 101, 242, 40),
+                );
+            }
+        }
         self.paint_scrollbar(pixmap);
         self.paint_omnibox(pixmap);
     }
@@ -572,6 +591,8 @@ impl Browser {
         };
         let shown = if self.omnibox_focus {
             self.url_bar.clone()
+        } else if let Some(h) = &self.hover {
+            h.href.clone()
         } else {
             self.status.clone()
         };
