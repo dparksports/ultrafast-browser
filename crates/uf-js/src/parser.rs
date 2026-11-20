@@ -46,6 +46,11 @@ pub enum Expr {
     Object(Vec<(String, Expr)>),
     Array(Vec<Expr>),
     Func(Rc<FuncDef>),
+    Class(Rc<ClassDef>),
+    New {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
     Cond {
         c: Box<Expr>,
         t: Box<Expr>,
@@ -59,6 +64,21 @@ use std::rc::Rc;
 pub enum Prop {
     Ident(String),
     Computed(Box<Expr>),
+}
+
+#[derive(Debug, Clone)]
+pub enum Binding {
+    Ident(String),
+    Object(Vec<(String, String)>),
+    Array(Vec<String>),
+}
+
+#[derive(Debug, Clone)]
+pub struct ClassDef {
+    pub name: String,
+    pub ctor: Option<FuncDef>,
+    pub methods: Vec<(String, FuncDef)>,
+    pub statics: Vec<(String, FuncDef)>,
 }
 
 #[derive(Debug, Clone)]
@@ -84,7 +104,8 @@ pub enum VarKind {
 #[derive(Debug, Clone)]
 pub enum Stmt {
     Expr(Expr),
-    Var(Vec<(String, Option<Expr>)>, VarKind),
+    Var(Vec<(Binding, Option<Expr>)>, VarKind),
+    ClassDecl(Rc<ClassDef>),
     Func(Rc<FuncDef>),
     If {
         c: Expr,
@@ -122,7 +143,7 @@ pub enum Stmt {
 
 #[derive(Debug, Clone)]
 pub enum ForInit {
-    Var(Vec<(String, Option<Expr>)>, VarKind),
+    Var(Vec<(Binding, Option<Expr>)>, VarKind),
     Expr(Expr),
 }
 
@@ -212,6 +233,10 @@ impl Parser {
                 let decl = self.var_decl()?;
                 self.eat_punct(";");
                 Ok(Stmt::Var(decl, kind))
+            }
+            Tok::Keyword(Kw::Class) => {
+                let def = self.class_decl()?;
+                Ok(Stmt::ClassDecl(Rc::new(def)))
             }
             Tok::Keyword(Kw::Function) => {
                 self.pos += 1;
@@ -352,11 +377,11 @@ impl Parser {
         Ok(out)
     }
 
-    fn var_decl(&mut self) -> Result<Vec<(String, Option<Expr>)>, String> {
+    fn var_decl(&mut self) -> Result<Vec<(Binding, Option<Expr>)>, String> {
         self.pos += 1; // var/let/const
         let mut out = Vec::new();
         loop {
-            let name = self.expect_ident()?;
+            let name = self.binding()?;
             let init = if self.eat_punct("=") {
                 Some(self.assignment()?)
             } else {
@@ -725,11 +750,11 @@ impl Parser {
                 Ok(Expr::Func(Rc::new(def)))
             }
             Tok::Keyword(Kw::New) => {
-                // `new X(args)` treated as plain call
+                // `new X(args)` -> Expr::New; `new X` (no args) -> New with none
                 let callee = self.primary()?;
+                let mut args = Vec::new();
                 if matches!(self.peek(), Tok::Punct("(")) {
                     self.pos += 1;
-                    let mut args = Vec::new();
                     while !matches!(self.peek(), Tok::Punct(")")) {
                         args.push(self.assignment()?);
                         if !self.eat_punct(",") {
@@ -737,13 +762,11 @@ impl Parser {
                         }
                     }
                     self.expect_punct(")")?;
-                    Ok(Expr::Call {
-                        callee: Box::new(callee),
-                        args,
-                    })
-                } else {
-                    Ok(callee)
                 }
+                Ok(Expr::New {
+                    callee: Box::new(callee),
+                    args,
+                })
             }
             Tok::Ident(name) => Ok(Expr::Ident(name)),
             Tok::Punct("(") => {
@@ -832,5 +855,105 @@ impl Parser {
             iterable,
             body,
         }))
+    }
+}
+
+impl Parser {
+    /// binding target: ident, `{a, b}` object pattern, or `[x, y]` array pattern
+    fn binding(&mut self) -> Result<Binding, String> {
+        match self.next() {
+            Tok::Ident(s) => Ok(Binding::Ident(s)),
+            Tok::Punct("{") => {
+                let mut pairs = Vec::new();
+                while !matches!(self.peek(), Tok::Punct("}")) {
+                    let prop = match self.next() {
+                        Tok::Ident(s) => s,
+                        Tok::Str(s) => s,
+                        other => return Err(format!("bad object pattern key {other:?}")),
+                    };
+                    // {name: alias} rename syntax
+                    let local = if self.eat_punct(":") {
+                        self.expect_ident()?
+                    } else {
+                        prop.clone()
+                    };
+                    pairs.push((prop, local));
+                    if !self.eat_punct(",") {
+                        break;
+                    }
+                }
+                self.expect_punct("}")?;
+                Ok(Binding::Object(pairs))
+            }
+            Tok::Punct("[") => {
+                let mut names = Vec::new();
+                while !matches!(self.peek(), Tok::Punct("]")) {
+                    names.push(self.expect_ident()?);
+                    if !self.eat_punct(",") {
+                        break;
+                    }
+                }
+                self.expect_punct("]")?;
+                Ok(Binding::Array(names))
+            }
+            other => Err(format!("bad binding target {other:?}")),
+        }
+    }
+
+    /// class declaration: class Name { ctor, methods, statics }
+    fn class_decl(&mut self) -> Result<ClassDef, String> {
+        self.pos += 1; // class
+        let name = self.expect_ident()?;
+        self.expect_punct("{")?;
+        let mut ctor = None;
+        let mut methods = Vec::new();
+        let mut statics = Vec::new();
+        while !matches!(self.peek(), Tok::Punct("}")) {
+            let is_static = matches!(self.peek(), Tok::Ident(s) if s == "static") && {
+                self.pos += 1;
+                true
+            };
+            let mname = self.expect_ident()?;
+            self.expect_punct("(")?;
+            let mut params = Vec::new();
+            while !matches!(self.peek(), Tok::Punct(")")) {
+                let pname = self.expect_ident()?;
+                let default = if self.eat_punct("=") {
+                    Some(self.assignment()?)
+                } else {
+                    None
+                };
+                params.push(Param {
+                    name: pname,
+                    default,
+                });
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+            self.expect_punct(")")?;
+            self.expect_punct("{")?;
+            let body = self.block_body()?;
+            self.expect_punct("}")?;
+            let def = FuncDef {
+                name: Some(mname.clone()),
+                params,
+                body,
+            };
+            if mname == "constructor" && !is_static {
+                ctor = Some(def);
+            } else if is_static {
+                statics.push((mname, def));
+            } else {
+                methods.push((mname, def));
+            }
+        }
+        self.expect_punct("}")?;
+        Ok(ClassDef {
+            name,
+            ctor,
+            methods,
+            statics,
+        })
     }
 }

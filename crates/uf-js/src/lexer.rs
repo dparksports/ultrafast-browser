@@ -41,6 +41,7 @@ pub enum Kw {
     Catch,
     Finally,
     Throw,
+    Class,
 }
 
 impl Kw {
@@ -67,6 +68,7 @@ impl Kw {
             Kw::Catch => "catch",
             Kw::Finally => "finally",
             Kw::Throw => "throw",
+            Kw::Class => "class",
         }
     }
 
@@ -93,6 +95,7 @@ impl Kw {
             "catch" => Kw::Catch,
             "finally" => Kw::Finally,
             "throw" => Kw::Throw,
+            "class" => Kw::Class,
             _ => return None,
         })
     }

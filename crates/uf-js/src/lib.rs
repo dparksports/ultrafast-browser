@@ -782,3 +782,51 @@ fn scratch_lex() {
     let t = crate::lexer::tokenize("x => x % 2 === 0").unwrap();
     println!("{:?}", t);
 }
+
+#[cfg(test)]
+mod iter8_tests {
+    use super::*;
+
+    #[test]
+    fn new_with_plain_function_constructor() {
+        let v = run("function Point(x, y) { this.x = x; this.y = y; }
+             var p = new Point(3, 4);
+             p.x + p.y")
+        .unwrap();
+        assert_eq!(v, Value::Num(7.0));
+    }
+
+    #[test]
+    fn class_syntax_construction_and_methods() {
+        let v = run("class Point {
+                 constructor(x, y) { this.x = x; this.y = y; }
+                 sum() { return this.x + this.y; }
+             }
+             var p = new Point(3, 4);
+             p.sum()")
+        .unwrap();
+        assert_eq!(v, Value::Num(7.0));
+    }
+
+    #[test]
+    fn class_static_methods() {
+        let v = run("class Math2 {
+                 static double(n) { return n * 2; }
+             }
+             Math2.double(21)")
+        .unwrap();
+        assert_eq!(v, Value::Num(42.0));
+    }
+
+    #[test]
+    fn object_destructuring() {
+        let v = run("const {a, b} = {a: 1, b: 2}; a + b").unwrap();
+        assert_eq!(v, Value::Num(3.0));
+    }
+
+    #[test]
+    fn array_destructuring() {
+        let v = run("const [x, y] = [10, 20]; y - x").unwrap();
+        assert_eq!(v, Value::Num(10.0));
+    }
+}

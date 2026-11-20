@@ -14,6 +14,7 @@ use uf_dom::NodeRef;
 
 pub type NativeFn = Rc<dyn Fn(&mut Interp, Vec<Value>) -> Result<Value, String>>;
 
+// (Value has manual Debug below; Clone derived on the enum)
 #[derive(Clone)]
 pub enum Value {
     Num(f64),
@@ -25,6 +26,7 @@ pub enum Value {
     Array(Rc<RefCell<Vec<Value>>>),
     Function(Rc<Closure>),
     Native(Rc<NativeVal>),
+    Class(Rc<ClassVal>),
     DomNode(NodeRef),
     /// `.style` accessor over a DOM node's inline style attribute.
     StyleProxy(NodeRef),
@@ -168,9 +170,9 @@ impl Value {
             Value::Native(n) => format!("function {}() {{ [native code] }}", n.name),
             Value::DomNode(_) => "[object Node]".into(),
             Value::StyleProxy(_) => "[object CSSStyleDeclaration]".into(),
+            Value::Class(_) => "[class]".into(),
         }
     }
-
     pub fn type_name(&self) -> &'static str {
         match self {
             Value::Num(_) => "number",
@@ -181,7 +183,8 @@ impl Value {
             | Value::Object(_)
             | Value::Array(_)
             | Value::DomNode(_)
-            | Value::StyleProxy(_) => "object",
+            | Value::StyleProxy(_)
+            | Value::Class(_) => "object",
             Value::Function(_) | Value::Native(_) => "function",
         }
     }
@@ -284,22 +287,25 @@ impl Interp {
             return Err("maximum call depth exceeded".into());
         }
         match stmt {
+            Stmt::ClassDecl(def) => {
+                // declare the class value (constructor + methods attached at construction)
+                let v = self.eval(&Expr::Class(def.clone()), env)?;
+                env.declare(&def.name, v);
+                Ok((Value::Undefined, Flow::Normal))
+            }
             Stmt::Empty => Ok((Value::Undefined, Flow::Normal)),
             Stmt::Expr(e) => {
                 let v = self.eval(e, env)?;
                 Ok((v, Flow::Normal))
             }
             Stmt::Var(decls, kind) => {
-                for (name, init) in decls {
+                for (binding, init) in decls {
                     let v = match init {
                         Some(e) => self.eval(e, env)?,
                         None => Value::Undefined,
                     };
                     // var hoists to function scope; let/const are block-scoped
-                    match kind {
-                        VarKind::Var => env.declare_var(name, v),
-                        _ => env.declare(name, v),
-                    }
+                    self.bind(binding.clone(), v, *kind, env)?;
                 }
                 Ok((Value::Undefined, Flow::Normal))
             }
@@ -373,15 +379,12 @@ impl Interp {
                 let loop_env = Env::new(Some(env.clone()));
                 match init {
                     Some(ForInit::Var(decls, kind)) => {
-                        for (name, e) in decls {
+                        for (binding, e) in decls {
                             let v = match e {
                                 Some(e) => self.eval(e, &loop_env)?,
                                 None => Value::Undefined,
                             };
-                            match kind {
-                                VarKind::Var => loop_env.declare_var(name, v),
-                                _ => loop_env.declare(name, v),
-                            }
+                            self.bind(binding.clone(), v, *kind, &loop_env)?;
                         }
                     }
                     Some(ForInit::Expr(e)) => {
@@ -458,6 +461,13 @@ impl Interp {
             Expr::Null => Ok(Value::Null),
             Expr::Undefined => Ok(Value::Undefined),
             Expr::Ident(name) => Ok(env.lookup(name).unwrap_or(Value::Undefined)),
+            Expr::Class(def) => Ok(Value::Class(Rc::new(ClassVal {
+                name: def.name.clone(),
+                ctor: def.ctor.clone(),
+                methods: def.methods.clone(),
+                statics: def.statics.clone(),
+                env: env.clone(),
+            }))),
             Expr::Func(def) => Ok(Value::Function(Rc::new(Closure {
                 def: def.clone(),
                 env: env.clone(),
@@ -477,6 +487,14 @@ impl Interp {
                     vals.push(self.eval(item, env)?);
                 }
                 Ok(Value::Array(Rc::new(RefCell::new(vals))))
+            }
+            Expr::New { callee, args } => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.eval(a, env)?);
+                }
+                let f = self.eval(callee, env)?;
+                self.construct(&f, vals)
             }
             Expr::Cond { c, t, f } => {
                 if self.eval(c, env)?.truthy() {
@@ -865,6 +883,19 @@ impl Interp {
             Value::Undefined | Value::Null => Err(format!(
                 "Cannot read properties of undefined (reading '{key}')"
             )),
+            Value::Class(cv) => {
+                // static members live on the class itself
+                for (sname, sdef) in &cv.statics {
+                    if sname == key {
+                        return Ok(Value::Function(Rc::new(Closure {
+                            def: Rc::new(sdef.clone()),
+                            env: cv.env.clone(),
+                            this: None,
+                        })));
+                    }
+                }
+                Ok(Value::Undefined)
+            }
             Value::Object(o) => Ok(o.borrow().get(key)),
             // DOM property access is host-provided via `dom_get_member` hook
             Value::DomNode(_) | Value::StyleProxy(_) => Rc::clone(&self.dom_member)(self, obj, key),
@@ -998,4 +1029,126 @@ where
         name: name.to_string(),
         f: Rc::new(f),
     }))
+}
+
+impl Interp {
+    /// `new F(args)`: fresh object as `this`; constructor returning an object
+    /// wins, otherwise the fresh object comes back.
+    pub fn construct(&mut self, f: &Value, args: Vec<Value>) -> Result<Value, String> {
+        let fresh = Value::Object(Rc::new(RefCell::new(Obj::default())));
+        match f {
+            Value::Class(cv) => {
+                // fresh object + attach instance methods
+                if let Value::Object(o) = &fresh {
+                    for (mname, mdef) in &cv.methods {
+                        let clos = Value::Function(Rc::new(Closure {
+                            def: Rc::new(mdef.clone()),
+                            env: cv.env.clone(),
+                            this: None,
+                        }));
+                        o.borrow_mut().set(mname, clos);
+                    }
+                }
+                // run the constructor with this = fresh
+                if let Some(ctor) = &cv.ctor {
+                    let clos = Value::Function(Rc::new(Closure {
+                        def: Rc::new(ctor.clone()),
+                        env: cv.env.clone(),
+                        this: None,
+                    }));
+                    let mut call_args = vec![fresh.clone()];
+                    call_args.extend(args);
+                    // strip the synthetic `this` we just pushed: call with real args
+                    call_args.remove(0);
+                    self.call_value(&clos, call_args, Some(fresh.clone()))?;
+                }
+                Ok(fresh)
+            }
+            Value::Function(cl) => {
+                if self.depth > 500 {
+                    return Err("maximum call depth exceeded".into());
+                }
+                self.depth += 1;
+                let env = Env::new_function(Some(cl.env.clone()));
+                for (i, p) in cl.def.params.iter().enumerate() {
+                    let v = match args.get(i) {
+                        Some(v) => v.clone(),
+                        None => match &p.default {
+                            Some(d) => self.eval(d, &env)?,
+                            None => Value::Undefined,
+                        },
+                    };
+                    env.declare(&p.name, v);
+                }
+                env.declare("this", fresh.clone());
+                let result = self.exec_block(&cl.def.body, &env);
+                self.depth -= 1;
+                match result? {
+                    (v, Flow::Return) => match v {
+                        Value::Object(_) | Value::DomNode(_) => Ok(v),
+                        _ => Ok(fresh),
+                    },
+                    _ => Ok(fresh),
+                }
+            }
+            Value::Native(n) => {
+                // native constructors receive the fresh object as first arg
+                (n.f)(self, {
+                    let mut a = vec![fresh.clone()];
+                    a.extend(args);
+                    a
+                })
+            }
+            _ => Err(format!("{} is not a constructor", f.str_value())),
+        }
+    }
+}
+
+impl Interp {
+    /// Bind a (possibly destructuring) pattern to a value.
+    pub fn bind(
+        &mut self,
+        binding: crate::parser::Binding,
+        v: Value,
+        kind: crate::parser::VarKind,
+        env: &Rc<Env>,
+    ) -> Result<(), String> {
+        use crate::parser::Binding as B;
+        let declare = |name: &str, val: Value, env: &Rc<Env>, kind: VarKind| match kind {
+            VarKind::Var => env.declare_var(name, val),
+            _ => env.declare(name, val),
+        };
+        match binding {
+            B::Ident(name) => {
+                declare(&name, v, env, kind);
+                Ok(())
+            }
+            B::Object(pairs) => {
+                for (prop, local) in pairs {
+                    let item = self.get_member(&v, &prop)?;
+                    declare(&local, item, env, kind);
+                }
+                Ok(())
+            }
+            B::Array(names) => {
+                let arr = match &v {
+                    Value::Array(a) => a.borrow().clone(),
+                    _ => return Err("array destructuring requires an array".into()),
+                };
+                for (i, n) in names.into_iter().enumerate() {
+                    let item = arr.get(i).cloned().unwrap_or(Value::Undefined);
+                    declare(&n, item, env, kind);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+pub struct ClassVal {
+    pub name: String,
+    pub ctor: Option<FuncDef>,
+    pub methods: Vec<(String, FuncDef)>,
+    pub statics: Vec<(String, FuncDef)>,
+    pub env: Rc<Env>,
 }
