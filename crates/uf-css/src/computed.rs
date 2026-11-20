@@ -99,6 +99,9 @@ pub struct ComputedStyle {
     pub flex_direction: FlexDirection,
     pub justify_content: JustifyContent,
     pub gap: Option<Length>,
+    pub border_radius: Option<Length>,
+    pub background_image: Option<String>,
+    pub opacity: f32,
 }
 
 fn zero_px() -> Length {
@@ -136,6 +139,9 @@ impl Default for ComputedStyle {
             flex_direction: FlexDirection::Row,
             justify_content: JustifyContent::FlexStart,
             gap: None,
+            border_radius: None,
+            background_image: None,
+            opacity: 1.0,
         }
     }
 }
@@ -182,6 +188,9 @@ struct Partial {
     flex_direction: Option<FlexDirection>,
     justify_content: Option<JustifyContent>,
     gap: Option<Length>,
+    border_radius: Option<Length>,
+    background_image: Option<String>,
+    opacity: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -325,6 +334,7 @@ pub fn compute_styles(
 }
 
 fn finish(p: Partial, parent: Option<&ComputedStyle>) -> ComputedStyle {
+    // opacity inherits multiply? No 2014 per spec opacity is NOT inherited; default 1.0
     let def = ComputedStyle::default();
     let inherit = |set: Option<Color>, fb: Color, inheritable: bool| -> Color {
         set.or_else(|| {
@@ -391,6 +401,10 @@ fn finish(p: Partial, parent: Option<&ComputedStyle>) -> ComputedStyle {
         flex_direction: p.flex_direction.unwrap_or(def.flex_direction),
         justify_content: p.justify_content.unwrap_or(def.justify_content),
         gap: p.gap,
+        border_radius: p.border_radius,
+        background_image: p.background_image.clone(),
+        // opacity is NOT inherited (spec)
+        opacity: p.opacity.unwrap_or(1.0),
     }
 }
 
@@ -418,7 +432,7 @@ fn apply(p: &mut Partial, decl: &Declaration, parent: Option<&ComputedStyle>) {
                 _ => None,
             }
         }
-        "background-color" | "background" => {
+        "background-color" => {
             if let Value::Color(c) = v {
                 p.background_color = Some(*c);
             }
@@ -603,6 +617,28 @@ fn apply(p: &mut Partial, decl: &Declaration, parent: Option<&ComputedStyle>) {
         "gap" => {
             if let Value::Length(l) = v {
                 p.gap = Some(*l);
+            }
+        }
+        "border-radius" => {
+            if let Value::Length(l) = v {
+                p.border_radius = Some(*l);
+            }
+        }
+        "background-image" => {
+            if let Value::Url(u) = v {
+                p.background_image = Some(u.clone());
+            }
+        }
+        "background" => {
+            if let Value::Url(u) = v {
+                p.background_image = Some(u.clone());
+            } else if let Value::Color(c) = v {
+                p.background_color = Some(*c);
+            }
+        }
+        "opacity" => {
+            if let Value::Number(n) = v {
+                p.opacity = Some(n.clamp(0.0, 1.0));
             }
         }
         _ => {}

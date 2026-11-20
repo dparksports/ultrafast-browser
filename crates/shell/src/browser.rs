@@ -378,6 +378,7 @@ impl Browser {
         } else {
             format!("{} — HTTP {}", final_url, status)
         };
+        self.queue_background_images();
         self.fetch_pending_images();
         self.just_ingested = true;
     }
@@ -408,6 +409,22 @@ impl Browser {
             return true;
         }
         false
+    }
+
+    // collect background-image urls from the laid-out tree and queue fetches
+    fn queue_background_images(&mut self) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let mut urls: Vec<String> = Vec::new();
+        if let Some(root) = &d.layout.root {
+            root.walk(&mut |b| {
+                if let Some(u) = &b.style.background_image {
+                    if !u.is_empty() && !self.images.images.contains_key(u) && !urls.contains(u) {
+                        urls.push(u.clone());
+                    }
+                }
+            });
+        }
+        self.pending_images.extend(urls);
     }
 
     fn fetch_pending_images(&mut self) {
