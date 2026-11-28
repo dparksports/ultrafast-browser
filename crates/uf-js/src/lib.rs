@@ -489,6 +489,30 @@ mod tests {
         assert!(matches!(run("var o = {}; o.nope"), Ok(Value::Undefined)));
         assert!(num("var x; x + 1").is_nan());
     }
+
+    #[test]
+    fn async_await_parse_and_run() {
+        // async functions execute synchronously; await unwraps the value
+        assert_eq!(num("async function f() { return 41; } f() + 1"), 42.0);
+        assert_eq!(num("async function f() { return 41; } await f() + 1"), 42.0);
+        assert_eq!(
+            str_of("async function g() { return 'ok'; } String(await g())"),
+            "ok"
+        );
+        // async stays usable as an identifier outside declarations
+        assert_eq!(num("var async = 5; async + 1"), 6.0);
+
+        // the flag belongs to the function it prefixes, not to one nested inside
+        let stmts = parse("async function outer() { function inner() {} }").unwrap();
+        let Stmt::Func(outer) = &stmts[0] else {
+            panic!("expected a function declaration");
+        };
+        assert!(outer.is_async);
+        let Stmt::Func(inner) = &outer.body[0] else {
+            panic!("expected a nested function declaration");
+        };
+        assert!(!inner.is_async);
+    }
 }
 
 /// JSON.parse / JSON.stringify (recursive, no reviver/indent options).

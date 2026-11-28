@@ -530,6 +530,9 @@ impl Interp {
                             v.type_name().to_string()
                         }))
                     }
+                    // single-threaded engine: every awaited value is already
+                    // settled, so await just unwraps to the value
+                    "await" => Ok(v),
                     _ => unreachable!(),
                 }
             }

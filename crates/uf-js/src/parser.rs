@@ -92,6 +92,8 @@ pub struct FuncDef {
     pub name: Option<String>,
     pub params: Vec<Param>,
     pub body: Vec<Stmt>,
+    // async functions return a resolved Promise wrapping the result
+    pub is_async: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +151,11 @@ pub enum ForInit {
 
 pub fn parse(src: &str) -> Result<Vec<Stmt>, String> {
     let toks = crate::lexer::tokenize(src)?;
-    let mut p = Parser { toks, pos: 0 };
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        async_pending: false,
+    };
     let mut out = Vec::new();
     while !p.at_eof() {
         out.push(p.statement()?);
@@ -160,6 +166,8 @@ pub fn parse(src: &str) -> Result<Vec<Stmt>, String> {
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
+    /// True from `async function` until the next `func_def` consumes it.
+    async_pending: bool,
 }
 
 impl Parser {
@@ -212,6 +220,8 @@ impl Parser {
     fn expect_ident(&mut self) -> Result<String, String> {
         match self.next() {
             Tok::Ident(s) => Ok(s),
+            // contextual keywords are valid as property names (.async etc.)
+            Tok::Keyword(k) => Ok(k.as_str().to_string()),
             other => Err(format!("expected identifier, found {other:?}")),
         }
     }
@@ -237,6 +247,12 @@ impl Parser {
             Tok::Keyword(Kw::Class) => {
                 let def = self.class_decl()?;
                 Ok(Stmt::ClassDecl(Rc::new(def)))
+            }
+            Tok::Keyword(Kw::Async) if matches!(self.peek_at(1), Tok::Keyword(Kw::Function)) => {
+                self.pos += 2; // `async function`
+                self.async_pending = true;
+                let def = self.func_def()?;
+                Ok(Stmt::Func(Rc::new(def)))
             }
             Tok::Keyword(Kw::Function) => {
                 self.pos += 1;
@@ -396,6 +412,9 @@ impl Parser {
     }
 
     fn func_def(&mut self) -> Result<FuncDef, String> {
+        // consume the `async` marker before the body: a nested function
+        // declared inside the body must not inherit (and steal) it
+        let is_async = std::mem::take(&mut self.async_pending);
         let name = if matches!(self.peek(), Tok::Ident(_)) {
             Some(self.expect_ident()?)
         } else {
@@ -422,7 +441,12 @@ impl Parser {
         self.expect_punct("{")?;
         let body = self.block_body()?;
         self.expect_punct("}")?;
-        Ok(FuncDef { name, params, body })
+        Ok(FuncDef {
+            name,
+            params,
+            body,
+            is_async,
+        })
     }
 
     // ---- expressions (precedence climbing) ----
@@ -477,6 +501,7 @@ impl Parser {
                         name: None,
                         params,
                         body,
+                        is_async: false,
                     }
                 } else {
                     let e = self.assignment()?;
@@ -484,6 +509,7 @@ impl Parser {
                         name: None,
                         params,
                         body: vec![Stmt::Return(Some(e))],
+                        is_async: false,
                     }
                 };
                 Ok(Some(Expr::Func(Rc::new(def))))
@@ -538,6 +564,7 @@ impl Parser {
                         name: None,
                         params,
                         body,
+                        is_async: false,
                     }
                 } else {
                     let e = self.assignment()?;
@@ -545,6 +572,7 @@ impl Parser {
                         name: None,
                         params,
                         body: vec![Stmt::Return(Some(e))],
+                        is_async: false,
                     }
                 };
                 Ok(Some(Expr::Func(Rc::new(def))))
@@ -635,6 +663,13 @@ impl Parser {
                 self.pos += 1;
                 Ok(Expr::Unary {
                     op: "typeof",
+                    e: Box::new(self.unary()?),
+                })
+            }
+            Tok::Keyword(Kw::Await) => {
+                self.pos += 1;
+                Ok(Expr::Unary {
+                    op: "await",
                     e: Box::new(self.unary()?),
                 })
             }
@@ -744,6 +779,18 @@ impl Parser {
             Tok::Keyword(Kw::False) => Ok(Expr::Bool(false)),
             Tok::Keyword(Kw::Null) => Ok(Expr::Null),
             Tok::Keyword(Kw::Undefined) => Ok(Expr::Undefined),
+            Tok::Keyword(Kw::Async) => {
+                if matches!(self.peek(), Tok::Keyword(Kw::Function)) {
+                    // async function expression
+                    self.pos += 1;
+                    self.async_pending = true;
+                    let def = self.func_def()?;
+                    Ok(Expr::Func(Rc::new(def)))
+                } else {
+                    // contextual: `async` used as a plain identifier
+                    Ok(Expr::Ident("async".into()))
+                }
+            }
             Tok::Keyword(Kw::Function) => {
                 // function expression (keyword already consumed)
                 let def = self.func_def()?;
@@ -792,6 +839,7 @@ impl Parser {
                         Tok::Ident(s) => s,
                         Tok::Str(s) => s,
                         Tok::Num(v) => v.to_string(),
+                        Tok::Keyword(k) => k.as_str().to_string(),
                         other => return Err(format!("bad object key {other:?}")),
                     };
                     self.expect_punct(":")?;
@@ -863,12 +911,15 @@ impl Parser {
     fn binding(&mut self) -> Result<Binding, String> {
         match self.next() {
             Tok::Ident(s) => Ok(Binding::Ident(s)),
+            // the two contextual keywords stay usable as binding names
+            Tok::Keyword(k @ (Kw::Async | Kw::Await)) => Ok(Binding::Ident(k.as_str().to_string())),
             Tok::Punct("{") => {
                 let mut pairs = Vec::new();
                 while !matches!(self.peek(), Tok::Punct("}")) {
                     let prop = match self.next() {
                         Tok::Ident(s) => s,
                         Tok::Str(s) => s,
+                        Tok::Keyword(k) => k.as_str().to_string(),
                         other => return Err(format!("bad object pattern key {other:?}")),
                     };
                     // {name: alias} rename syntax
@@ -939,6 +990,7 @@ impl Parser {
                 name: Some(mname.clone()),
                 params,
                 body,
+                is_async: false,
             };
             if mname == "constructor" && !is_static {
                 ctor = Some(def);

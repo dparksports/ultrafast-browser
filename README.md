@@ -49,5 +49,6 @@ Same pipeline runs in GitHub Actions on every push (Windows + Ubuntu).
 ## Known limits (by design)
 
 No SVG/video/canvas/WebGL/grid/animations/webfonts/workers/extensions. Single
-process. ES5-ish JS (no async, modules, generators, Proxy). This is an engine,
-not a Chrome replacement — the "reading web", not the app web.
+process. ES5-ish-plus JS (`async function` parses and runs synchronously,
+without Promises; no modules, generators, Proxy). This is an engine, not a
+Chrome replacement — the "reading web", not the app web.

@@ -42,6 +42,8 @@ pub enum Kw {
     Finally,
     Throw,
     Class,
+    Async,
+    Await,
 }
 
 impl Kw {
@@ -69,6 +71,8 @@ impl Kw {
             Kw::Finally => "finally",
             Kw::Throw => "throw",
             Kw::Class => "class",
+            Kw::Async => "async",
+            Kw::Await => "await",
         }
     }
 
@@ -96,6 +100,8 @@ impl Kw {
             "finally" => Kw::Finally,
             "throw" => Kw::Throw,
             "class" => Kw::Class,
+            "async" => Kw::Async,
+            "await" => Kw::Await,
             _ => return None,
         })
     }
