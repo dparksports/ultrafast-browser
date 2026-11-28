@@ -6,8 +6,9 @@ pub mod ua;
 pub mod values;
 
 pub use computed::{
-    compute_styles, ComputedStyle, Display, FamilyKind, FlexDirection, FontStyle, JustifyContent,
-    LineHeight, Position, TextAlign, TextTransform, WhiteSpace,
+    compute_styles, compute_styles_in, BorderStyle, ComputedStyle, Display, FamilyKind,
+    FlexDirection, FontStyle, JustifyContent, LineHeight, Position, StyleCtx, TextAlign,
+    TextTransform, WhiteSpace,
 };
 pub use parser::{
     parse_declarations, parse_selector, parse_value, Combinator, Compound, Declaration, Rule,

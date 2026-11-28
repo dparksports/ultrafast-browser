@@ -1,5 +1,6 @@
-//! CSS parser: strip comments, split rules, parse selectors + declarations,
-//! skip at-rules (including nested-brace blocks like @media).
+//! CSS parser: strip comments, split rules, parse selectors + declarations.
+//! Rules nested under `@media` are kept with their condition attached; other
+//! at-rules (and their nested-brace blocks, like `@supports`) are skipped.
 
 use crate::values::{expand_sides, parse_color, Length, LengthUnit, Sides, Value};
 
@@ -189,6 +190,70 @@ impl MediaQuery {
         }
         true
     }
+
+    /// This condition and `other` at once (a `@media` nested inside another):
+    /// the wider minimum, the narrower maximum. None when the range is empty.
+    fn intersect(self, other: MediaQuery) -> Option<MediaQuery> {
+        let min_width = match (self.min_width, other.min_width) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let max_width = match (self.max_width, other.max_width) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let empty = matches!((min_width, max_width), (Some(lo), Some(hi)) if lo > hi);
+        (!empty).then_some(MediaQuery {
+            min_width,
+            max_width,
+        })
+    }
+
+    /// Either this condition or `other` (a comma-separated list). None when
+    /// the two ranges are disjoint: that union is not one width range.
+    fn union(self, other: MediaQuery) -> Option<MediaQuery> {
+        let lo = |mq: MediaQuery| mq.min_width.unwrap_or(f32::NEG_INFINITY);
+        let hi = |mq: MediaQuery| mq.max_width.unwrap_or(f32::INFINITY);
+        if hi(self) < lo(other) || hi(other) < lo(self) {
+            return None;
+        }
+        Some(MediaQuery {
+            min_width: match (self.min_width, other.min_width) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                _ => None,
+            },
+            max_width: match (self.max_width, other.max_width) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                _ => None,
+            },
+        })
+    }
+}
+
+/// Where a rule sits relative to `@media` blocks while a sheet is split.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MediaScope {
+    /// An enclosing condition can never hold — nothing inside can apply.
+    Never,
+    /// Not inside a `@media` block.
+    Unconditional,
+    /// Inside a `@media` block that holds when the query matches (a query
+    /// without width features, like `@media screen`, always matches).
+    When(MediaQuery),
+}
+
+impl MediaScope {
+    /// Narrow by a nested `@media` condition: both must hold.
+    fn and(self, inner: MediaScope) -> MediaScope {
+        match (self, inner) {
+            (MediaScope::Never, _) | (_, MediaScope::Never) => MediaScope::Never,
+            (MediaScope::Unconditional, s) | (s, MediaScope::Unconditional) => s,
+            (MediaScope::When(a), MediaScope::When(b)) => match a.intersect(b) {
+                Some(mq) => MediaScope::When(mq),
+                None => MediaScope::Never,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -219,41 +284,55 @@ impl Stylesheet {
     }
 }
 
-/// Outcome of parsing an  condition: Never = block is skipped,
-/// Conditional(mq) = rules apply when mq matches the viewport.
-enum MediaParse {
-    Never,
-    Conditional(Option<MediaQuery>),
+/// Parse a `@media` condition such as `screen and (max-width: 400px)`. The
+/// condition is a comma-separated list of queries and holds when any of them
+/// does; `Never` when none can.
+fn parse_media_condition(cond: &str) -> MediaScope {
+    // one query per alternative, with single spaces and in lower case, so
+    // `screen\nand (max-width: 400px)` splits like it is written on one line
+    let flat = cond
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let mut holds: Option<MediaQuery> = None;
+    for query in flat.split(',') {
+        let Some(mq) = parse_media_query(query.trim()) else {
+            continue; // this alternative can never hold (e.g. `print`)
+        };
+        holds = Some(match holds {
+            None => mq,
+            Some(sofar) => match sofar.union(mq) {
+                Some(union) => union,
+                None => return MediaScope::Never, // disjoint alternatives
+            },
+        });
+    }
+    holds.map_or(MediaScope::Never, MediaScope::When)
 }
 
-/// Parse `screen and (max-width: 400px)` style conditions.
-fn parse_media_condition(head: &str) -> MediaParse {
-    let cond = head
-        .trim_start_matches("@media")
-        .trim()
-        .to_ascii_lowercase();
+/// Parse one query of a media condition: `[not | only]? [type] [and (feature)]*`.
+/// None when the query can never hold on a screen: another media type, a
+/// negated `screen`, or a feature this engine cannot evaluate.
+fn parse_media_query(query: &str) -> Option<MediaQuery> {
     let mut mq = MediaQuery {
         min_width: None,
         max_width: None,
     };
-    let mut saw_print = false;
-    for term in cond.split(" and ") {
+    let mut type_ok = true;
+    for term in query.split(" and ") {
         let term = term.trim();
-        let inner = term
-            .strip_prefix('(')
-            .and_then(|t| t.strip_suffix(')'))
-            .map(|t| t.trim());
-        match inner {
+        match term.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
             Some(feat) => {
-                let Some((name, val)) = feat.split_once(':') else {
-                    return MediaParse::Never;
+                let (name, val) = feat.split_once(':')?;
+                let name = name.trim();
+                let v = parse_length(val.trim())?;
+                // `em`/`rem` in a feature use the initial font size
+                let px = match v.1 {
+                    LengthUnit::Em | LengthUnit::Rem => v.0 * 16.0,
+                    _ => v.0,
                 };
-                let name = name.trim().to_ascii_lowercase();
-                let Some(v) = crate::parser::parse_length(val.trim()) else {
-                    return MediaParse::Never;
-                };
-                let px = v.0;
-                match name.as_str() {
+                match name {
                     "max-width" => {
                         mq.max_width = Some(mq.max_width.unwrap_or(f32::INFINITY).min(px))
                     }
@@ -262,32 +341,49 @@ fn parse_media_condition(head: &str) -> MediaParse {
                 }
             }
             None => {
-                if term == "print" {
-                    saw_print = true;
-                } else if term == "screen" || term == "all" {
-                }
+                // `not` / `only` qualify the media type, which is `all` when omitted
+                let (negated, ty) = match term.strip_prefix("not") {
+                    Some(rest) if rest.is_empty() || rest.starts_with(' ') => {
+                        (true, rest.trim_start())
+                    }
+                    _ => (false, term.strip_prefix("only ").unwrap_or(term)),
+                };
+                // a screen-only browser: only `screen` and `all` apply
+                let screen = ty.is_empty() || ty == "all" || ty == "screen";
+                type_ok &= screen != negated;
             }
         }
     }
-    if saw_print {
-        MediaParse::Never
-    } else {
-        MediaParse::Conditional(Some(mq))
-    }
+    type_ok.then_some(mq)
 }
 
 /// Split top-level `selector { body }` chunks; `@media` blocks recurse with
 /// their condition attached; other at-rules are skipped.
 fn split_rules(css: &str) -> Vec<(String, String, Option<MediaQuery>)> {
-    split_rules_media(css, None)
+    split_rules_media(css, MediaScope::Unconditional)
 }
 
-fn split_rules_media(
-    css: &str,
-    media: Option<MediaQuery>,
-) -> Vec<(String, String, Option<MediaQuery>)> {
-    let text = strip_comments(css);
+/// For an `@media` prelude (`@media screen and (max-width: 400px)`), the text
+/// after the `media` keyword. None for any other at-rule.
+fn media_condition_text(head: &str) -> Option<&str> {
+    let rest = head.strip_prefix('@')?.trim_start();
+    let lower = rest.to_ascii_lowercase();
+    let after = lower.strip_prefix("media")?;
+    // `@media` only: a longer at-rule name (`@media-x`) is not a media block
+    let is_name_char = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+    if after.starts_with(is_name_char) {
+        return None;
+    }
+    // `rest` and `lower` are byte-for-byte the same length
+    Some(&rest[rest.len() - after.len()..])
+}
+
+fn split_rules_media(css: &str, scope: MediaScope) -> Vec<(String, String, Option<MediaQuery>)> {
     let mut out = Vec::new();
+    if scope == MediaScope::Never {
+        return out; // e.g. nested under `@media print`: nothing inside can apply
+    }
+    let text = strip_comments(css);
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -310,73 +406,51 @@ fn split_rules_media(
         }
         // it's a block: check if at-rule (skip) or normal rule
         if head.starts_with('@') {
-            if head
-                .trim_start_matches('@')
-                .trim()
-                .to_ascii_lowercase()
-                .starts_with("media")
-            {
-                // recurse into the media block with its condition attached
-                let mut depth = 1;
-                let mut k = j + 1;
-                while k < bytes.len() && depth > 0 {
-                    match bytes[k] {
-                        b'{' => depth += 1,
-                        b'}' => depth -= 1,
-                        _ => {}
-                    }
-                    k += 1;
-                }
-                let body_end = if depth == 0 { k - 1 } else { k };
-                let cond_head = if head.len() > 6 { &head[6..] } else { "" };
-                match parse_media_condition(&format!("@media{cond_head}")) {
-                    MediaParse::Never => {
-                        // e.g. @media print — skip the block entirely
-                        i = k;
-                        continue;
-                    }
-                    MediaParse::Conditional(mq) => {
-                        for (sel, body, inner_media) in
-                            split_rules_media(&text[j + 1..body_end], mq)
-                        {
-                            // inner media (nested @media) wins if present
-                            out.push((sel, body, inner_media.or(mq)));
-                        }
-                    }
-                }
-                i = k;
+            if let Some(cond) = media_condition_text(head) {
+                // recurse into the media block: an inner `@media` must hold
+                // together with the enclosing one
+                let (body, end) = balanced_block(&text, j);
+                let inner = scope.and(parse_media_condition(cond));
+                out.extend(split_rules_media(body, inner));
+                i = end;
                 continue;
             }
             // other at-rules: skip balanced braces
-            let mut depth = 1;
-            let mut k = j + 1;
-            while k < bytes.len() && depth > 0 {
-                match bytes[k] {
-                    b'{' => depth += 1,
-                    b'}' => depth -= 1,
-                    _ => {}
-                }
-                k += 1;
-            }
-            i = k;
+            let (_, end) = balanced_block(&text, j);
+            i = end;
             continue;
         }
         // find matching close brace
-        let mut depth = 1;
-        let mut k = j + 1;
-        while k < bytes.len() && depth > 0 {
-            match bytes[k] {
-                b'{' => depth += 1,
-                b'}' => depth -= 1,
-                _ => {}
-            }
-            k += 1;
-        }
-        let body_end = if depth == 0 { k - 1 } else { k };
-        out.push((head.to_string(), text[j + 1..body_end].to_string(), media));
-        i = k;
+        let (body, end) = balanced_block(&text, j);
+        let media = match scope {
+            MediaScope::When(mq) => Some(mq),
+            _ => None,
+        };
+        out.push((head.to_string(), body.to_string(), media));
+        i = end;
     }
     out
+}
+
+/// The text between the `{` at `open` and its matching `}`, plus the index
+/// just past that `}` (the end of the text when the block is never closed).
+fn balanced_block(text: &str, open: usize) -> (&str, usize) {
+    let bytes = text.as_bytes();
+    let mut depth = 1;
+    let mut k = open + 1;
+    while k < bytes.len() && depth > 0 {
+        match bytes[k] {
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            _ => {}
+        }
+        k += 1;
+    }
+    if depth == 0 {
+        (&text[open + 1..k - 1], k)
+    } else {
+        (&text[open + 1..], k)
+    }
 }
 
 fn strip_comments(css: &str) -> String {
@@ -577,9 +651,12 @@ pub fn parse_declarations(text: &str) -> Vec<Declaration> {
         let name = name.trim().to_ascii_lowercase();
         let mut value = value.trim();
         let mut important = false;
-        if let Some(stripped) = value.strip_suffix("!important") {
-            important = true;
-            value = stripped.trim_end();
+        // `!important` is case-insensitive and allows whitespace after the `!`
+        if let Some(bang) = value.rfind('!') {
+            if value[bang + 1..].trim().eq_ignore_ascii_case("important") {
+                important = true;
+                value = value[..bang].trim_end();
+            }
         }
         if let Some(v) = parse_value(value) {
             out.push(Declaration {
@@ -608,9 +685,9 @@ pub fn parse_value(text: &str) -> Option<Value> {
     if let Some(c) = parse_color(text) {
         return Some(Value::Color(c));
     }
-    // unitless numbers are Number (line-height multipliers etc.);
-    // CSS lengths require units
-    if let Ok(n) = text.parse::<f32>() {
+    // unitless numbers are Number (line-height multipliers etc.); CSS lengths
+    // require units
+    if let Some(n) = number(text) {
         return Some(Value::Number(n));
     }
     if let Some(v) = parse_length(text) {
@@ -625,37 +702,110 @@ pub fn parse_value(text: &str) -> Option<Value> {
     Some(Value::Keyword(lower))
 }
 
+/// Absolute units and how many CSS px one of them is.
+const ABSOLUTE_PX: &[(&str, f32)] = &[
+    ("cm", 96.0 / 2.54),
+    ("mm", 96.0 / 25.4),
+    ("in", 96.0),
+    ("pc", 16.0),
+    ("pt", 4.0 / 3.0),
+    ("q", 96.0 / 101.6),
+];
+
+/// A finite number: Rust's float parser also accepts `inf` and `nan`, which
+/// are not CSS numbers.
+fn number(s: &str) -> Option<f32> {
+    s.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
 pub fn parse_length(text: &str) -> Option<Length> {
     let t = text.trim();
     if let Some(pct) = t.strip_suffix('%') {
-        return pct
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .map(|v| Length(v, LengthUnit::Percent));
+        return number(pct.trim()).map(|v| Length(v, LengthUnit::Percent));
     }
-    let (num, unit): (Option<f32>, LengthUnit) = if let Some(x) = t.strip_suffix("px") {
-        (x.parse().ok(), LengthUnit::Px)
-    } else if let Some(x) = t.strip_suffix("em") {
-        (x.parse().ok(), LengthUnit::Em)
-    } else if let Some(x) = t.strip_suffix("rem") {
-        (x.parse().ok(), LengthUnit::Rem)
-    } else if let Some(x) = t.strip_suffix("vh") {
-        (x.parse().ok(), LengthUnit::Vh)
-    } else if let Some(x) = t.strip_suffix("vw") {
-        (x.parse().ok(), LengthUnit::Vw)
-    } else if let Some(x) = t.strip_suffix("pt") {
-        (x.parse::<f32>().ok().map(|v| v * 4.0 / 3.0), LengthUnit::Px)
+    // Units are case-insensitive and the longest is matched first: `rem` must
+    // be tried before `em`, or `2rem` would fail on a `2r` prefix. Absolute
+    // units become px here; `ex` and `ch` count as half an em.
+    let lower = t.to_ascii_lowercase();
+    let (num, unit): (Option<f32>, LengthUnit) = if let Some(x) = lower.strip_suffix("rem") {
+        (number(x), LengthUnit::Rem)
+    } else if let Some(x) = lower.strip_suffix("em") {
+        (number(x), LengthUnit::Em)
+    } else if let Some(x) = lower
+        .strip_suffix("ex")
+        .or_else(|| lower.strip_suffix("ch"))
+    {
+        (number(x).map(|v| v * 0.5), LengthUnit::Em)
+    } else if let Some(x) = lower.strip_suffix("px") {
+        (number(x), LengthUnit::Px)
+    } else if let Some(x) = lower.strip_suffix("vh") {
+        (number(x), LengthUnit::Vh)
+    } else if let Some(x) = lower.strip_suffix("vw") {
+        (number(x), LengthUnit::Vw)
+    } else if let Some((x, px)) = ABSOLUTE_PX
+        .iter()
+        .find_map(|(unit, px)| lower.strip_suffix(*unit).map(|x| (x, *px)))
+    {
+        (number(x).map(|v| v * px), LengthUnit::Px)
     } else if t.ends_with(|c: char| c.is_ascii_digit() || c == '.') {
-        (t.parse().ok(), LengthUnit::Px) // unitless = px (non-zero lengths per spec)
+        (number(t), LengthUnit::Px) // unitless = px (non-zero lengths per spec)
     } else {
         (None, LengthUnit::Px)
     };
     num.map(|v| Length(v, unit))
 }
 
-/// Expand margin/padding style values into 4 sides.
+/// Split a declaration value on whitespace that is outside parentheses, so
+/// `10px calc(1px + 2px)` is two components and not four.
+pub(crate) fn split_components(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if c.is_whitespace() && depth == 0 => {
+                if start < i {
+                    parts.push(&text[start..i]);
+                }
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    if start < text.len() {
+        parts.push(&text[start..]);
+    }
+    parts
+}
+
+/// The components of a parsed declaration value, for shorthands: the text of
+/// a keyword value (`1px solid red`) is split into one value per component,
+/// every other value is a single component. None when a component does not
+/// parse (an unterminated `url(`): a shorthand with such a part is invalid
+/// as a whole, not a shorter list.
+pub(crate) fn components(v: &Value) -> Option<Vec<Value>> {
+    match v {
+        Value::Keyword(k) => split_components(k).iter().map(|p| parse_value(p)).collect(),
+        other => Some(vec![other.clone()]),
+    }
+}
+
+/// Expand margin/padding style values into 4 sides. A component that is not
+/// a length, `0`, `auto` or `none` makes the whole value invalid (None)
+/// instead of being dropped and changing the arity.
 pub fn parse_sides(text: &str) -> Option<Sides<Value>> {
-    let values: Vec<Value> = text.split_whitespace().filter_map(parse_value).collect();
+    let mut values = Vec::new();
+    for part in split_components(text) {
+        let v = parse_value(part)?;
+        if !matches!(
+            v,
+            Value::Length(_) | Value::Number(_) | Value::Auto | Value::None
+        ) {
+            return None;
+        }
+        values.push(v);
+    }
     expand_sides(&values)
 }

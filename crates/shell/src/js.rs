@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use uf_dom::{Node, NodeId, NodeKind, NodeRef};
-use uf_js::{parse, Interp, NativeVal, Obj, Value};
+use uf_js::{parse, Array, Interp, NativeVal, Object, Value};
 use uf_layout::Rect;
 
 use crate::browser::Browser;
@@ -20,8 +20,14 @@ pub struct Timer {
     pub func: Value,
 }
 
+/// Statement/iteration budget for one script or timer callback: a runaway
+/// loop aborts with an error instead of freezing the browser.
+const SCRIPT_FUEL: u64 = 50_000_000;
+
 pub struct JsState {
     pub interp: RefCell<Interp>,
+    /// the browser this engine is bound to (facade refresh + navigation)
+    browser: Rc<RefCell<Browser>>,
     /// Interior-mutable: page scripts mutate these from inside interpreter
     /// calls (the outer RefCell<JsState> borrow is held while scripts run).
     pub listeners: RefCell<HashMap<NodeId, Vec<(String, Value)>>>,
@@ -37,6 +43,7 @@ impl JsState {
         uf_js::install_builtins(&mut interp);
         let js = Rc::new(RefCell::new(JsState {
             interp: RefCell::new(interp),
+            browser: browser.clone(),
             listeners: RefCell::new(HashMap::new()),
             timers: RefCell::new(Vec::new()),
             next_timer_id: Cell::new(1),
@@ -66,6 +73,152 @@ impl JsState {
     pub fn run_code(&self, code: &str) -> Result<Value, String> {
         let stmts = parse(code)?;
         self.interp.borrow_mut().run(&stmts)
+    }
+
+    /// Run one script against the current page: refresh the window/document
+    /// facade, execute with a fresh fuel budget, then apply facade changes.
+    pub fn run_script(&self, code: &str) -> Result<Value, String> {
+        self.refresh_document();
+        self.interp.borrow_mut().set_fuel(Some(SCRIPT_FUEL));
+        let result = self.run_code(code);
+        self.sync_page_changes();
+        result
+    }
+
+    /// Run a timer callback with the same facade handling as a script.
+    pub fn run_callback(&self, func: &Value) -> Result<Value, String> {
+        self.refresh_document();
+        self.interp.borrow_mut().set_fuel(Some(SCRIPT_FUEL));
+        let result = self.interp.borrow_mut().call_value(func, vec![], None);
+        self.sync_page_changes();
+        result
+    }
+
+    /// Drop everything a previous document left behind (timers, listeners)
+    /// so it cannot act on the newly loaded page.
+    pub fn reset_for_navigation(&self) {
+        self.timers.borrow_mut().clear();
+        self.listeners.borrow_mut().clear();
+        self.dirty.set(false);
+        self.prevent_default.set(false);
+    }
+
+    /// Apply `document.title = ...` and `location.href = ...` assignments.
+    fn sync_page_changes(&self) {
+        let (title, href) = {
+            let interp = self.interp.borrow();
+            let string_prop = |owner: &str, key: &str| -> Option<String> {
+                match interp.global.lookup(owner) {
+                    Some(Value::Object(o)) => match o.borrow().get(key) {
+                        Value::Str(s) => Some(s),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            };
+            (
+                string_prop("document", "title"),
+                string_prop("location", "href"),
+            )
+        };
+        let mut browser = self.browser.borrow_mut();
+        if let Some(title) = title {
+            if title != browser.doc_title {
+                browser.set_document_title(title);
+            }
+        }
+        if let Some(href) = href {
+            let current = browser
+                .doc
+                .as_ref()
+                .map(|d| d.url.clone())
+                .unwrap_or_default();
+            // relative hrefs resolve against the document URL
+            if let Some(target) = uf_net::resolve(&current, &href) {
+                if target != current {
+                    browser.js_navigate = Some(target);
+                }
+            }
+        }
+    }
+
+    /// Refresh the window/document facade (sizes, location, root elements)
+    /// from the browser state before page code runs.
+    fn refresh_document(&self) {
+        let b = self.browser.borrow();
+        let (url, width, height) = {
+            let url = b.doc.as_ref().map(|d| d.url.clone()).unwrap_or_default();
+            let scale = if b.scale > 0.0 { b.scale } else { 1.0 };
+            (
+                url,
+                b.viewport.0 as f64 / scale as f64,
+                b.viewport.1 as f64 / scale as f64,
+            )
+        };
+        let interp = self.interp.borrow();
+        let object = |name: &str| -> Option<Object> {
+            match interp.global.lookup(name) {
+                Some(Value::Object(o)) => Some(o),
+                _ => None,
+            }
+        };
+        if let Some(d) = b.doc.as_ref() {
+            if let Some(document) = object("document") {
+                if let Some(body) = uf_dom::find_by_tag(&d.dom, "body") {
+                    document.borrow_mut().set("body", Value::DomNode(body));
+                }
+                if let Some(html) = uf_dom::find_by_tag(&d.dom, "html") {
+                    document
+                        .borrow_mut()
+                        .set("documentElement", Value::DomNode(html));
+                }
+                if let Some(head) = uf_dom::find_by_tag(&d.dom, "head") {
+                    document.borrow_mut().set("head", Value::DomNode(head));
+                }
+            }
+        }
+        if let Some(document) = object("document") {
+            document
+                .borrow_mut()
+                .set("title", Value::Str(b.doc_title.clone()));
+        }
+        if let Some(window) = object("window") {
+            window.borrow_mut().set("innerWidth", Value::Num(width));
+            window.borrow_mut().set("innerHeight", Value::Num(height));
+        }
+        if let Some(location) = object("location") {
+            let parsed = url::Url::parse(&url).ok();
+            let part = |f: &dyn Fn(&url::Url) -> String| -> String {
+                parsed.as_ref().map(f).unwrap_or_default()
+            };
+            let mut o = location.borrow_mut();
+            o.set("href", Value::Str(url.clone()));
+            o.set(
+                "protocol",
+                Value::Str(part(&|u| format!("{}:", u.scheme()))),
+            );
+            o.set(
+                "host",
+                Value::Str(part(&|u| u.host_str().unwrap_or("").to_string())),
+            );
+            o.set(
+                "hostname",
+                Value::Str(part(&|u| u.host_str().unwrap_or("").to_string())),
+            );
+            o.set("pathname", Value::Str(part(&|u| u.path().to_string())));
+            o.set(
+                "search",
+                Value::Str(part(&|u| {
+                    u.query().map(|q| format!("?{q}")).unwrap_or_default()
+                })),
+            );
+            o.set(
+                "hash",
+                Value::Str(part(&|u| {
+                    u.fragment().map(|f| format!("#{f}")).unwrap_or_default()
+                })),
+            );
+        }
     }
 
     /// Interior-mutable variants usable while the interpreter is running.
@@ -117,7 +270,7 @@ impl JsState {
     ) -> bool {
         self.prevent_default.set(false);
         // event object
-        let ev = Rc::new(RefCell::new(Obj::default()));
+        let ev = Object::default();
         ev.borrow_mut()
             .set("type", Value::Str(event_type.to_string()));
         ev.borrow_mut()
@@ -238,7 +391,7 @@ fn node_get(
                 .into_iter()
                 .map(Value::DomNode)
                 .collect();
-            Ok(Value::Array(Rc::new(RefCell::new(kids))))
+            Ok(Value::Array(Array::new(kids)))
         }
         "parentNode" => Ok(node
             .borrow()
@@ -339,7 +492,7 @@ fn node_get(
                         .as_ref()
                         .and_then(|d| rect_for_node(&d.layout.root, id))
                         .unwrap_or_default();
-                    let o = Rc::new(RefCell::new(Obj::default()));
+                    let o = Object::default();
                     o.borrow_mut().set("left", Value::Num(rect.x as f64));
                     o.borrow_mut().set("top", Value::Num(rect.y as f64));
                     o.borrow_mut().set("width", Value::Num(rect.w as f64));
@@ -348,7 +501,10 @@ fn node_get(
                 },
             ))
         }
-        _ => Ok(Value::Undefined),
+        // unknown properties reflect the element's attributes (href, src, alt, ...)
+        _ => Ok(uf_dom::attr(node, &key.to_ascii_lowercase())
+            .map(Value::Str)
+            .unwrap_or(Value::Undefined)),
     }
 }
 
@@ -410,7 +566,27 @@ fn dom_set(
                     .push(("click".into(), value));
                 Ok(())
             }
-            _ => Ok(()),
+            // common reflected attributes: el.href = "...", el.value = "...", ...
+            _ => {
+                const REFLECTED: &[&str] = &[
+                    "href",
+                    "src",
+                    "alt",
+                    "title",
+                    "value",
+                    "type",
+                    "name",
+                    "placeholder",
+                    "target",
+                    "rel",
+                    "width",
+                    "height",
+                ];
+                if REFLECTED.contains(&key) {
+                    set_attr_and_dirty(node, key, &value.str_value(), browser, js);
+                }
+                Ok(())
+            }
         },
         Value::StyleProxy(node) => {
             let kebab = camel_to_kebab(key);
@@ -480,15 +656,22 @@ fn text_content(node: &NodeRef) -> String {
     out
 }
 
+/// Nesting the `innerHTML` serializer descends to: it recurses per level, and
+/// scripts can nest elements deeper than the parser allows.
+const MAX_SERIALIZE_DEPTH: u32 = 512;
+
 fn serialize_children(node: &NodeRef) -> String {
     let mut out = String::new();
     for c in node.borrow().children.iter() {
-        serialize_node(c, &mut out);
+        serialize_node(c, &mut out, 0);
     }
     out
 }
 
-fn serialize_node(node: &NodeRef, out: &mut String) {
+fn serialize_node(node: &NodeRef, out: &mut String, depth: u32) {
+    if depth > MAX_SERIALIZE_DEPTH {
+        return;
+    }
     match &node.borrow().kind {
         NodeKind::Text(t) => {
             out.push_str(t.replace('&', "&amp;").replace('<', "&lt;").as_str());
@@ -505,7 +688,7 @@ fn serialize_node(node: &NodeRef, out: &mut String) {
             }
             out.push('>');
             for c in node.borrow().children.iter() {
-                serialize_node(c, out);
+                serialize_node(c, out, depth + 1);
             }
             out.push_str(&format!("</{}>", e.name));
         }
@@ -523,12 +706,6 @@ fn rect_for_node(root: &Option<uf_layout::LayoutBox>, id: NodeId) -> Option<Rect
         for c in &b.children {
             if let Some(r) = walk(c, id) {
                 return Some(r);
-            }
-        }
-        // also check inline lines for text-node positions
-        for l in &b.all_lines {
-            for r in &l.runs {
-                let _ = r;
             }
         }
         None
@@ -553,7 +730,7 @@ fn install_globals(js: &Rc<RefCell<JsState>>, browser: &Rc<RefCell<Browser>>) {
     let g = js.borrow().interp.borrow().global.clone();
 
     // document object
-    let document = Rc::new(RefCell::new(Obj::default()));
+    let document = Object::default();
     let b1 = browser.clone();
     document.borrow_mut().set(
         "getElementById",
@@ -620,46 +797,19 @@ fn install_globals(js: &Rc<RefCell<JsState>>, browser: &Rc<RefCell<Browser>>) {
     );
     g.declare("document", Value::Object(document));
 
-    // window
-    let window = Rc::new(RefCell::new(Obj::default()));
-    let b6 = browser.clone();
-    window.borrow_mut().set(
-        "innerWidth",
-        Value::Native(Rc::new(NativeVal {
-            name: "innerWidth".into(),
-            f: Rc::new(move |_it, _args| Ok(Value::Num(b6.borrow().viewport.0 as f64))),
-        })),
-    );
-    let b7 = browser.clone();
-    window.borrow_mut().set(
-        "innerHeight",
-        Value::Native(Rc::new(NativeVal {
-            name: "innerHeight".into(),
-            f: Rc::new(move |_it, _args| Ok(Value::Num(b7.borrow().viewport.1 as f64))),
-        })),
-    );
-    let b8 = browser.clone();
-    window.borrow_mut().set(
-        "location",
-        Value::Native(Rc::new(NativeVal {
-            name: "location".into(),
-            f: Rc::new(move |_it, _args| {
-                let url = b8
-                    .borrow()
-                    .doc
-                    .as_ref()
-                    .map(|d| d.url.clone())
-                    .unwrap_or_default();
-                let o = Rc::new(RefCell::new(Obj::default()));
-                o.borrow_mut().set("href", Value::Str(url));
-                Ok(Value::Object(o))
-            }),
-        })),
-    );
-    g.declare("window", Value::Object(window.clone()));
-    // alias: `location` global too
-    let _ = &window;
-    let _ = browser;
+    // window: size and location are plain values, refreshed from the browser
+    // state before every script runs (see `JsState::refresh_document`)
+    let window = Object::default();
+    window.borrow_mut().set("innerWidth", Value::Num(0.0));
+    window.borrow_mut().set("innerHeight", Value::Num(0.0));
+    let location = Object::default();
+    location.borrow_mut().set("href", Value::Str(String::new()));
+    window
+        .borrow_mut()
+        .set("location", Value::Object(location.clone()));
+    g.declare("window", Value::Object(window));
+    // `location` is a global as well as `window.location`
+    g.declare("location", Value::Object(location));
 
     // timers on the JsState
     let js_t = js.clone();
@@ -752,11 +902,8 @@ fn matches_selector(node: &NodeRef, sel: &str) -> bool {
         return true;
     }
     // walk ancestors backwards through remaining compounds (right to left)
-    let mut anc = uf_dom::ancestors(node).collect::<Vec<_>>();
+    let anc = uf_dom::ancestors(node).collect::<Vec<_>>();
     let mut idx = parts.len() - 2;
-    for a in anc.iter_mut().rev() {
-        let _ = a;
-    }
     for a in anc.iter() {
         if idx == usize::MAX {
             break;
@@ -812,66 +959,4 @@ fn matches_compound(node: &NodeRef, tag: &str, compound: &str) -> bool {
         }
     }
     true
-}
-
-/// Refresh document/window dynamic props before running scripts.
-pub fn refresh_document(js: &Rc<RefCell<JsState>>, browser: &Rc<RefCell<Browser>>) {
-    let b = browser.borrow();
-    if let Some(d) = b.doc.as_ref() {
-        let document = match js.borrow().interp.borrow().global.lookup("document") {
-            Some(Value::Object(o)) => o,
-            _ => return,
-        };
-        if let Some(body) = uf_dom::find_by_tag(&d.dom, "body") {
-            document.borrow_mut().set("body", Value::DomNode(body));
-        }
-        if let Some(html) = uf_dom::find_by_tag(&d.dom, "html") {
-            document
-                .borrow_mut()
-                .set("documentElement", Value::DomNode(html));
-        }
-        if let Some(head) = uf_dom::find_by_tag(&d.dom, "head") {
-            document.borrow_mut().set("head", Value::DomNode(head));
-        }
-    }
-}
-
-/// Collect `<script src>` urls and run inline `<script>` bodies in DOM order.
-pub fn run_page_scripts(js: &Rc<RefCell<JsState>>, browser: &Rc<RefCell<Browser>>) -> Vec<String> {
-    let dom = browser.borrow().doc.as_ref().map(|d| d.dom.clone());
-    let Some(dom) = dom else { return Vec::new() };
-    let mut externals = Vec::new();
-    for node in uf_dom::walk(&dom) {
-        if uf_dom::tag_name(&node) != "script" {
-            continue;
-        }
-        if let Some(src) = uf_dom::attr(&node, "src") {
-            if let Some(resolved) = uf_net::resolve(
-                &browser
-                    .borrow()
-                    .doc
-                    .as_ref()
-                    .map(|d| d.url.clone())
-                    .unwrap_or_default(),
-                &src,
-            ) {
-                externals.push(resolved);
-            }
-            continue;
-        }
-        let mut code = String::new();
-        for c in node.borrow().children.iter() {
-            if let NodeKind::Text(t) = &c.borrow().kind {
-                code.push_str(t);
-            }
-        }
-        refresh_document(js, browser);
-        let result = js.borrow().run_code(&code);
-        if let Err(e) = result {
-            // keep stderr only: a broken third-party script should not
-            // monopolize the omnibox status
-            eprintln!("[js] script error: {e}");
-        }
-    }
-    externals
 }

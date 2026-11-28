@@ -21,7 +21,6 @@ use js::JsState;
 
 struct App {
     browser: Rc<RefCell<Browser>>,
-    proxy: winit::event_loop::EventLoopProxy<ShellEvent>,
     window: Option<Rc<Window>>,
     context: Option<softbuffer::Context<Rc<Window>>>,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
@@ -31,7 +30,6 @@ struct App {
     screenshot: Option<PathBuf>,
     screenshot_done: bool,
     start_url: String,
-    need_layout: bool,
     exit_requested: bool,
     js: Rc<RefCell<JsState>>,
     /// screenshot state machine: wait for load (+ images) before capture
@@ -56,13 +54,42 @@ enum KeyAction {
 }
 
 impl App {
-    /// Relayout + repaint after JS touched the DOM or styles.
+    /// Schedule a relayout after JS touched the DOM or styles (applied once
+    /// per frame, see `paint_and_present`).
     fn after_js_mutation(&mut self) {
         let dirty = self.js.borrow().dirty.get();
         if dirty {
             self.js.borrow().dirty.set(false);
-            self.browser.borrow_mut().relayout();
+            self.browser.borrow_mut().needs_relayout = true;
         }
+    }
+
+    /// Run document scripts in order for as long as the next one is ready.
+    fn run_ready_scripts(&mut self) {
+        loop {
+            // bound before the body: a `while let` scrutinee's temporary
+            // borrow would live through the script, which reads the browser
+            let next = self.browser.borrow_mut().next_ready_script();
+            let Some(code) = next else {
+                break;
+            };
+            // stderr only: a broken third-party script must not stop the rest
+            if let Err(e) = self.js.borrow().run_script(&code) {
+                eprintln!("[js] script error: {e}");
+            }
+        }
+    }
+
+    /// Common tail of a JS turn: act on what the scripts changed.
+    fn finish_js_turn(&mut self) {
+        // script-requested navigation (location.href = ...)
+        let nav = self.browser.borrow_mut().js_navigate.take();
+        if let Some(url) = nav {
+            self.browser.borrow_mut().navigate(&url);
+        }
+        self.after_js_mutation();
+        self.sync_title();
+        self.request_frame();
     }
 
     fn request_frame(&self) {
@@ -100,6 +127,9 @@ impl App {
         {
             let mut browser = self.browser.borrow_mut();
             browser.resize(size.width, size.height, window.scale_factor() as f32);
+            if browser.take_relayout() {
+                browser.relayout();
+            }
 
             let mut pixmap = Pixmap::new(size.width, size.height).expect("pixmap");
             browser.paint(&mut pixmap);
@@ -196,6 +226,13 @@ impl ApplicationHandler<ShellEvent> for App {
         self.context = Some(context);
         self.surface = Some(surface);
 
+        // lay the first document out for the real window size
+        {
+            let size = window.inner_size();
+            self.browser
+                .borrow_mut()
+                .resize(size.width, size.height, window.scale_factor() as f32);
+        }
         let start = self.start_url.clone();
         self.browser.borrow_mut().navigate(&start);
         self.sync_title();
@@ -203,88 +240,37 @@ impl ApplicationHandler<ShellEvent> for App {
     }
 
     fn user_event(&mut self, _loop: &ActiveEventLoop, ev: ShellEvent) {
-        {
-            let mut b = self.browser.borrow_mut();
-            match ev {
-                ShellEvent::Loaded {
-                    url,
-                    body,
-                    final_url,
-                    status,
-                } => {
-                    b.ingest_document(&url, body, final_url, status);
-                    if self.screenshot.is_some() {
-                        self.doc_loaded = true;
-                        // grace period for late images
-                        self.capture_wait = Some(
-                            std::time::Instant::now() + std::time::Duration::from_millis(1200),
-                        );
+        // a response from an earlier navigation must not touch the current page
+        let epoch = match &ev {
+            ShellEvent::Document { epoch, .. } | ShellEvent::Resource { epoch, .. } => *epoch,
+        };
+        if epoch != self.browser.borrow().epoch {
+            return;
+        }
+        match ev {
+            ShellEvent::Document { url, result, .. } => {
+                // nothing of the previous page may act on the new one
+                self.js.borrow().reset_for_navigation();
+                {
+                    let mut b = self.browser.borrow_mut();
+                    match result {
+                        Ok(resource) => b.ingest_document(&resource),
+                        Err(e) => b.show_error(&url, &e),
                     }
                 }
-                ShellEvent::Failed { url, error } => {
-                    b.loading = false;
-                    b.status = format!("failed: {error}");
-                    let page = format!(
-                        "<html><body><h1>Couldn't load {url}</h1>\
-                         <p><strong>{error}</strong></p>\
-                         <p><a href=\"about:welcome\">back to welcome</a></p></body></html>"
-                    );
-                    b.ingest_document(&url, page.clone(), url.clone(), 0);
-                }
-                ShellEvent::ImageLoaded { src, bytes } => {
-                    b.on_image_loaded(&src, &bytes);
-                }
-                ShellEvent::ScriptLoaded { code } => {
-                    drop(b);
-                    if let Err(e) = self.js.borrow().run_code(&code) {
-                        eprintln!("[js] external script error: {e}");
-                    }
-                    self.after_js_mutation();
-                    self.sync_title();
-                    self.request_frame();
-                    return;
-                }
-                ShellEvent::StylesheetLoaded { css } => {
-                    drop(b);
-                    let sheet = uf_css::Stylesheet::parse(&css);
-                    self.browser.borrow_mut().extra_sheets.push(sheet);
-                    self.browser.borrow_mut().relayout();
-                    self.request_frame();
-                    return;
+                if self.screenshot.is_some() {
+                    self.doc_loaded = true;
+                    // grace period for late subresources and timers
+                    self.capture_wait =
+                        Some(std::time::Instant::now() + std::time::Duration::from_millis(1200));
                 }
             }
+            ShellEvent::Resource { kind, result, .. } => {
+                self.browser.borrow_mut().on_resource(kind, result);
+            }
         }
-        // run inline scripts + queue externals and external stylesheets
-        let externals = js::run_page_scripts(&self.js, &self.browser);
-        for src in externals {
-            let proxy = self.proxy.clone();
-            std::thread::spawn(move || match uf_net::fetch(&src) {
-                Ok(resp) => {
-                    let _ = proxy.send_event(ShellEvent::ScriptLoaded { code: resp.body });
-                }
-                Err(e) => eprintln!("[js] failed to fetch script {src}: {e}"),
-            });
-        }
-        let css_links = {
-            let b = self.browser.borrow();
-            b.doc
-                .as_ref()
-                .map(|d| browser::collect_stylesheet_links(&d.dom, &d.url))
-                .unwrap_or_default()
-        };
-        for href in css_links {
-            let proxy = self.proxy.clone();
-            std::thread::spawn(move || match uf_net::fetch(&href) {
-                Ok(resp) => {
-                    let _ = proxy.send_event(ShellEvent::StylesheetLoaded { css: resp.body });
-                }
-                Err(e) => eprintln!("[css] failed to fetch stylesheet {href}: {e}"),
-            });
-        }
-        self.after_js_mutation();
-        self.sync_title();
-        self.request_frame();
-        let _ = _loop;
+        self.run_ready_scripts();
+        self.finish_js_turn();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -294,10 +280,6 @@ impl ApplicationHandler<ShellEvent> for App {
                 if self.exit_requested {
                     event_loop.exit();
                     return;
-                }
-                if self.need_layout {
-                    self.need_layout = false;
-                    self.browser.borrow_mut().relayout();
                 }
                 self.paint_and_present();
             }
@@ -386,7 +368,7 @@ impl ApplicationHandler<ShellEvent> for App {
                                 b.doc.as_ref().and_then(|d| find_node_by_id(&d.dom, id))
                             };
                             if let Some(node) = node {
-                                self.js.borrow_mut().dispatch(
+                                self.js.borrow().dispatch(
                                     "click",
                                     &node,
                                     mx as f64,
@@ -484,23 +466,15 @@ impl ApplicationHandler<ShellEvent> for App {
         let due = self.js.borrow_mut().take_due();
         for (_id, interval, func) in &due {
             let f = func.clone();
-            let res = self
-                .js
-                .borrow()
-                .interp
-                .borrow_mut()
-                .call_value(&f, vec![], None);
-            if let Err(e) = res {
+            if let Err(e) = self.js.borrow().run_callback(&f) {
                 eprintln!("[js] timer error: {e}");
             }
             if let Some(ms) = interval {
-                self.js.borrow_mut().set_timer(f.clone(), *ms, Some(*ms));
+                self.js.borrow_mut().set_timer(f, *ms, Some(*ms));
             }
         }
         if !due.is_empty() {
-            self.after_js_mutation();
-            self.sync_title();
-            self.request_frame();
+            self.finish_js_turn();
         }
         if let Some(next) = self.js.borrow().next_due() {
             event_loop.set_control_flow(ControlFlow::WaitUntil(next));
@@ -514,7 +488,7 @@ impl ApplicationHandler<ShellEvent> for App {
                 Some(std::time::Instant::now() + std::time::Duration::from_millis(1200));
         }
         if self.screenshot.is_some() && self.doc_loaded && !self.capture_now {
-            let settled = self.browser.borrow().pending_images.is_empty();
+            let settled = self.browser.borrow().subresources_settled();
             let expired = self
                 .capture_wait
                 .map(|t| std::time::Instant::now() >= t)
@@ -565,12 +539,11 @@ fn main() {
     let event_loop: EventLoop<ShellEvent> =
         EventLoop::with_user_event().build().expect("event loop");
     let proxy = event_loop.create_proxy();
-    let browser = Rc::new(RefCell::new(Browser::new(proxy.clone())));
+    let browser = Rc::new(RefCell::new(Browser::new(proxy)));
     let js = JsState::new(&browser);
 
     let app = App {
         browser,
-        proxy: proxy.clone(),
         window: None,
         context: None,
         surface: None,
@@ -580,7 +553,6 @@ fn main() {
         screenshot,
         screenshot_done: false,
         start_url,
-        need_layout: false,
         exit_requested: false,
         doc_loaded: false,
         capture_wait: None,

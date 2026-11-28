@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use tiny_skia::Pixmap;
-use uf_layout::{LayoutBox, LayoutResult, LineBox, Run};
+use uf_layout::{LayoutBox, LayoutResult, LineBox, Rect, Run};
 use uf_text::{FamilyKind, FontSpec, TextSystem};
 
 /// Decoded images by src. Values are straight-alpha RGBA8 buffers.
@@ -88,11 +88,24 @@ pub fn paint(
     let Some(root) = &result.root else {
         return;
     };
-    paint_box(root, pixmap, scroll_y, images, text);
+    let mut painter = Painter {
+        scale: result.scale,
+        images,
+        text,
+    };
+    paint_box(&mut painter, root, pixmap, scroll_y);
     // position:fixed boxes are viewport-anchored: painted without scroll
     for fb in &result.fixed {
-        paint_box(fb, pixmap, 0.0, images, text);
+        paint_box(&mut painter, fb, pixmap, 0.0);
     }
+}
+
+/// What the recursive box painters share: the device scale (styles are in CSS
+/// px, layout and the pixmap in device px), the image store and the shaper.
+struct Painter<'a> {
+    scale: f32,
+    images: &'a ImageStore,
+    text: &'a mut TextSystem,
 }
 
 fn visible(y: f32, h: f32, view_h: f32) -> bool {
@@ -101,114 +114,71 @@ fn visible(y: f32, h: f32, view_h: f32) -> bool {
     bottom >= -1.0 && top <= view_h + 1.0
 }
 
-fn paint_box(
-    b: &LayoutBox,
+/// Paint one border side. `rect` is the side's full extent; `horizontal` sides
+/// (top/bottom) run along x, the others along y.
+fn paint_border_side(
     pixmap: &mut Pixmap,
-    scroll_y: f32,
-    images: &ImageStore,
-    text: &mut TextSystem,
+    rect: Rect,
+    horizontal: bool,
+    style: uf_css::BorderStyle,
+    color: uf_css::Color,
 ) {
-    // element opacity: paint the subtree into an offscreen layer, then
-    // composite with the alpha factor
-    if b.style.opacity < 1.0 {
-        paint_opacity_layer(b, pixmap, scroll_y, images, text);
+    let Rect { x, y, w, h } = rect;
+    let (thickness, len) = if horizontal { (h, w) } else { (w, h) };
+    if thickness <= 0.0 || len <= 0.0 {
         return;
     }
-
-    let view_h = pixmap.height() as f32;
-
-    // border box background
-    let bb = b.border_box();
-    let bb_y = bb.y - scroll_y;
-    let bg = b.style.background_color;
-    let radius = b
-        .style
-        .border_radius
-        .as_ref()
-        .map(|l| l.resolve(b.style.font_size, 16.0, bb.w))
-        .unwrap_or(0.0);
-    let bg_image = b.style.background_image.clone();
-    if bg.a > 0 && visible(bb_y, bb.h, view_h) {
-        if radius > 0.0 {
-            fill_rounded_rect(pixmap, bb.x, bb_y, bb.w, bb.h, radius, bg);
+    let seg = |pixmap: &mut Pixmap, start: f32, length: f32| {
+        if horizontal {
+            fill_rect(pixmap, x + start, y, length, h, color);
         } else {
-            fill_rect(pixmap, bb.x, bb_y, bb.w, bb.h, bg);
+            fill_rect(pixmap, x, y + start, w, length, color);
         }
-    }
-    if let Some(url) = &bg_image {
-        if visible(bb_y, bb.h, view_h) {
-            if let Some(img) = images.images.get(url) {
-                blit_scaled(pixmap, bb.x, bb_y, bb.w, bb.h, img);
+    };
+    match style {
+        uf_css::BorderStyle::None | uf_css::BorderStyle::Hidden => {}
+        uf_css::BorderStyle::Solid
+        | uf_css::BorderStyle::Groove
+        | uf_css::BorderStyle::Ridge
+        | uf_css::BorderStyle::Inset
+        | uf_css::BorderStyle::Outset => seg(pixmap, 0.0, len),
+        uf_css::BorderStyle::Double => {
+            // two lines with a gap of about the same thickness between them
+            let t = (thickness / 3.0).max(1.0);
+            if horizontal {
+                fill_rect(pixmap, x, y, w, t, color);
+                fill_rect(pixmap, x, y + h - t, w, t, color);
+            } else {
+                fill_rect(pixmap, x, y, t, h, color);
+                fill_rect(pixmap, x + w - t, y, t, h, color);
             }
         }
-    }
-    // borders
-    let border = b.style.border_color;
-    if b.style.border_visible() && visible(bb_y, bb.h, view_h) {
-        let bt = b.border.top;
-        let br = b.border.right;
-        let bbm = b.border.bottom;
-        let bl = b.border.left;
-        if bt > 0.0 {
-            fill_rect(pixmap, bb.x, bb_y, bb.w, bt, border);
-        }
-        if br > 0.0 {
-            fill_rect(pixmap, bb.x + bb.w - br, bb_y, br, bb.h, border);
-        }
-        if bbm > 0.0 {
-            fill_rect(pixmap, bb.x, bb_y + bb.h - bbm, bb.w, bbm, border);
-        }
-        if bl > 0.0 {
-            fill_rect(pixmap, bb.x, bb_y, bl, bb.h, border);
-        }
-    }
-
-    // list marker
-    if let Some(m) = &b.marker {
-        let spec = FontSpec {
-            size_px: b.style.font_size,
-            weight: b.style.font_weight,
-            italic: false,
-            family: FamilyKind::Sans,
-        };
-        let shaped = text.shape_word(m, &spec);
-        let space = text.space_width(&spec);
-        let mx = b.rect.x - space - shaped.width;
-        let first_line_y = b
-            .all_lines
-            .first()
-            .map(|l| l.y)
-            .unwrap_or(b.rect.y + (b.style.font_size * 0.25));
-        let baseline = b
-            .all_lines
-            .first()
-            .map(|l| l.y + l.baseline)
-            .unwrap_or(first_line_y + shaped.baseline_y);
-        let y0 = baseline - shaped.baseline_y - scroll_y;
-        if visible(y0, shaped.line_height, view_h) {
-            for patch in &shaped.patches {
-                blend_patch(pixmap, mx, y0, patch, b.style.color);
+        uf_css::BorderStyle::Dashed | uf_css::BorderStyle::Dotted => {
+            let (on, off) = if style == uf_css::BorderStyle::Dashed {
+                ((thickness * 3.0).max(3.0), (thickness * 2.0).max(2.0))
+            } else {
+                (thickness.max(1.0), thickness.max(1.0))
+            };
+            let mut start = 0.0;
+            while start < len {
+                seg(pixmap, start, on.min(len - start));
+                start += on + off;
             }
         }
-    }
-
-    // lines
-    for line in &b.all_lines {
-        paint_line(line, b, pixmap, scroll_y, images);
-    }
-
-    for child in &b.children {
-        paint_box(child, pixmap, scroll_y, images, text);
     }
 }
 
-fn paint_line(
-    line: &LineBox,
-    b: &LayoutBox,
-    pixmap: &mut Pixmap,
-    scroll_y: f32,
-    images: &ImageStore,
-) {
+fn paint_box(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, scroll_y: f32) {
+    // element opacity: paint the subtree into an offscreen layer, then
+    // composite with the alpha factor
+    if b.style.opacity < 1.0 {
+        paint_opacity_layer(painter, b, pixmap, scroll_y);
+        return;
+    }
+    paint_box_inner(painter, b, pixmap, scroll_y);
+}
+
+fn paint_line(line: &LineBox, pixmap: &mut Pixmap, scroll_y: f32, images: &ImageStore) {
     let view_h = pixmap.height() as f32;
     let line_y = line.y - scroll_y;
     if !visible(line_y, line.height, view_h) {
@@ -254,7 +224,6 @@ fn paint_line(
             }
         }
     }
-    let _ = b;
 }
 
 // ---------------------------------------------------------------- primitives
@@ -287,7 +256,8 @@ pub fn fill_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: uf_
     }
 }
 
-/// Alpha-blend one glyph patch at absolute position.
+/// Alpha-blend one glyph bitmap at absolute position. Mask glyphs are tinted
+/// with `color`; colour glyphs (emoji) keep their own pixels.
 pub fn blend_patch(
     pixmap: &mut Pixmap,
     x: f32,
@@ -295,36 +265,45 @@ pub fn blend_patch(
     patch: &uf_text::GlyphPatch,
     color: uf_css::Color,
 ) {
+    let (w, h) = (patch.w as i32, patch.h as i32);
+    if w <= 0 || h <= 0 {
+        return;
+    }
     let px = x as i32 + patch.x;
     let py = y as i32 + patch.y;
-    if px + (patch.w as i32) < 0 || py + (patch.h as i32) < 0 {
+    if px + w <= 0 || py + h <= 0 {
         return;
     }
     let (pw, ph) = (pixmap.width() as i32, pixmap.height() as i32);
     if px >= pw || py >= ph {
         return;
     }
+    let stride = patch.w as usize;
+    let bpp = if patch.color { 4 } else { 1 };
+    // only the part of the glyph inside the pixmap is visited
+    let (row0, row1) = ((-py).max(0), (ph - py).min(h));
+    let (col0, col1) = ((-px).max(0), (pw - px).min(w));
     let data = pixmap.data_mut();
-    for row in 0..patch.h as i32 {
+    for row in row0..row1 {
         let dy = py + row;
-        if dy < 0 || dy >= ph {
-            continue;
-        }
-        for col in 0..patch.w as i32 {
+        for col in col0..col1 {
             let dx = px + col;
-            if dx < 0 || dx >= pw {
-                continue;
-            }
-            // glyph coverage from patch color's alpha (white mask * tint)
-            let cov = patch.color[3] as u32;
+            let i = (row as usize * stride + col as usize) * bpp;
+            let (cov, tint) = if patch.color {
+                (
+                    patch.data[i + 3] as u32,
+                    [patch.data[i], patch.data[i + 1], patch.data[i + 2]],
+                )
+            } else {
+                (patch.data[i] as u32, [color.r, color.g, color.b])
+            };
             if cov == 0 {
                 continue;
             }
             let idx = ((dy * pw + dx) * 4) as usize;
-            // tint: glyph color = requested color at coverage
             let sa = (cov * color.a as u32) / 255;
             let inv = 255 - sa;
-            for (c, sv) in [color.r, color.g, color.b].iter().enumerate() {
+            for (c, sv) in tint.iter().enumerate() {
                 let src_p = (*sv as u32 * sa + 127) / 255;
                 let dst_p = data[idx + c] as u32;
                 data[idx + c] = (src_p + dst_p * inv / 255).min(255) as u8;
@@ -338,24 +317,22 @@ pub fn blend_patch(
 /// Scale (triangle filter is overkill at paint time — nearest is fine for v1)
 /// and blit a decoded image into the target rect.
 fn blit_scaled(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, img: &DecodedImage) {
-    if w <= 0.0 || h <= 0.0 || img.rgba.is_empty() {
+    if w <= 0.0 || h <= 0.0 || img.rgba.is_empty() || img.width == 0 || img.height == 0 {
         return;
     }
     let (pw, ph) = (pixmap.width() as i32, pixmap.height() as i32);
-    let x0 = x.floor() as i32;
-    let y0 = y.floor() as i32;
-    for row in 0..h as i32 {
+    let (w, h) = (w as i32, h as i32);
+    let (x0, y0) = (x.floor() as i32, y.floor() as i32);
+    // only the visible part of the destination rect is iterated
+    let (row0, row1) = ((-y0).max(0), (ph - y0).min(h));
+    let (col0, col1) = ((-x0).max(0), (pw - x0).min(w));
+    let data = pixmap.data_mut();
+    for row in row0..row1 {
         let dy = y0 + row;
-        if dy < 0 || dy >= ph {
-            continue;
-        }
-        let sy = ((row as f32 / h) * img.height as f32) as u32 % img.height.max(1);
-        for col in 0..w as i32 {
+        let sy = ((row as f32 / h as f32) * img.height as f32) as u32 % img.height;
+        for col in col0..col1 {
             let dx = x0 + col;
-            if dx < 0 || dx >= pw {
-                continue;
-            }
-            let sx = ((col as f32 / w) * img.width as f32) as u32 % img.width.max(1);
+            let sx = ((col as f32 / w as f32) * img.width as f32) as u32 % img.width;
             let sidx = ((sy * img.width + sx) * 4) as usize;
             if sidx + 3 >= img.rgba.len() {
                 continue;
@@ -369,7 +346,6 @@ fn blit_scaled(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, img: &Decode
             let sa = a as u32;
             let inv = 255 - sa;
             let didx = ((dy * pw + dx) * 4) as usize;
-            let data = pixmap.data_mut();
             for (c, sv) in [r, g, b].iter().enumerate() {
                 let src_p = (*sv as u32 * sa + 127) / 255;
                 let dst_p = data[didx + c] as u32;
@@ -398,8 +374,6 @@ pub fn hit_link(
         x >= l.rect.x && x <= l.rect.x + l.rect.w && vy >= l.rect.y && vy <= l.rect.y + l.rect.h
     })
 }
-
-pub use uf_layout::Rect as PaintRect;
 
 /// Copy `src` onto `dst` at (x, y), clipped. Both are premultiplied RGBA8.
 pub fn blit_pixmap(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
@@ -525,6 +499,114 @@ mod tests {
         assert_eq!(store.dims("test.png"), (2, 2));
         assert_eq!(store.dims("missing.png"), (0, 0));
     }
+
+    #[test]
+    fn glyphs_land_inside_their_line_boxes() {
+        // text must be drawn where layout put the lines: a glyph positioned
+        // relative to the baseline instead of the line top lands a line higher
+        let doc = Node::new(NodeKind::Document);
+        let html = Node::element("html");
+        let body = Node::element("body");
+        append_child(&doc, html.clone());
+        append_child(&html, body.clone());
+        let p = Node::element("p");
+        append_text(&p, "Hamburgefonstiv lorem ipsum dolor sit amet consectetur");
+        append_child(&body, p);
+        let mut text = TextSystem::new();
+        let result = uf_layout::layout(&doc, &[], 400.0, 600.0, 1.0, &mut text, &HashMap::new());
+        let mut pixmap = Pixmap::new(400, 600).expect("pixmap");
+        paint(
+            &result,
+            &mut pixmap,
+            0.0,
+            Color::WHITE,
+            &ImageStore::new(),
+            &mut text,
+        );
+
+        let p = &result.root.as_ref().unwrap().children[0].children[0];
+        let first = &p.all_lines[0];
+        let last = p.all_lines.last().unwrap();
+        let (mut dark, mut outside) = (0usize, 0usize);
+        let (mut left, mut right) = (f32::MAX, f32::MIN);
+        for (i, px) in pixmap.data().as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = ((i % 400) as f32, (i / 400) as f32);
+            if x < p.rect.x || x >= p.rect.x + p.rect.w || px[0] >= 128 {
+                continue;
+            }
+            dark += 1;
+            // the body and paragraph margins sit above the first line box
+            if y < first.y || y >= last.y + last.height {
+                outside += 1;
+            }
+            if y >= first.y && y < first.y + first.height {
+                left = left.min(x);
+                right = right.max(x);
+            }
+        }
+        assert!(
+            dark > 200,
+            "expected painted text, found {dark} dark pixels"
+        );
+        assert_eq!(
+            outside, 0,
+            "text painted outside the paragraph's line boxes"
+        );
+        // ...and spread along the line: glyphs drawn at their word's origin
+        // instead of their own pen position collapse every word into a blob
+        let tail = first.runs.last().unwrap();
+        let laid_out = tail.x + tail.width - first.runs[0].x;
+        assert!(
+            right - left >= 0.6 * laid_out,
+            "painted span {:.1}px of a {:.1}px line",
+            right - left,
+            laid_out
+        );
+    }
+
+    #[test]
+    fn glyphs_of_a_word_are_spread_along_its_advance() {
+        // each word is one shaped run: glyphs drawn at the word's origin
+        // instead of their own pen position collapse the word into a blob
+        let doc = Node::new(NodeKind::Document);
+        let html = Node::element("html");
+        let body = Node::element("body");
+        append_child(&doc, html.clone());
+        append_child(&html, body.clone());
+        let p = Node::element("p");
+        append_text(&p, "Hamburgefonstiv");
+        append_child(&body, p);
+        let mut text = TextSystem::new();
+        let result = uf_layout::layout(&doc, &[], 400.0, 600.0, 1.0, &mut text, &HashMap::new());
+        let mut pixmap = Pixmap::new(400, 600).expect("pixmap");
+        paint(
+            &result,
+            &mut pixmap,
+            0.0,
+            Color::WHITE,
+            &ImageStore::new(),
+            &mut text,
+        );
+
+        let p = &result.root.as_ref().unwrap().children[0].children[0];
+        let line = &p.all_lines[0];
+        let word = &line.runs[0];
+        let (mut left, mut right) = (f32::MAX, f32::MIN);
+        for (i, px) in pixmap.data().as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = ((i % 400) as f32, (i / 400) as f32);
+            if y < line.y || y >= line.y + line.height || px[0] >= 128 {
+                continue;
+            }
+            left = left.min(x);
+            right = right.max(x);
+        }
+        let span = right - left;
+        assert!(
+            span >= 0.6 * word.width && span <= word.width + 2.0,
+            "painted span {span:.1}px of a {:.1}px word",
+            word.width
+        );
+    }
 }
 
 /// Fill a rounded rectangle (single radius) via a cubic-bezier path.
@@ -571,19 +653,13 @@ pub fn fill_rounded_rect(
 
 /// Paint a subtree with element `opacity` into an offscreen layer and
 /// composite it over the target with the alpha factor.
-fn paint_opacity_layer(
-    b: &LayoutBox,
-    target: &mut Pixmap,
-    scroll_y: f32,
-    images: &ImageStore,
-    text: &mut TextSystem,
-) {
+fn paint_opacity_layer(painter: &mut Painter, b: &LayoutBox, target: &mut Pixmap, scroll_y: f32) {
     let (w, h) = (target.width(), target.height());
     let Some(mut layer) = Pixmap::new(w, h) else {
         return;
     };
     // paint subtree without opacity recursion
-    paint_box_inner(b, &mut layer, scroll_y, images, text);
+    paint_box_inner(painter, b, &mut layer, scroll_y);
     let alpha = (b.style.opacity * 255.0).round() as u16;
     if alpha == 0 {
         return;
@@ -612,22 +688,24 @@ fn paint_opacity_layer(
 }
 
 /// paint_box without the opacity wrapper (recursion core).
-fn paint_box_inner(
-    b: &LayoutBox,
-    pixmap: &mut Pixmap,
-    scroll_y: f32,
-    images: &ImageStore,
-    text: &mut TextSystem,
-) {
+fn paint_box_inner(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, scroll_y: f32) {
     let view_h = pixmap.height() as f32;
+    let scale = painter.scale;
     let bb = b.border_box();
     let bb_y = bb.y - scroll_y;
     let bg = b.style.background_color;
+    // percentages are of the (device px) box, everything else is CSS px
     let radius = b
         .style
         .border_radius
         .as_ref()
-        .map(|l| l.resolve(b.style.font_size, 16.0, bb.w))
+        .map(|l| {
+            if l.1 == uf_css::LengthUnit::Percent {
+                l.0 / 100.0 * bb.w
+            } else {
+                l.resolve(b.style.font_size, 16.0, bb.w) * scale
+            }
+        })
         .unwrap_or(0.0);
     let bg_image = b.style.background_image.clone();
     if bg.a > 0 && visible(bb_y, bb.h, view_h) {
@@ -639,45 +717,79 @@ fn paint_box_inner(
     }
     if let Some(url) = &bg_image {
         if visible(bb_y, bb.h, view_h) {
-            if let Some(img) = images.images.get(url) {
+            if let Some(img) = painter.images.images.get(url) {
                 blit_scaled(pixmap, bb.x, bb_y, bb.w, bb.h, img);
             }
         }
     }
     let border = b.style.border_color;
     if b.style.border_visible() && visible(bb_y, bb.h, view_h) {
-        let bt = b.border.top;
-        let br = b.border.right;
-        let bbm = b.border.bottom;
-        let bl = b.border.left;
-        if bt > 0.0 {
-            fill_rect(pixmap, bb.x, bb_y, bb.w, bt, border);
-        }
-        if br > 0.0 {
-            fill_rect(pixmap, bb.x + bb.w - br, bb_y, br, bb.h, border);
-        }
-        if bbm > 0.0 {
-            fill_rect(pixmap, bb.x, bb_y + bb.h - bbm, bb.w, bbm, border);
-        }
-        if bl > 0.0 {
-            fill_rect(pixmap, bb.x, bb_y, bl, bb.h, border);
-        }
+        let style = b.style.border_style;
+        // top, right, bottom, left
+        paint_border_side(
+            pixmap,
+            Rect {
+                x: bb.x,
+                y: bb_y,
+                w: bb.w,
+                h: b.border.top,
+            },
+            true,
+            style.top,
+            border,
+        );
+        paint_border_side(
+            pixmap,
+            Rect {
+                x: bb.x + bb.w - b.border.right,
+                y: bb_y,
+                w: b.border.right,
+                h: bb.h,
+            },
+            false,
+            style.right,
+            border,
+        );
+        paint_border_side(
+            pixmap,
+            Rect {
+                x: bb.x,
+                y: bb_y + bb.h - b.border.bottom,
+                w: bb.w,
+                h: b.border.bottom,
+            },
+            true,
+            style.bottom,
+            border,
+        );
+        paint_border_side(
+            pixmap,
+            Rect {
+                x: bb.x,
+                y: bb_y,
+                w: b.border.left,
+                h: bb.h,
+            },
+            false,
+            style.left,
+            border,
+        );
     }
     if let Some(m) = &b.marker {
         let spec = FontSpec {
-            size_px: b.style.font_size,
+            size_px: b.style.font_size * scale,
             weight: b.style.font_weight,
             italic: false,
             family: FamilyKind::Sans,
         };
-        let shaped = text.shape_word(m, &spec);
-        let space = text.space_width(&spec);
+        let shaped = painter.text.shape_word(m, &spec);
+        let space = painter.text.space_width(&spec);
         let mx = b.rect.x - space - shaped.width;
         let first_line_y = b
             .all_lines
             .first()
             .map(|l| l.y)
-            .unwrap_or(b.rect.y + (b.style.font_size * 0.25));
+            .unwrap_or(b.rect.y + (b.style.font_size * scale * 0.25));
         let baseline = b
             .all_lines
             .first()
@@ -691,10 +803,10 @@ fn paint_box_inner(
         }
     }
     for line in &b.all_lines {
-        paint_line(line, b, pixmap, scroll_y, images);
+        paint_line(line, pixmap, scroll_y, painter.images);
     }
     for child in &b.children {
-        paint_box(child, pixmap, scroll_y, images, text);
+        paint_box(painter, child, pixmap, scroll_y);
     }
 }
 

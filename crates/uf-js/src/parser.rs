@@ -118,6 +118,16 @@ pub enum Stmt {
         c: Expr,
         body: Box<Stmt>,
     },
+    DoWhile {
+        c: Expr,
+        body: Box<Stmt>,
+    },
+    /// `switch`: cases run in order, falling through, from the first match
+    /// (or the `default`, whose position is preserved).
+    Switch {
+        disc: Expr,
+        cases: Vec<SwitchCase>,
+    },
     For {
         init: Option<ForInit>,
         cond: Option<Expr>,
@@ -144,10 +154,22 @@ pub enum Stmt {
 }
 
 #[derive(Debug, Clone)]
+pub struct SwitchCase {
+    /// None = `default:`
+    pub test: Option<Expr>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone)]
 pub enum ForInit {
     Var(Vec<(Binding, Option<Expr>)>, VarKind),
     Expr(Expr),
 }
+
+/// Nesting limit for statements and expressions. Every level of
+/// `statement` / `assignment` / `unary` / `primary` recursion costs one,
+/// which also covers array/object elements and call arguments.
+const MAX_NESTING: usize = 200;
 
 pub fn parse(src: &str) -> Result<Vec<Stmt>, String> {
     let toks = crate::lexer::tokenize(src)?;
@@ -155,6 +177,7 @@ pub fn parse(src: &str) -> Result<Vec<Stmt>, String> {
         toks,
         pos: 0,
         async_pending: false,
+        depth: 0,
     };
     let mut out = Vec::new();
     while !p.at_eof() {
@@ -163,11 +186,30 @@ pub fn parse(src: &str) -> Result<Vec<Stmt>, String> {
     Ok(out)
 }
 
+/// Parse a lone expression (the content of a template `${}`), starting at
+/// an already-occupied nesting depth so templates share the budget.
+fn parse_expression(src: &str, depth: usize) -> Result<Expr, String> {
+    let toks = crate::lexer::tokenize(src)?;
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        async_pending: false,
+        depth,
+    };
+    let e = p.expression()?;
+    if !p.at_eof() {
+        return Err(format!("bad template expr: {src:?}"));
+    }
+    Ok(e)
+}
+
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
     /// True from `async function` until the next `func_def` consumes it.
     async_pending: bool,
+    /// Recursion depth, see `nested`.
+    depth: usize,
 }
 
 impl Parser {
@@ -226,7 +268,23 @@ impl Parser {
         }
     }
 
+    /// Run `f` one nesting level deeper.
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        self.depth += 1;
+        let r = if self.depth > MAX_NESTING {
+            Err("nesting too deep".into())
+        } else {
+            f(self)
+        };
+        self.depth -= 1;
+        r
+    }
+
     fn statement(&mut self) -> Result<Stmt, String> {
+        self.nested(Self::statement_inner)
+    }
+
+    fn statement_inner(&mut self) -> Result<Stmt, String> {
         match self.peek().clone() {
             Tok::Punct(";") => {
                 self.pos += 1;
@@ -294,12 +352,57 @@ impl Parser {
                 let body = Box::new(self.statement()?);
                 Ok(Stmt::While { c, body })
             }
+            Tok::Keyword(Kw::Do) => {
+                self.pos += 1;
+                let body = Box::new(self.statement()?);
+                if !self.eat_kw(Kw::While) {
+                    return Err("expected 'while' after do block".into());
+                }
+                self.expect_punct("(")?;
+                let c = self.expression()?;
+                self.expect_punct(")")?;
+                self.eat_punct(";");
+                Ok(Stmt::DoWhile { c, body })
+            }
+            Tok::Keyword(Kw::Switch) => {
+                self.pos += 1;
+                self.expect_punct("(")?;
+                let disc = self.expression()?;
+                self.expect_punct(")")?;
+                self.expect_punct("{")?;
+                let mut cases = Vec::new();
+                while matches!(self.peek(), Tok::Keyword(Kw::Case | Kw::Default)) {
+                    let test = if self.eat_kw(Kw::Case) {
+                        Some(self.expression()?)
+                    } else {
+                        self.pos += 1; // default
+                        None
+                    };
+                    self.expect_punct(":")?;
+                    let mut body = Vec::new();
+                    while !matches!(
+                        self.peek(),
+                        Tok::Punct("}") | Tok::Keyword(Kw::Case | Kw::Default) | Tok::Eof
+                    ) {
+                        body.push(self.statement()?);
+                    }
+                    cases.push(SwitchCase { test, body });
+                }
+                self.expect_punct("}")?;
+                Ok(Stmt::Switch { disc, cases })
+            }
             Tok::Keyword(Kw::For) => {
                 self.pos += 1;
                 self.expect_punct("(")?;
                 // for-of: `for (var x of it)` / `for (x of it)`
                 if let Some(forof) = self.try_for_of()? {
                     return Ok(forof);
+                }
+                // for-in is not supported: say so instead of failing on the `;`
+                if matches!(self.peek(), Tok::Ident(_))
+                    && matches!(self.peek_at(1), Tok::Keyword(Kw::In))
+                {
+                    return Err("for…in is not supported".into());
                 }
                 let init = if self.eat_punct(";") {
                     None
@@ -310,6 +413,9 @@ impl Parser {
                     Some(ForInit::Expr(self.expression()?))
                 };
                 if init.is_some() {
+                    if matches!(self.peek(), Tok::Keyword(Kw::In)) {
+                        return Err("for…in is not supported".into());
+                    }
                     self.expect_punct(";")?;
                 }
                 let cond = if matches!(self.peek(), Tok::Punct(";")) {
@@ -377,6 +483,7 @@ impl Parser {
                     final_,
                 })
             }
+            Tok::Keyword(k) if is_unsupported(&k) => Err(unsupported(&k)),
             _ => {
                 let e = self.expression()?;
                 self.eat_punct(";");
@@ -457,6 +564,10 @@ impl Parser {
     }
 
     fn assignment(&mut self) -> Result<Expr, String> {
+        self.nested(Self::assignment_inner)
+    }
+
+    fn assignment_inner(&mut self) -> Result<Expr, String> {
         // arrow functions: `x => body` or `(a, b) => body`
         if let Some(arrow) = self.try_arrow()? {
             return Ok(arrow);
@@ -610,6 +721,10 @@ impl Parser {
                 Tok::Punct(">") => (">", 4),
                 Tok::Punct("<=") => ("<=", 4),
                 Tok::Punct(">=") => (">=", 4),
+                // same precedence tier as the relational operators
+                Tok::Keyword(Kw::In) => ("in", 4),
+                Tok::Keyword(Kw::Instanceof) => ("instanceof", 4),
+                Tok::Keyword(k) if is_unsupported(k) => return Err(unsupported(k)),
                 Tok::Punct("+") => ("+", 5),
                 Tok::Punct("-") => ("-", 5),
                 Tok::Punct("*") => ("*", 6),
@@ -640,56 +755,50 @@ impl Parser {
     }
 
     fn unary(&mut self) -> Result<Expr, String> {
-        match self.peek() {
-            Tok::Punct("!") => {
-                self.pos += 1;
+        self.nested(|p| match p.peek() {
+            Tok::Punct("!") | Tok::Punct("-") | Tok::Punct("+") => {
+                let op = match p.next() {
+                    Tok::Punct("!") => "!",
+                    Tok::Punct("-") => "-",
+                    _ => "+",
+                };
                 Ok(Expr::Unary {
-                    op: "!",
-                    e: Box::new(self.unary()?),
+                    op,
+                    e: Box::new(p.unary()?),
                 })
             }
-            Tok::Punct("-") => {
-                self.pos += 1;
+            Tok::Keyword(Kw::Typeof) | Tok::Keyword(Kw::Void) | Tok::Keyword(Kw::Delete) => {
+                let op = match p.next() {
+                    Tok::Keyword(Kw::Void) => "void",
+                    Tok::Keyword(Kw::Delete) => "delete",
+                    _ => "typeof",
+                };
                 Ok(Expr::Unary {
-                    op: "-",
-                    e: Box::new(self.unary()?),
-                })
-            }
-            Tok::Punct("+") => {
-                self.pos += 1;
-                self.unary()
-            }
-            Tok::Keyword(Kw::Typeof) => {
-                self.pos += 1;
-                Ok(Expr::Unary {
-                    op: "typeof",
-                    e: Box::new(self.unary()?),
+                    op,
+                    e: Box::new(p.unary()?),
                 })
             }
             Tok::Keyword(Kw::Await) => {
-                self.pos += 1;
+                p.pos += 1;
                 Ok(Expr::Unary {
                     op: "await",
-                    e: Box::new(self.unary()?),
+                    e: Box::new(p.unary()?),
                 })
             }
             Tok::Punct("++") | Tok::Punct("--") => {
-                let op = match self.next() {
+                let op = match p.next() {
                     Tok::Punct("++") => "++",
                     _ => "--",
                 };
-                let target = self.unary()?;
+                let target = p.unary()?;
                 Ok(Expr::Update {
                     op,
                     post: false,
                     target: Box::new(target),
                 })
             }
-            _ => {
-                let e = self.postfix()?;
-                Ok(e)
-            }
-        }
+            _ => p.postfix(),
+        })
     }
 
     fn postfix(&mut self) -> Result<Expr, String> {
@@ -746,22 +855,29 @@ impl Parser {
     }
 
     fn primary(&mut self) -> Result<Expr, String> {
+        self.nested(Self::primary_inner)
+    }
+
+    fn primary_inner(&mut self) -> Result<Expr, String> {
         match self.next() {
             Tok::Num(v) => Ok(Expr::Num(v)),
             Tok::Str(s) => Ok(Expr::Str(s)),
             Tok::Template(parts) => {
                 // fold template parts into a + chain
                 let mut out: Option<Expr> = None;
+                // a leading interpolation must still stringify: `${5}` is "5"
+                if matches!(parts.first(), Some(TplPart::ExprSrc(_))) {
+                    out = Some(Expr::Str(String::new()));
+                }
                 for part in parts {
                     let piece = match part {
-                        TplPart::Str(s) => Expr::Str(s.clone()),
+                        TplPart::Str(s) => Expr::Str(s),
                         TplPart::ExprSrc(src) => {
-                            let stmts = crate::parser::parse(&src)?;
-                            let e = match stmts.as_slice() {
-                                [Stmt::Expr(e)] => e.clone(),
-                                _ => return Err(format!("bad template expr: {src:?}")),
-                            };
-                            e
+                            // the sub-parse shares this parser's depth budget
+                            self.depth += 1;
+                            let e = parse_expression(&src, self.depth);
+                            self.depth -= 1;
+                            e?
                         }
                     };
                     out = Some(match out {
@@ -775,6 +891,7 @@ impl Parser {
                 }
                 Ok(out.unwrap_or(Expr::Str(String::new())))
             }
+            Tok::Keyword(k) if is_unsupported(&k) => Err(unsupported(&k)),
             Tok::Keyword(Kw::True) => Ok(Expr::Bool(true)),
             Tok::Keyword(Kw::False) => Ok(Expr::Bool(false)),
             Tok::Keyword(Kw::Null) => Ok(Expr::Null),
@@ -864,6 +981,19 @@ fn var_kind_of(t: &Tok) -> VarKind {
         Tok::Keyword(Kw::Const) => VarKind::Const,
         _ => VarKind::Var,
     }
+}
+
+/// Reserved words with no implementation. They are rejected wherever they
+/// appear instead of being evaluated as plain identifiers.
+fn is_unsupported(k: &Kw) -> bool {
+    matches!(
+        k,
+        Kw::With | Kw::Debugger | Kw::Enum | Kw::Export | Kw::Import | Kw::Super
+    )
+}
+
+fn unsupported(k: &Kw) -> String {
+    format!("{} is not supported", k.as_str())
 }
 
 impl Parser {

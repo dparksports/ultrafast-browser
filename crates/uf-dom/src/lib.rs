@@ -96,6 +96,28 @@ impl Node {
     }
 }
 
+impl Drop for Node {
+    /// Free a deep subtree iteratively: the default drop glue recurses once
+    /// per nesting level and overflows the stack on trees built by scripts.
+    fn drop(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
+        let mut stack = vec![std::mem::take(&mut self.children)];
+        while let Some(children) = stack.pop() {
+            for child in children {
+                // only the last owner frees a node; other owners just decrement
+                if let Ok(cell) = Rc::try_unwrap(child) {
+                    let mut node = cell.into_inner();
+                    if !node.children.is_empty() {
+                        stack.push(std::mem::take(&mut node.children));
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---- tree helpers (free functions because RefCell needs explicit borrows) ----
 
 pub fn is_element(node: &NodeRef) -> bool {
@@ -129,8 +151,13 @@ pub fn attr(node: &NodeRef, name: &str) -> Option<String> {
     element_data(node).and_then(|e| e.attr(name).map(|s| s.to_string()))
 }
 
-/// Append `child`, taking ownership of its parent slot.
+/// Append `child`, detaching it from any previous parent first (a node has
+/// exactly one parent, so re-parenting is also a move).
 pub fn append_child(parent: &NodeRef, child: NodeRef) {
+    let old = child.borrow().parent.as_ref().and_then(|w| w.upgrade());
+    if let Some(old) = old {
+        remove_child(&old, &child);
+    }
     child.borrow_mut().parent = Some(Rc::downgrade(parent));
     parent.borrow_mut().children.push(child);
 }
@@ -332,6 +359,47 @@ mod tests {
         assert!(p.borrow().parent.is_none());
         truncate_children(&doc);
         assert_eq!(doc.borrow().children.len(), 0);
+    }
+
+    #[test]
+    fn append_child_moves_and_detaches() {
+        let a = Node::element("a");
+        let b = Node::element("b");
+        let child = Node::element("c");
+        append_child(&a, child.clone());
+        append_child(&b, child.clone());
+        // moved: gone from the old parent, present exactly once in the new one
+        assert_eq!(a.borrow().children.len(), 0);
+        assert_eq!(b.borrow().children.len(), 1);
+        let parent = child.borrow().parent.as_ref().and_then(|w| w.upgrade());
+        assert!(parent.is_some_and(|p| Rc::ptr_eq(&p, &b)));
+        // re-appending to the same parent moves to the end without duplicating
+        let first = Node::element("d");
+        append_child(&a, first);
+        append_child(&a, child.clone());
+        append_child(&a, child.clone());
+        let names: Vec<String> = a.borrow().children.iter().map(tag_name).collect();
+        assert_eq!(names, vec!["d", "c"]);
+    }
+
+    #[test]
+    fn deep_tree_is_freed_without_recursing() {
+        // 2 MB of stack: recursive drop glue would overflow at this depth
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let root = Node::element("div");
+                let mut cur = root.clone();
+                for _ in 0..300_000 {
+                    let child = Node::element("div");
+                    append_child(&cur, child.clone());
+                    cur = child;
+                }
+                drop(cur);
+                drop(root);
+            })
+            .unwrap();
+        assert!(handle.join().is_ok());
     }
 
     #[test]

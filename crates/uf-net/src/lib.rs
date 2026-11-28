@@ -1,10 +1,18 @@
 //! Networking: http(s) via reqwest (rustls), file://, charset detection,
-//! URL resolution for links.
+//! URL resolution for links, and the resource loader (cookies, cache,
+//! certificate exceptions).
+
+mod cache;
+mod cookies;
+mod loader;
+mod redirect;
 
 use std::io::Read;
 use std::sync::OnceLock;
 
 use encoding_rs::Encoding;
+
+pub use loader::{decode_data_url, http_get, LoadError, Loader, Resource};
 
 #[derive(Debug, Clone)]
 pub struct Response {
@@ -22,17 +30,52 @@ impl Response {
     }
 }
 
-fn looks_like_html(body: &str) -> bool {
+pub fn looks_like_html(body: &str) -> bool {
     let head = body.trim_start().to_ascii_lowercase();
     head.starts_with("<!doctype") || head.starts_with("<html")
 }
 
+/// `User-Agent` of every client the crate builds.
+const USER_AGENT: &str = concat!(
+    "ultrafast-browser/",
+    env!("CARGO_PKG_VERSION"),
+    " (+rust engine)"
+);
+
+/// The one place a reqwest client is configured. Every client shares these
+/// defaults; only the TLS verification and the redirect policy differ between
+/// the two instances.
+fn client_builder() -> reqwest::blocking::ClientBuilder {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static("*/*"),
+    );
+    headers.insert(
+        reqwest::header::ACCEPT_LANGUAGE,
+        reqwest::header::HeaderValue::from_static("en"),
+    );
+    reqwest::blocking::Client::builder()
+        .user_agent(USER_AGENT)
+        .default_headers(headers)
+        .timeout(std::time::Duration::from_secs(20))
+}
+
 fn client() -> &'static reqwest::blocking::Client {
     static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| client_builder().build().expect("reqwest client"))
+}
+
+/// Shared client that skips TLS verification: for hosts the user accepted the
+/// risk for only (`Loader::allow_invalid_certs_for`). Its redirect policy
+/// keeps it on the scheme, host and port it was trusted for; the strict
+/// client keeps reqwest's default one.
+fn client_accepting_invalid_certs() -> &'static reqwest::blocking::Client {
+    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        reqwest::blocking::Client::builder()
-            .user_agent("ultrafast-browser/0.1 (+rust engine)")
-            .timeout(std::time::Duration::from_secs(20))
+        client_builder()
+            .danger_accept_invalid_certs(true)
+            .redirect(redirect::policy())
             .build()
             .expect("reqwest client")
     })
@@ -139,9 +182,7 @@ pub fn decode_body(bytes: &[u8], content_type: &str) -> String {
 /// Resolve a possibly-relative href against a base URL.
 pub fn resolve(base: &str, href: &str) -> Option<String> {
     let base = url::Url::parse(base).ok()?;
-    if href.starts_with('#') {
-        return Some(format!("{base}{href}"));
-    }
+    // Url::join applies a bare fragment to the base, replacing any it has
     base.join(href).ok().map(|u| u.to_string())
 }
 
@@ -214,6 +255,50 @@ mod tests {
             resolve(base, "#frag").as_deref(),
             Some("https://example.com/a/b/page.html#frag")
         );
+        assert_eq!(resolve("not a url", base), None);
+    }
+
+    #[test]
+    fn resolve_replaces_the_base_fragment() {
+        assert_eq!(
+            resolve("https://example.com/page#old", "#new").as_deref(),
+            Some("https://example.com/page#new")
+        );
+        assert_eq!(
+            resolve("https://example.com/page?a=1#old", "other.html").as_deref(),
+            Some("https://example.com/other.html")
+        );
+        assert_eq!(
+            resolve("https://example.com/page?a=1#old", "#new").as_deref(),
+            Some("https://example.com/page?a=1#new")
+        );
+    }
+
+    #[test]
+    fn user_agent_carries_the_crate_version() {
+        assert_eq!(
+            USER_AGENT,
+            concat!(
+                "ultrafast-browser/",
+                env!("CARGO_PKG_VERSION"),
+                " (+rust engine)"
+            )
+        );
+    }
+
+    #[test]
+    fn html_detection() {
+        assert!(looks_like_html("  <!DOCTYPE html><html>"));
+        assert!(looks_like_html("<html lang=en>"));
+        assert!(!looks_like_html("just text"));
+        assert!(!looks_like_html("<p>fragment</p>"));
+    }
+
+    #[test]
+    fn mime_by_extension() {
+        assert_eq!(mime_from_path("C:\\pics\\Shot.PNG"), "image/png");
+        assert_eq!(mime_from_path("/a/b.jpeg"), "image/jpeg");
+        assert_eq!(mime_from_path("/a/b.css"), "text/html");
     }
 
     #[test]
@@ -240,5 +325,68 @@ mod tests {
         let resp = fetch("https://example.com/").expect("network");
         assert_eq!(resp.status, 200);
         assert!(resp.body.contains("Example Domain"));
+    }
+
+    /// Fixed-seed xorshift, so the smoke test is reproducible.
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        /// A number below `bound`.
+        fn below(&mut self, bound: usize) -> usize {
+            (self.next() % bound as u64) as usize
+        }
+
+        /// A random string of URL- and header-ish characters.
+        fn string(&mut self, max_len: usize) -> String {
+            const ALPHABET: &[u8] =
+                b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:/?#.%@&=-_~+,[]!;=\" ";
+            (0..self.below(max_len + 1))
+                .map(|_| char::from(ALPHABET[self.below(ALPHABET.len())]))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn fuzz_smoke() {
+        let started = std::time::Instant::now();
+        let mut rng = XorShift(0x2545_F491_4F6C_DD1D);
+        for _ in 0..20_000 {
+            // some inputs start with a byte-order mark (any length may follow it)
+            let bom: &[u8] = match rng.below(8) {
+                0 => &[0xEF, 0xBB, 0xBF],
+                1 => &[0xFF, 0xFE],
+                2 => &[0xFE, 0xFF],
+                _ => &[],
+            };
+            let mut bytes = bom.to_vec();
+            bytes.extend((0..rng.below(512)).map(|_| (rng.next() >> 33) as u8));
+            if rng.below(4) == 0 {
+                bytes
+                    .extend_from_slice(format!("<meta charset=\"{}\">", rng.string(12)).as_bytes());
+            }
+            let content_type = match rng.below(4) {
+                0 => format!("text/html; charset={}", rng.string(12)),
+                1 => String::new(),
+                _ => rng.string(24),
+            };
+            decode_body(&bytes, &content_type);
+            resolve(&rng.string(48), &rng.string(48));
+            let data = match rng.below(3) {
+                0 => format!("data:{}", rng.string(64)),
+                1 => format!("data:;base64,{}", rng.string(64)),
+                _ => format!("DATA:text/html,{}", rng.string(64)),
+            };
+            let _ = decode_data_url(&data);
+        }
+        eprintln!("fuzz smoke: 20,000 rounds in {:?}", started.elapsed());
     }
 }

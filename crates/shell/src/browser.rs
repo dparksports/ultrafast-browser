@@ -1,7 +1,8 @@
 //! Browser state: documents, navigation history, the render pipeline, and
 //! all painting (page content + chrome: omnibox, scrollbar, status).
 
-use std::sync::OnceLock;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use tiny_skia::Pixmap;
 use uf_css::{Color, Stylesheet};
@@ -12,6 +13,19 @@ use uf_text::TextSystem;
 
 pub const OMNIBOX_H: f32 = 44.0;
 pub const SCROLLBAR_W: f32 = 13.0;
+
+/// Pseudo-URL of the "proceed anyway" link on the certificate interstitial.
+const ALLOW_CERT_PREFIX: &str = "uf-allow-cert://";
+
+/// `<script type>` values the engine executes (any other type is data).
+const JS_TYPES: &[&str] = &[
+    "",
+    "text/javascript",
+    "application/javascript",
+    "text/ecmascript",
+    "application/ecmascript",
+    "module",
+];
 
 // ---------------------------------------------------------------- palette
 
@@ -40,7 +54,7 @@ a { color: #4338ca; }
 <h1>ultrafast</h1>
 <p>A from-scratch HTML/CSS/JS engine in Rust. No Chromium, no WebView2 &mdash;
 the tokenizer, cascade engine, layout, rasterizer and JS interpreter are all
-hand-built in this ~7~20&nbsp;MB binarynbsp;MB binary.</p>
+hand-built in this ~7&nbsp;MB binary.</p>
 <div class="card">
 <strong>Milestones shipped:</strong>
 <ul>
@@ -48,7 +62,7 @@ hand-built in this ~7~20&nbsp;MB binarynbsp;MB binary.</p>
 <li>CSS cascade with selectors, specificity &amp; UA sheet</li>
 <li>Block + inline layout with word-wrapping</li>
 <li>cosmic-text shaped glyphs, images, scrollbars</li>
-<li>ES5-ish JavaScript interpreter (M4)</li>
+<li>ES5-ish-plus JavaScript interpreter (M4)</li>
 </ul>
 </div>
 <p>Try: <a href="https://example.com">example.com</a>,
@@ -64,9 +78,27 @@ or drop a local file: <code>ultrafast file:///C:/some/page.html</code></p>
 
 pub struct DocumentState {
     pub dom: NodeRef,
-    #[allow(dead_code)]
     pub url: String,
     pub layout: LayoutResult,
+}
+
+/// An author stylesheet's position in the document. Document order is cascade
+/// order: `<link>` sheets and `<style>` blocks interleave exactly as written.
+pub struct SheetSlot {
+    pub node_id: NodeId,
+    /// resolved URL of a `<link rel=stylesheet>`; None for inline `<style>`
+    pub href: Option<String>,
+    /// parsed external sheet once loaded (inline sheets are re-read at relayout)
+    pub sheet: Option<Rc<Stylesheet>>,
+    pub failed: bool,
+}
+
+/// A `<script>` of the current document. External scripts download in
+/// parallel but run in document order.
+pub struct ScriptJob {
+    pub src: Option<String>,
+    pub code: Option<String>,
+    pub failed: bool,
 }
 
 pub struct Browser {
@@ -75,6 +107,7 @@ pub struct Browser {
     pub images: ImageStore,
     pub doc: Option<DocumentState>,
     pub scroll: f32,
+    /// page area in device pixels (window minus the omnibox)
     pub viewport: (u32, u32),
     pub scale: f32,
     pub url_bar: String,
@@ -87,40 +120,78 @@ pub struct Browser {
     pub doc_title: String,
     /// link currently under the cursor (hover feedback)
     pub hover: Option<uf_layout::LinkRect>,
+    /// image store keys with a fetch in flight
     pub pending_images: Vec<String>,
-    /// set at the end of every ingest_document (sync or event-driven)
+    /// image store keys that failed to load (never retried within a document)
+    pub failed_images: HashSet<String>,
+    /// set at the end of every ingest_document (drives the screenshot timer)
     pub just_ingested: bool,
-    /// author stylesheets fetched via <link rel=stylesheet>
-    pub extra_sheets: Vec<uf_css::Stylesheet>,
-    /// queued navigation requested from JS (applied after script returns)
-    /// queued navigation requested from JS (M4; wired next milestone)
-    #[allow(dead_code)]
+    /// author stylesheets of the current document, in document order
+    pub sheets: Vec<SheetSlot>,
+    pub scripts: Vec<ScriptJob>,
+    /// index of the next script to execute
+    pub next_script: usize,
+    /// the layout is stale: recompute before the next paint
+    pub needs_relayout: bool,
+    /// navigation requested by a script (applied once the script returns)
     pub js_navigate: Option<String>,
+    /// document whose certificate was rejected, if the user chooses to proceed
+    pub cert_blocked: Option<String>,
+    /// navigation generation: responses tagged with an older epoch are dropped
+    pub epoch: u64,
+    /// cookies + cache, confined to the UI thread
+    pub loader: uf_net::Loader,
     pub document_bg: Color,
 }
 
 #[derive(Debug)]
 pub enum ShellEvent {
-    Loaded {
+    /// main document response
+    Document {
+        epoch: u64,
         url: String,
-        body: String,
-        final_url: String,
-        status: u16,
+        result: Result<uf_net::Resource, uf_net::LoadError>,
     },
-    Failed {
-        url: String,
-        error: String,
+    /// subresource response
+    Resource {
+        epoch: u64,
+        kind: SubResource,
+        result: Result<uf_net::Resource, uf_net::LoadError>,
     },
-    ImageLoaded {
-        src: String,
-        bytes: Vec<u8>,
-    },
-    ScriptLoaded {
-        code: String,
-    },
-    StylesheetLoaded {
-        css: String,
-    },
+}
+
+/// What finished loading. Images are keyed by their store key (the `src` or
+/// `url()` exactly as written in the document).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubResource {
+    Image(String),
+    Script(usize),
+    Stylesheet(usize),
+}
+
+/// Escape text for interpolation into generated HTML.
+pub fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// A synthetic in-memory HTML document.
+fn html_document(url: &str, html: &str) -> uf_net::Resource {
+    uf_net::Resource {
+        url: url.to_string(),
+        status: 200,
+        headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+        bytes: html.as_bytes().to_vec(),
+    }
+}
+
+fn host_of(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_string()))
+        .unwrap_or_else(|| url.to_string())
 }
 
 /// Deepest-last layout node under a document-space point (hit testing).
@@ -168,7 +239,8 @@ impl Browser {
             images: ImageStore::new(),
             doc: None,
             scroll: 0.0,
-            viewport: (1024, 768),
+            // page area; corrected on the first resize
+            viewport: (1024, 1024 - OMNIBOX_H as u32),
             scale: 1.0,
             url_bar: String::new(),
             omnibox_focus: false,
@@ -179,9 +251,16 @@ impl Browser {
             doc_title: String::new(),
             hover: None,
             pending_images: Vec::new(),
+            failed_images: HashSet::new(),
             just_ingested: false,
-            extra_sheets: Vec::new(),
+            sheets: Vec::new(),
+            scripts: Vec::new(),
+            next_script: 0,
+            needs_relayout: false,
             js_navigate: None,
+            cert_blocked: None,
+            epoch: 0,
+            loader: uf_net::Loader::new(),
             document_bg: PAGE_BG,
         }
     }
@@ -194,7 +273,7 @@ impl Browser {
     }
 
     pub fn page_view_h(&self) -> f32 {
-        (self.viewport.1 as f32).max(1.0)
+        self.viewport.1 as f32
     }
 
     pub fn clamp_scroll(&mut self) {
@@ -222,26 +301,32 @@ impl Browser {
         format!("https://{input}")
     }
 
-    /// Start loading a URL (async fetch for network, sync for about:).
+    /// Start navigating to `target` (a URL, or an `uf-allow-cert://` request
+    /// from the certificate interstitial).
     pub fn navigate(&mut self, target: &str) {
+        if target.starts_with(ALLOW_CERT_PREFIX) {
+            if let Some(url) = self.cert_blocked.take() {
+                self.loader.allow_invalid_certs_for(&url);
+                self.load(&url);
+            }
+            return;
+        }
         let url = Self::normalize_url(target);
 
-        // same-document fragment navigation (#anchor on the current page)
         if let Some(cur_url) = self.doc.as_ref().map(|d| d.url.clone()) {
-            if let Some(hash) = url.find('#') {
-                let base = &url[..hash];
-                let frag = &url[hash + 1..];
-                let base = if base.is_empty() {
-                    cur_url.clone()
-                } else {
-                    base.to_string()
-                };
-                if base == cur_url && !frag.is_empty() {
-                    self.scroll_to_fragment(frag);
+            let cur_base = cur_url.split('#').next().unwrap_or("").to_string();
+            if let Some((base, frag)) = url.split_once('#') {
+                // same-document fragment navigation (#anchor on the current page)
+                if (base.is_empty() || base == cur_base) && !frag.is_empty() {
+                    let frag = frag.to_string();
+                    self.url_bar = url.clone();
+                    if let Some(d) = self.doc.as_mut() {
+                        d.url = url;
+                    }
+                    self.scroll_to_fragment(&frag);
                     return;
                 }
-            }
-            if url == cur_url {
+            } else if url == cur_base {
                 return; // same document, nothing to do
             }
         }
@@ -258,32 +343,37 @@ impl Browser {
         self.load(&url);
     }
 
-    pub fn load(&mut self, url: &str) {
+    /// Drop everything that belonged to the previous document.
+    fn begin_navigation(&mut self) {
         self.scroll = 0.0;
         self.hover = None;
-        // per-document stylesheets
-        self.extra_sheets.clear();
+        self.cert_blocked = None;
+        self.sheets.clear();
+        self.scripts.clear();
+        self.next_script = 0;
+        self.pending_images.clear();
+        self.failed_images.clear();
+        self.js_navigate = None;
+    }
+
+    pub fn load(&mut self, url: &str) {
+        self.begin_navigation();
         self.url_bar = url.to_string();
         if url == WELCOME_URL {
-            self.ingest_document(url, WELCOME_HTML.to_string(), url.to_string(), 200);
+            self.ingest_document(&html_document(url, WELCOME_HTML));
             return;
         }
         self.loading = true;
         self.status = format!("loading {url}…");
+        self.epoch += 1;
+        let epoch = self.epoch;
+        let cookie = self.loader.cookie_header_for(url);
+        let allow = self.loader.invalid_certs_allowed(url);
         let proxy = self.proxy.clone();
         let url = url.to_string();
-        std::thread::spawn(move || match uf_net::fetch(&url) {
-            Ok(resp) => {
-                let _ = proxy.send_event(ShellEvent::Loaded {
-                    url,
-                    body: resp.body,
-                    final_url: resp.url,
-                    status: resp.status,
-                });
-            }
-            Err(err) => {
-                let _ = proxy.send_event(ShellEvent::Failed { url, error: err });
-            }
+        std::thread::spawn(move || {
+            let result = uf_net::http_get(&url, &cookie, allow);
+            let _ = proxy.send_event(ShellEvent::Document { epoch, url, result });
         });
     }
 
@@ -316,44 +406,23 @@ impl Browser {
         }
     }
 
-    /// Parse + style + layout + start image loads. Runs on the UI thread.
-    pub fn ingest_document(&mut self, _url: &str, body: String, final_url: String, status: u16) {
-        let dom = uf_html::parse_document(&body);
-        let author = author_sheets(&dom);
-        let authors: Vec<&Stylesheet> = author.iter().collect();
+    /// Parse + style + layout a loaded document and start its subresource
+    /// loads. Runs on the UI thread.
+    pub fn ingest_document(&mut self, resource: &uf_net::Resource) {
+        self.loader.note_response(resource);
+        let dom = uf_html::parse_document(&resource.text());
+        let url = resource.url.clone();
+        let status = resource.status;
+        self.sheets = collect_sheets(&dom, &url);
+        self.scripts = collect_scripts(&dom, &url);
+        self.next_script = 0;
+        self.js_navigate = None;
 
-        // layout pass 1 (image dims may be unknown)
-        let dims = self.images.dims_map();
-        let authors_all: Vec<&uf_css::Stylesheet> = authors
-            .into_iter()
-            .chain(self.extra_sheets.iter())
-            .collect();
-        let layout = layout(
-            &dom,
-            &authors_all,
-            self.viewport.0 as f32,
-            self.viewport.1 as f32,
-            self.scale,
-            &mut self.text,
-            &dims,
-        );
+        // words of the previous document are never needed again
+        self.text.clear_cache();
+        let layout = self.compute_layout(&dom);
         self.document_bg = PAGE_BG;
         self.scroll = 0.0;
-
-        // queue image fetches
-        self.pending_images.clear();
-        for img in &layout.images {
-            let src = &img.src;
-            if src.is_empty() || self.images.images.contains_key(src) {
-                continue;
-            }
-            if let Some(resolved) = uf_net::resolve(&final_url, src) {
-                if self.pending_images.contains(&resolved) {
-                    continue;
-                }
-                self.pending_images.push(resolved);
-            }
-        }
 
         if std::env::var("UF_DEBUG_LAYOUT").is_ok() {
             eprintln!(
@@ -367,37 +436,63 @@ impl Browser {
                 dump_lines(root, 0);
             }
         }
-        self.doc = Some(DocumentState {
-            dom,
-            url: final_url.clone(),
-            layout,
-        });
+        let title = document_title(&dom);
+        self.doc = Some(DocumentState { dom, url, layout });
         self.loading = false;
-        self.doc_title = self
-            .doc
-            .as_ref()
-            .and_then(|d| uf_dom::find_by_tag(&d.dom, "title"))
-            .map(|t| {
-                t.borrow()
-                    .children
-                    .iter()
-                    .filter_map(|c| match &c.borrow().kind {
-                        NodeKind::Text(t) => Some(t.trim().to_string()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("")
-            })
-            .unwrap_or_default();
+        self.doc_title = title;
         self.status = if status == 200 {
-            format!("{} — done", final_url)
+            format!("{} — done", resource.url)
         } else {
-            format!("{} — HTTP {}", final_url, status)
+            format!("{} — HTTP {}", resource.url, status)
         };
-        self.queue_background_images();
-        self.text.clear_cache();
-        self.fetch_pending_images();
+        self.queue_missing_images();
+        self.fetch_subresources();
+        self.needs_relayout = false;
         self.just_ingested = true;
+    }
+
+    /// Replace the page with an error document for a failed navigation. A
+    /// rejected certificate gets an interstitial with a "proceed anyway" link.
+    pub fn show_error(&mut self, url: &str, error: &uf_net::LoadError) {
+        self.loading = false;
+        let host = host_of(url);
+        let (title, detail, proceed) = match error {
+            uf_net::LoadError::Certificate(msg) => {
+                self.cert_blocked = Some(url.to_string());
+                (
+                    "Your connection is not private",
+                    format!(
+                        "The certificate presented by <strong>{}</strong> could not be \
+                         verified: {}",
+                        escape_html(&host),
+                        escape_html(msg)
+                    ),
+                    format!(
+                        "<p><a href=\"{ALLOW_CERT_PREFIX}proceed\">Proceed to {} (unsafe)</a></p>",
+                        escape_html(&host)
+                    ),
+                )
+            }
+            other => (
+                "Couldn't load page",
+                escape_html(&other.to_string()),
+                String::new(),
+            ),
+        };
+        let page = format!(
+            "<html><head><title>{title}</title></head><body>\
+             <h1>{title}</h1>\
+             <p>Couldn't load <code>{}</code></p><p>{detail}</p>{proceed}\
+             <p><a href=\"{WELCOME_URL}\">back to welcome</a></p></body></html>",
+            escape_html(url)
+        );
+        self.status = format!("failed: {error}");
+        self.ingest_document(&html_document(url, &page));
+    }
+
+    /// Update the document title from a script's `document.title` assignment.
+    pub fn set_document_title(&mut self, title: String) {
+        self.doc_title = title;
     }
 
     /// Scroll to a named fragment (#id or <a name>) in the current document.
@@ -428,72 +523,228 @@ impl Browser {
         false
     }
 
-    // collect background-image urls from the laid-out tree and queue fetches
-    fn queue_background_images(&mut self) {
-        let Some(d) = self.doc.as_ref() else { return };
-        let mut urls: Vec<String> = Vec::new();
-        if let Some(root) = &d.layout.root {
-            root.walk(&mut |b| {
-                if let Some(u) = &b.style.background_image {
-                    if !u.is_empty() && !self.images.images.contains_key(u) && !urls.contains(u) {
-                        urls.push(u.clone());
-                    }
-                }
-            });
-        }
-        self.pending_images.extend(urls);
-    }
-
-    fn fetch_pending_images(&mut self) {
-        let pending = std::mem::take(&mut self.pending_images);
-        for resolved in pending {
-            let proxy = self.proxy.clone();
-            std::thread::spawn(move || {
-                let bytes = fetch_image_bytes(&resolved);
-                let _ = proxy.send_event(ShellEvent::ImageLoaded {
-                    src: resolved,
-                    bytes: bytes.unwrap_or_default(),
-                });
-            });
-        }
-    }
-
-    pub fn on_image_loaded(&mut self, src: &str, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        self.images.insert_bytes(src, bytes);
-        self.relayout();
-    }
-
-    pub fn relayout(&mut self) {
-        let Some(doc) = &self.doc else { return };
-        let author = author_sheets(&doc.dom);
-        let authors_all: Vec<&Stylesheet> = author.iter().chain(self.extra_sheets.iter()).collect();
+    /// Style + layout `dom` with the document's stylesheets in cascade order.
+    fn compute_layout(&mut self, dom: &NodeRef) -> LayoutResult {
+        let external: HashMap<NodeId, Rc<Stylesheet>> = self
+            .sheets
+            .iter()
+            .filter_map(|s| s.sheet.clone().map(|sh| (s.node_id, sh)))
+            .collect();
+        let authors = author_sheets(dom, &external);
+        let authors: Vec<&Stylesheet> = authors.iter().map(|s| &**s).collect();
         let dims = self.images.dims_map();
-        let dom = doc.dom.clone();
-        let new_layout = layout(
-            &dom,
-            &authors_all,
+        layout(
+            dom,
+            &authors,
             self.viewport.0 as f32,
             self.viewport.1 as f32,
             self.scale,
             &mut self.text,
             &dims,
-        );
+        )
+    }
+
+    pub fn relayout(&mut self) {
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        let dom = doc.dom.clone();
+        let new_layout = self.compute_layout(&dom);
         if let Some(d) = self.doc.as_mut() {
             d.layout = new_layout;
         }
         self.clamp_scroll();
+        self.queue_missing_images();
+        self.needs_relayout = false;
     }
 
+    /// True when something invalidated the layout since the last paint.
+    pub fn take_relayout(&mut self) -> bool {
+        std::mem::take(&mut self.needs_relayout)
+    }
+
+    /// Track the window size (device pixels) and scale factor; relayout when
+    /// the page area (everything below the omnibox) changed.
     pub fn resize(&mut self, w: u32, h: u32, scale: f32) {
         let scale_changed = (scale - self.scale).abs() > f32::EPSILON;
-        self.viewport = (w, h);
+        let bar = (OMNIBOX_H * scale) as u32;
+        let page = (w, h.saturating_sub(bar));
+        let size_changed = page != self.viewport;
+        self.viewport = page;
         self.scale = scale;
-        if scale_changed || w != self.viewport.0 {
+        if self.doc.is_some() && (scale_changed || size_changed) {
             self.relayout();
         }
+    }
+
+    /// Start fetching every image the laid-out document references that is
+    /// neither loaded nor known-failed. Store key = the URL as written.
+    pub fn queue_missing_images(&mut self) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        let mut targets: Vec<(String, String)> = Vec::new();
+        for img in &doc.layout.images {
+            let src = &img.src;
+            if !src.is_empty() && !self.images.images.contains_key(src) {
+                if let Some(u) = uf_net::resolve(&doc.url, src) {
+                    targets.push((src.clone(), u));
+                }
+            }
+        }
+        // background-image urls (stored under the url() as written)
+        if let Some(root) = &doc.layout.root {
+            root.walk(&mut |b| {
+                if let Some(u) = &b.style.background_image {
+                    if !u.is_empty() && !self.images.images.contains_key(u) {
+                        if let Some(r) = uf_net::resolve(&doc.url, u) {
+                            targets.push((u.clone(), r));
+                        }
+                    }
+                }
+            });
+        }
+        for (key, url) in targets {
+            if self.pending_images.contains(&key) || self.failed_images.contains(&key) {
+                continue;
+            }
+            self.pending_images.push(key.clone());
+            self.fetch_resource(SubResource::Image(key), &url);
+        }
+    }
+
+    /// Kick off the fetches for external stylesheets and scripts.
+    fn fetch_subresources(&mut self) {
+        let mut jobs: Vec<(SubResource, String)> = Vec::new();
+        for (i, s) in self.sheets.iter().enumerate() {
+            if let Some(href) = &s.href {
+                if s.sheet.is_none() && !s.failed {
+                    jobs.push((SubResource::Stylesheet(i), href.clone()));
+                }
+            }
+        }
+        for (i, s) in self.scripts.iter().enumerate() {
+            if let Some(src) = &s.src {
+                if s.code.is_none() && !s.failed {
+                    jobs.push((SubResource::Script(i), src.clone()));
+                }
+            }
+        }
+        for (kind, url) in jobs {
+            self.fetch_resource(kind, &url);
+        }
+    }
+
+    /// Fetch one subresource: from the cache when fresh, otherwise on a
+    /// thread. The result is tagged with the current navigation epoch.
+    fn fetch_resource(&mut self, kind: SubResource, url: &str) {
+        // a web page must not read local files through subresources
+        let from_web = self
+            .doc
+            .as_ref()
+            .map(|d| !d.url.starts_with("file:"))
+            .unwrap_or(false);
+        if from_web && url.starts_with("file:") {
+            let e =
+                uf_net::LoadError::Unsupported("local files are not available to web pages".into());
+            self.on_resource(kind, Err(e));
+            return;
+        }
+        if let Some(res) = self.loader.cached(url) {
+            self.on_resource(kind, Ok(res));
+            return;
+        }
+        let epoch = self.epoch;
+        let cookie = self.loader.cookie_header_for(url);
+        let allow = self.loader.invalid_certs_allowed(url);
+        let proxy = self.proxy.clone();
+        let url = url.to_string();
+        std::thread::spawn(move || {
+            let result = uf_net::http_get(&url, &cookie, allow);
+            let _ = proxy.send_event(ShellEvent::Resource {
+                epoch,
+                kind,
+                result,
+            });
+        });
+    }
+
+    /// Apply a subresource's result to the current document (cache hits call
+    /// this directly on the UI thread).
+    pub fn on_resource(
+        &mut self,
+        kind: SubResource,
+        result: Result<uf_net::Resource, uf_net::LoadError>,
+    ) {
+        match &result {
+            Ok(res) => self.loader.note_response(res),
+            Err(e) => eprintln!("[net] {kind:?}: {e}"),
+        }
+        match kind {
+            SubResource::Image(key) => {
+                self.pending_images.retain(|p| p != &key);
+                match result {
+                    Ok(res)
+                        if !res.bytes.is_empty() && self.images.insert_bytes(&key, &res.bytes) =>
+                    {
+                        self.needs_relayout = true;
+                    }
+                    _ => {
+                        self.failed_images.insert(key);
+                    }
+                }
+            }
+            SubResource::Script(i) => {
+                if let Some(job) = self.scripts.get_mut(i) {
+                    match result {
+                        Ok(res) => job.code = Some(res.text()),
+                        Err(_) => job.failed = true,
+                    }
+                }
+            }
+            SubResource::Stylesheet(i) => {
+                if let Some(slot) = self.sheets.get_mut(i) {
+                    match result {
+                        Ok(res) => {
+                            slot.sheet = Some(Rc::new(Stylesheet::parse(&res.text())));
+                        }
+                        Err(_) => slot.failed = true,
+                    }
+                }
+                self.needs_relayout = true;
+            }
+        }
+    }
+
+    /// The code of the next document script to run, or None while the next
+    /// one is still downloading (or all have run). Failed scripts are skipped.
+    pub fn next_ready_script(&mut self) -> Option<String> {
+        loop {
+            let job = self.scripts.get_mut(self.next_script)?;
+            if job.failed {
+                self.next_script += 1;
+                continue;
+            }
+            let code = job.code.take();
+            if code.is_some() {
+                self.next_script += 1;
+            }
+            return code;
+        }
+    }
+
+    /// True once no script, stylesheet or image of the document is loading.
+    pub fn subresources_settled(&self) -> bool {
+        self.pending_images.is_empty()
+            && self
+                .scripts
+                .iter()
+                .skip(self.next_script)
+                .all(|j| j.code.is_some() || j.failed)
+            && self
+                .sheets
+                .iter()
+                .all(|s| s.href.is_none() || s.sheet.is_some() || s.failed)
     }
 
     /// Link under viewport point (chrome offset + scroll applied).
@@ -512,6 +763,7 @@ impl Browser {
             content_height: 0.0,
             links: Vec::new(),
             images: Vec::new(),
+            scale: self.scale,
         };
         let doc_layout = self.doc.as_ref().map(|d| &d.layout).unwrap_or(&empty);
         // page paints into the content region below the chrome bar
@@ -641,54 +893,135 @@ impl Browser {
     }
 }
 
-/// Extract + parse <style> blocks from a document.
-pub fn author_sheets(dom: &NodeRef) -> Vec<Stylesheet> {
-    let mut css = String::new();
+// ---------------------------------------------------------------- document scanning
+
+/// `<title>` text of a document.
+fn document_title(dom: &NodeRef) -> String {
+    uf_dom::find_by_tag(dom, "title")
+        .map(|t| {
+            t.borrow()
+                .children
+                .iter()
+                .filter_map(|c| match &c.borrow().kind {
+                    NodeKind::Text(t) => Some(t.trim().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default()
+}
+
+/// True inside `<template>` or `<noscript>`: their styles/scripts are not
+/// part of the page.
+fn in_inert_subtree(node: &NodeRef) -> bool {
+    uf_dom::ancestors(node)
+        .any(|a| matches!(uf_dom::tag_name(&a).as_str(), "template" | "noscript"))
+}
+
+fn element_text(node: &NodeRef) -> String {
+    let mut out = String::new();
+    for c in node.borrow().children.iter() {
+        if let NodeKind::Text(t) = &c.borrow().kind {
+            out.push_str(t);
+        }
+    }
+    out
+}
+
+/// Author stylesheets in document order (`<style>` and `<link rel=stylesheet>`).
+fn collect_sheets(dom: &NodeRef, base: &str) -> Vec<SheetSlot> {
+    let mut out = Vec::new();
     for node in uf_dom::walk(dom) {
-        if uf_dom::tag_name(&node) == "style" {
-            for child in node.borrow().children.iter() {
-                if let NodeKind::Text(t) = &child.borrow().kind {
-                    css.push_str(t);
+        if in_inert_subtree(&node) {
+            continue;
+        }
+        match uf_dom::tag_name(&node).as_str() {
+            "style" => out.push(SheetSlot {
+                node_id: node.borrow().id,
+                href: None,
+                sheet: None,
+                failed: false,
+            }),
+            "link" => {
+                let rel = uf_dom::attr(&node, "rel")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if !rel.split_whitespace().any(|r| r == "stylesheet") {
+                    continue;
                 }
+                let href = uf_dom::attr(&node, "href")
+                    .filter(|h| !h.trim().is_empty())
+                    .and_then(|h| uf_net::resolve(base, &h));
+                let failed = href.is_none();
+                out.push(SheetSlot {
+                    node_id: node.borrow().id,
+                    href,
+                    sheet: None,
+                    failed,
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Executable scripts in document order. Inline code is ready immediately;
+/// external ones wait for their download.
+fn collect_scripts(dom: &NodeRef, base: &str) -> Vec<ScriptJob> {
+    let mut out = Vec::new();
+    for node in uf_dom::walk(dom) {
+        if uf_dom::tag_name(&node) != "script" || in_inert_subtree(&node) {
+            continue;
+        }
+        if let Some(t) = uf_dom::attr(&node, "type") {
+            let t = t.trim().to_ascii_lowercase();
+            if !JS_TYPES.contains(&t.as_str()) {
+                continue;
             }
         }
+        match uf_dom::attr(&node, "src").filter(|s| !s.trim().is_empty()) {
+            Some(src) => {
+                let resolved = uf_net::resolve(base, &src);
+                out.push(ScriptJob {
+                    src: Some(resolved.clone().unwrap_or(src)),
+                    code: None,
+                    failed: resolved.is_none(),
+                });
+            }
+            None => out.push(ScriptJob {
+                src: None,
+                code: Some(element_text(&node)),
+                failed: false,
+            }),
+        }
     }
-    if css.is_empty() {
-        Vec::new()
-    } else {
-        vec![Stylesheet::parse(&css)]
-    }
+    out
 }
 
-/// Raw image bytes (bypassing charset decoding).
-pub fn fetch_image_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
-    match parsed.scheme() {
-        "http" | "https" => {
-            let client = reqwest_client();
-            let resp = client.get(parsed).send().map_err(|e| e.to_string())?;
-            let bytes = resp.bytes().map_err(|e| e.to_string())?;
-            Ok(bytes.to_vec())
+/// The cascade input: inline `<style>` blocks parsed from their current text
+/// (scripts may rewrite them), external sheets from their slots, all in
+/// document order.
+fn author_sheets(dom: &NodeRef, external: &HashMap<NodeId, Rc<Stylesheet>>) -> Vec<Rc<Stylesheet>> {
+    let mut out: Vec<Rc<Stylesheet>> = Vec::new();
+    for node in uf_dom::walk(dom) {
+        match uf_dom::tag_name(&node).as_str() {
+            "style" => {
+                let css = element_text(&node);
+                if !css.trim().is_empty() {
+                    out.push(Rc::new(Stylesheet::parse(&css)));
+                }
+            }
+            "link" => {
+                if let Some(sheet) = external.get(&node.borrow().id) {
+                    out.push(sheet.clone());
+                }
+            }
+            _ => {}
         }
-        "file" => {
-            let path = parsed
-                .to_file_path()
-                .map_err(|_| "bad file url".to_string())?;
-            std::fs::read(&path).map_err(|e| e.to_string())
-        }
-        s => Err(format!("unsupported image scheme: {s}")),
     }
-}
-
-fn reqwest_client() -> &'static reqwest::blocking::Client {
-    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::blocking::Client::builder()
-            .user_agent("ultrafast-browser/0.1 (+rust engine)")
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
-            .expect("client")
-    })
+    out
 }
 
 fn count_lines(b: &uf_layout::LayoutBox) -> usize {
@@ -741,26 +1074,4 @@ fn find_layout_rect(root: &uf_layout::LayoutBox, id: uf_dom::NodeId) -> Option<u
         None
     }
     walk(root, id)
-}
-
-/// Collect `<link rel=stylesheet>` hrefs from the current document.
-pub fn collect_stylesheet_links(dom: &NodeRef, base_url: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for node in uf_dom::walk(dom) {
-        if uf_dom::tag_name(&node) == "link" {
-            let rel = uf_dom::attr(&node, "rel")
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if rel.split_whitespace().any(|r| r == "stylesheet") {
-                if let Some(href) = uf_dom::attr(&node, "href") {
-                    if let Some(resolved) = uf_net::resolve(base_url, &href) {
-                        if !out.contains(&resolved) {
-                            out.push(resolved);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out
 }

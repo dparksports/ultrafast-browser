@@ -2,9 +2,7 @@
 //! rasterization via swash). Words are shaped once and cached — layout packs
 //! cached shaped words into lines, rendering blends glyph bitmaps.
 
-use cosmic_text::{
-    Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight,
-};
+use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -47,15 +45,36 @@ impl Hash for FontSpec {
     }
 }
 
-/// One rasterized glyph bitmap patch, positioned relative to the word origin
-/// at the line top (y may be negative for overshoot).
+/// One rasterized glyph bitmap, positioned relative to the word origin
+/// (y may be negative for overshoot).
 #[derive(Debug, Clone)]
 pub struct GlyphPatch {
     pub x: i32,
     pub y: i32,
     pub w: u32,
     pub h: u32,
-    pub color: [u8; 4], // straight (non-premultiplied) RGBA
+    /// true: `data` is straight (non-premultiplied) RGBA, 4 bytes per pixel
+    /// (a colour glyph such as an emoji); false: `data` is one coverage byte
+    /// per pixel, a mask to tint with the text colour.
+    pub color: bool,
+    pub data: Vec<u8>,
+}
+
+/// Copy a scaled glyph image into a patch. (`pen_x`, `pen_y`) is the glyph's
+/// pen position relative to the line top, as laid out.
+fn patch_of(image: &cosmic_text::SwashImage, pen_x: i32, pen_y: i32) -> GlyphPatch {
+    let (w, h) = (image.placement.width, image.placement.height);
+    let color = image.content == cosmic_text::SwashContent::Color;
+    let bpp = if color { 4 } else { 1 };
+    let len = (w as usize * h as usize * bpp).min(image.data.len());
+    GlyphPatch {
+        x: pen_x + image.placement.left,
+        y: pen_y - image.placement.top,
+        w,
+        h,
+        color,
+        data: image.data[..len].to_vec(),
+    }
 }
 
 #[derive(Debug)]
@@ -127,27 +146,28 @@ impl TextSystem {
         );
         buffer.shape_until_scroll(&mut font_system, true);
 
-        let mut patches = Vec::new();
-        buffer.draw(
-            &mut font_system,
-            &mut self.swash.borrow_mut(),
-            Color::rgb(0, 0, 0),
-            |x, y, w, h, color| {
-                patches.push(GlyphPatch {
-                    x,
-                    y,
-                    w,
-                    h,
-                    color: [color.r(), color.g(), color.b(), color.a()],
-                });
-            },
-        );
-
         // measure: first layout run gives baseline + line width
         let run = buffer.layout_runs().next()?;
         let baseline_y = run.line_y;
         let line_height = run.line_height;
         let width = run.line_w;
+
+        // rasterize each glyph once, as a whole bitmap
+        let mut patches = Vec::new();
+        {
+            let mut swash = self.swash.borrow_mut();
+            for run in buffer.layout_runs() {
+                for glyph in run.glyphs.iter() {
+                    let physical = glyph.physical((0., 0.), 1.0);
+                    if let Some(image) = swash.get_image(&mut font_system, physical.cache_key) {
+                        // the baseline is `line_y` down the line; the pen has
+                        // already advanced to this glyph's own position
+                        let pen_y = run.line_y as i32 + physical.y;
+                        patches.push(patch_of(image, physical.x, pen_y));
+                    }
+                }
+            }
+        }
         Some(ShapedWord {
             patches,
             width,
@@ -270,6 +290,34 @@ mod tests {
         let w2 = ts.shape_word("M", &bold);
         // widths may differ per family availability; just ensure both shape
         assert!(w1.width > 0.0 && w2.width > 0.0);
+    }
+
+    #[test]
+    fn glyphs_are_whole_bitmaps() {
+        let mut ts = TextSystem::new();
+        if !has_fonts(&mut ts) {
+            return;
+        }
+        let spec = FontSpec {
+            size_px: 32.0,
+            weight: 400,
+            italic: false,
+            family: FamilyKind::Sans,
+        };
+        for word in ["Hello", "\u{1F600}"] {
+            let w = ts.shape_word(word, &spec);
+            assert!(!w.patches.is_empty(), "glyph bitmaps expected");
+            for p in &w.patches {
+                let bpp = if p.color { 4 } else { 1 };
+                assert_eq!(p.data.len(), p.w as usize * p.h as usize * bpp);
+            }
+        }
+        // an emoji font (COLR/CBDT) yields colour pixels that keep their own RGB
+        let emoji = ts.shape_word("\u{1F600}", &spec);
+        eprintln!(
+            "colour glyph patches: {}",
+            emoji.patches.iter().filter(|p| p.color).count()
+        );
     }
 }
 

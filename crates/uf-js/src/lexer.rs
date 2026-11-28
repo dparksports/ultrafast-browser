@@ -44,6 +44,21 @@ pub enum Kw {
     Class,
     Async,
     Await,
+    // reserved words
+    In,
+    Instanceof,
+    Delete,
+    Void,
+    Do,
+    Switch,
+    Case,
+    Default,
+    With,
+    Debugger,
+    Enum,
+    Export,
+    Import,
+    Super,
 }
 
 impl Kw {
@@ -73,6 +88,20 @@ impl Kw {
             Kw::Class => "class",
             Kw::Async => "async",
             Kw::Await => "await",
+            Kw::In => "in",
+            Kw::Instanceof => "instanceof",
+            Kw::Delete => "delete",
+            Kw::Void => "void",
+            Kw::Do => "do",
+            Kw::Switch => "switch",
+            Kw::Case => "case",
+            Kw::Default => "default",
+            Kw::With => "with",
+            Kw::Debugger => "debugger",
+            Kw::Enum => "enum",
+            Kw::Export => "export",
+            Kw::Import => "import",
+            Kw::Super => "super",
         }
     }
 
@@ -102,6 +131,20 @@ impl Kw {
             "class" => Kw::Class,
             "async" => Kw::Async,
             "await" => Kw::Await,
+            "in" => Kw::In,
+            "instanceof" => Kw::Instanceof,
+            "delete" => Kw::Delete,
+            "void" => Kw::Void,
+            "do" => Kw::Do,
+            "switch" => Kw::Switch,
+            "case" => Kw::Case,
+            "default" => Kw::Default,
+            "with" => Kw::With,
+            "debugger" => Kw::Debugger,
+            "enum" => Kw::Enum,
+            "export" => Kw::Export,
+            "import" => Kw::Import,
+            "super" => Kw::Super,
             _ => return None,
         })
     }

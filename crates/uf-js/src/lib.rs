@@ -7,29 +7,26 @@ pub mod lexer;
 pub mod parser;
 
 pub use interp::{
-    fmt_num, strict_eq, Closure, DomMemberFn, DomSetMemberFn, Interp, NativeFn, NativeVal, Obj,
-    Value,
+    fmt_num, strict_eq, Array, Class, Closure, DomMemberFn, DomSetMemberFn, Function, Interp,
+    NativeFn, NativeVal, Obj, Object, Value, INVALID_STRING_LENGTH, MAX_STRING_LEN,
 };
 pub use lexer::Tok;
 pub use parser::{parse, Expr, FuncDef, Prop, Stmt};
 
-use std::cell::RefCell;
+use interp::push_str_limited;
 use std::rc::Rc;
 
 /// Install standard globals: Math, console, parseInt/parseFloat, isNaN,
 /// String/Number/Boolean, setTimeout/clearTimeout (host-provided stubs the
-/// shell overrides).
+/// shell overrides). Every string a script can build here respects the
+/// interpreter's length limit.
 pub fn install_builtins(it: &mut Interp) {
     let g = it.global.clone();
 
     // console
-    let console = Rc::new(std::cell::RefCell::new(Obj::default()));
+    let console = Object::default();
     let log: NativeFn = Rc::new(|it, args| {
-        let line = args
-            .iter()
-            .map(|v| v.str_value())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let line = it.joined(&args, " ")?;
         it.output.push(line.clone());
         eprintln!("[js] {line}");
         Ok(Value::Undefined)
@@ -46,11 +43,7 @@ pub fn install_builtins(it: &mut Interp) {
         Value::Native(Rc::new(NativeVal {
             name: "error".into(),
             f: Rc::new(|it, args| {
-                let line = args
-                    .iter()
-                    .map(|v| v.str_value())
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let line = it.joined(&args, " ")?;
                 it.output.push(format!("ERR {line}"));
                 eprintln!("[js:err] {line}");
                 Ok(Value::Undefined)
@@ -60,7 +53,7 @@ pub fn install_builtins(it: &mut Interp) {
     g.declare("console", Value::Object(console));
 
     // Math
-    let math = Rc::new(std::cell::RefCell::new(Obj::default()));
+    let math = Object::default();
     macro_rules! math_fn {
         ($name:literal, $f:expr) => {
             math.borrow_mut().set(
@@ -134,16 +127,11 @@ pub fn install_builtins(it: &mut Interp) {
         "parseInt",
         Value::Native(Rc::new(NativeVal {
             name: "parseInt".into(),
-            f: Rc::new(|_it, args| {
-                let s = args.first().map(|v| v.str_value()).unwrap_or_default();
-                let n: f64 = s
-                    .trim()
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '+')
-                    .collect::<String>()
-                    .parse()
-                    .unwrap_or(f64::NAN);
-                Ok(Value::Num(n))
+            f: Rc::new(|it, args| {
+                let s = it.arg_str(&args, 0)?;
+                // ToInt32-ish: no radix (or `undefined`) is 0 = "auto"
+                let radix = args.get(1).map(|v| v.num()).unwrap_or(f64::NAN) as i32;
+                Ok(Value::Num(parse_int(&s, radix)))
             }),
         })),
     );
@@ -151,8 +139,8 @@ pub fn install_builtins(it: &mut Interp) {
         "parseFloat",
         Value::Native(Rc::new(NativeVal {
             name: "parseFloat".into(),
-            f: Rc::new(|_it, args| {
-                let s = args.first().map(|v| v.str_value()).unwrap_or_default();
+            f: Rc::new(|it, args| {
+                let s = it.arg_str(&args, 0)?;
                 let b: Vec<char> = s.trim_start().chars().collect();
                 let mut end = 0usize;
                 let mut seen_digit = false;
@@ -197,11 +185,7 @@ pub fn install_builtins(it: &mut Interp) {
         "String",
         Value::Native(Rc::new(NativeVal {
             name: "String".into(),
-            f: Rc::new(|_it, args| {
-                Ok(Value::Str(
-                    args.first().map(|v| v.str_value()).unwrap_or_default(),
-                ))
-            }),
+            f: Rc::new(|it, args| it.arg_str(&args, 0).map(Value::Str)),
         })),
     );
     g.declare(
@@ -227,13 +211,13 @@ pub fn install_builtins(it: &mut Interp) {
     g.declare("Infinity", Value::Num(f64::INFINITY));
 
     // JSON
-    let json = Rc::new(std::cell::RefCell::new(Obj::default()));
+    let json = Object::default();
     json.borrow_mut().set(
         "parse",
         Value::Native(Rc::new(NativeVal {
             name: "parse".into(),
-            f: Rc::new(|_it, args| {
-                let s = args.first().map(|v| v.str_value()).unwrap_or_default();
+            f: Rc::new(|it, args| {
+                let s = it.arg_str(&args, 0)?;
                 json_parse(&s)
             }),
         })),
@@ -242,10 +226,11 @@ pub fn install_builtins(it: &mut Interp) {
         "stringify",
         Value::Native(Rc::new(NativeVal {
             name: "stringify".into(),
-            f: Rc::new(|_it, args| {
-                Ok(Value::Str(json_stringify(
-                    &args.first().cloned().unwrap_or(Value::Undefined),
-                )))
+            // fallible: a cyclic structure is an error, not a crash
+            f: Rc::new(|it, args| {
+                let v = args.first().cloned().unwrap_or(Value::Undefined);
+                let mut out = String::new();
+                json_stringify_value(&v, &mut out, 0, it.max_string_len()).map(|_| Value::Str(out))
             }),
         })),
     );
@@ -264,12 +249,67 @@ pub fn install_builtins(it: &mut Interp) {
         Value::Native(Rc::new(NativeVal {
             name: "alert".into(),
             f: Rc::new(|it, args| {
-                let msg = args.first().map(|v| v.str_value()).unwrap_or_default();
+                let msg = it.arg_str(&args, 0)?;
                 it.output.push(format!("alert: {msg}"));
                 Ok(Value::Undefined)
             }),
         })),
     );
+}
+
+/// `parseInt(string, radix)`: leading whitespace and sign, a `0x`/`0o`/`0b`
+/// prefix when the radix allows it, then the longest run of digits valid in
+/// that radix (2-36). A radix of 0 means 10, or 16 for a `0x` prefix.
+fn parse_int(s: &str, radix: i32) -> f64 {
+    let cs: Vec<char> = s.trim_start().chars().collect();
+    let mut i = 0usize;
+    let mut sign = 1.0;
+    if matches!(cs.first(), Some('+') | Some('-')) {
+        if cs[0] == '-' {
+            sign = -1.0;
+        }
+        i = 1;
+    }
+    let mut radix = radix;
+    if cs.get(i) == Some(&'0') {
+        let prefix = match cs.get(i + 1).map(|c| c.to_ascii_lowercase()) {
+            Some('x') => Some(16),
+            Some('o') => Some(8),
+            Some('b') => Some(2),
+            _ => None,
+        };
+        // the prefix applies when the radix is unset or agrees with it
+        if let Some(pre) = prefix {
+            if radix == 0 || radix == pre {
+                radix = pre;
+                i += 2;
+            }
+        }
+    }
+    if radix == 0 {
+        radix = 10;
+    }
+    if !(2..=36).contains(&radix) {
+        return f64::NAN;
+    }
+    let mut value = 0.0;
+    let mut digits = 0usize;
+    while i < cs.len() {
+        let d = match cs[i].to_digit(36) {
+            Some(d) => d,
+            None => break,
+        };
+        if d as i32 >= radix {
+            break;
+        }
+        value = value * radix as f64 + d as f64;
+        digits += 1;
+        i += 1;
+    }
+    if digits == 0 {
+        return f64::NAN;
+    }
+    sign * value
 }
 
 fn rand_unit() -> f64 {
@@ -292,6 +332,19 @@ pub fn run(src: &str) -> Result<Value, String> {
     let mut it = Interp::new();
     install_builtins(&mut it);
     it.run(&stmts)
+}
+
+/// Run `f` on a thread with room for the evaluator's frames: a debug
+/// build needs tens of MB of native stack at its nesting and recursion
+/// limits.
+#[cfg(test)]
+fn on_big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e))
 }
 
 #[cfg(test)]
@@ -515,11 +568,14 @@ mod tests {
     }
 }
 
+/// Nesting limit for JSON values; deeper input is an error, not a crash.
+const MAX_JSON_DEPTH: usize = 200;
+
 /// JSON.parse / JSON.stringify (recursive, no reviver/indent options).
 fn json_parse(text: &str) -> Result<Value, String> {
     let chars: Vec<char> = text.chars().collect();
     let mut pos = 0usize;
-    let v = json_value(&chars, &mut pos)?;
+    let v = json_value(&chars, &mut pos, 0)?;
     json_skip_ws(&chars, &mut pos);
     if pos != chars.len() {
         return Err("trailing characters in JSON".into());
@@ -533,12 +589,15 @@ fn json_skip_ws(c: &[char], pos: &mut usize) {
     }
 }
 
-fn json_value(c: &[char], pos: &mut usize) -> Result<Value, String> {
+fn json_value(c: &[char], pos: &mut usize, depth: usize) -> Result<Value, String> {
+    if depth > MAX_JSON_DEPTH {
+        return Err("nesting too deep".into());
+    }
     json_skip_ws(c, pos);
     match c.get(*pos) {
         Some('{') => {
             *pos += 1;
-            let o = Rc::new(RefCell::new(Obj::default()));
+            let o = Object::default();
             json_skip_ws(c, pos);
             if c.get(*pos) == Some(&'}') {
                 *pos += 1;
@@ -546,7 +605,7 @@ fn json_value(c: &[char], pos: &mut usize) -> Result<Value, String> {
             }
             loop {
                 json_skip_ws(c, pos);
-                let key = match json_value(c, pos)? {
+                let key = match json_value(c, pos, depth + 1)? {
                     Value::Str(s) => s,
                     _ => return Err("object keys must be strings".into()),
                 };
@@ -555,7 +614,7 @@ fn json_value(c: &[char], pos: &mut usize) -> Result<Value, String> {
                     return Err("expected ':'".into());
                 }
                 *pos += 1;
-                let v = json_value(c, pos)?;
+                let v = json_value(c, pos, depth + 1)?;
                 o.borrow_mut().set(&key, v);
                 json_skip_ws(c, pos);
                 match c.get(*pos) {
@@ -572,14 +631,14 @@ fn json_value(c: &[char], pos: &mut usize) -> Result<Value, String> {
         }
         Some('[') => {
             *pos += 1;
-            let a = Rc::new(RefCell::new(Vec::new()));
+            let a = Array::default();
             json_skip_ws(c, pos);
             if c.get(*pos) == Some(&']') {
                 *pos += 1;
                 return Ok(Value::Array(a));
             }
             loop {
-                let v = json_value(c, pos)?;
+                let v = json_value(c, pos, depth + 1)?;
                 a.borrow_mut().push(v);
                 json_skip_ws(c, pos);
                 match c.get(*pos) {
@@ -597,22 +656,34 @@ fn json_value(c: &[char], pos: &mut usize) -> Result<Value, String> {
         Some('"') => {
             *pos += 1;
             let mut s = String::new();
-            while *pos < c.len() {
-                let ch = c[*pos];
+            loop {
+                let ch = c.get(*pos).copied().ok_or("unterminated string")?;
                 *pos += 1;
                 match ch {
                     '"' => return Ok(Value::Str(s)),
-                    '\\' => match c.get(*pos) {
-                        Some('n') => s.push('\n'),
-                        Some('t') => s.push('\t'),
-                        Some('r') => s.push('\r'),
-                        Some(other) => s.push(*other),
-                        None => return Err("bad escape".into()),
-                    },
+                    '\\' => {
+                        let esc = c.get(*pos).copied().ok_or("bad escape")?;
+                        *pos += 1;
+                        match esc {
+                            'n' => s.push('\n'),
+                            't' => s.push('\t'),
+                            'r' => s.push('\r'),
+                            'b' => s.push('\u{08}'),
+                            'f' => s.push('\u{0c}'),
+                            '/' => s.push('/'),
+                            '\\' => s.push('\\'),
+                            '"' => s.push('"'),
+                            'u' => s.push(json_unicode(c, pos)?),
+                            _ => return Err("bad escape".into()),
+                        }
+                    }
+                    // raw control characters are not valid JSON
+                    ctrl if (ctrl as u32) < 0x20 => {
+                        return Err("control character in string".into())
+                    }
                     other => s.push(other),
                 }
             }
-            Err("unterminated string".into())
         }
         Some(_) => {
             // number / true / false / null
@@ -640,39 +711,104 @@ fn json_value(c: &[char], pos: &mut usize) -> Result<Value, String> {
     }
 }
 
-fn json_stringify_value(v: &Value, out: &mut String) {
-    match v {
-        Value::Str(s) => {
-            out.push('"');
-            for ch in s.chars() {
-                match ch {
-                    '"' => out.push_str("\\\""),
-                    '\\' => out.push_str("\\\\"),
-                    '\n' => out.push_str("\\n"),
-                    '\t' => out.push_str("\\t"),
-                    '\r' => out.push_str("\\r"),
-                    other => out.push(other),
+/// Four hex digits of a `\uXXXX` escape, starting at `pos`.
+fn json_hex4(c: &[char], pos: &mut usize) -> Result<u32, String> {
+    let mut v = 0u32;
+    for _ in 0..4 {
+        let d = c
+            .get(*pos)
+            .and_then(|ch| ch.to_digit(16))
+            .ok_or("bad escape")?;
+        v = v * 16 + d;
+        *pos += 1;
+    }
+    Ok(v)
+}
+
+/// The `\uXXXX` escape at `pos` (just past the `u`), joining a surrogate
+/// pair. A lone surrogate has no Rust `char`: it becomes U+FFFD.
+fn json_unicode(c: &[char], pos: &mut usize) -> Result<char, String> {
+    let unit = json_hex4(c, pos)?;
+    if (0xDC00..0xE000).contains(&unit) {
+        return Ok('\u{FFFD}');
+    }
+    if (0xD800..0xDC00).contains(&unit) {
+        if c.get(*pos) == Some(&'\\') && c.get(*pos + 1) == Some(&'u') {
+            let save = *pos;
+            *pos += 2;
+            if let Ok(low) = json_hex4(c, pos) {
+                if (0xDC00..0xE000).contains(&low) {
+                    let cp = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
+                    return char::from_u32(cp).ok_or("bad escape".into());
                 }
             }
-            out.push('"');
+            // not a pair after all: leave the lookahead untouched
+            *pos = save;
         }
-        Value::Num(n) => out.push_str(&fmt_num(*n)),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Null | Value::Undefined => out.push_str("null"),
+        return Ok('\u{FFFD}');
+    }
+    char::from_u32(unit).ok_or_else(|| "bad escape".into())
+}
+
+/// Append `s` as a quoted JSON string, within the length limit.
+fn json_quote(s: &str, out: &mut String, max_len: usize) -> Result<(), String> {
+    push_str_limited(out, "\"", max_len)?;
+    let mut buf = [0u8; 4];
+    for ch in s.chars() {
+        match ch {
+            '"' => push_str_limited(out, "\\\"", max_len)?,
+            '\\' => push_str_limited(out, "\\\\", max_len)?,
+            '\n' => push_str_limited(out, "\\n", max_len)?,
+            '\t' => push_str_limited(out, "\\t", max_len)?,
+            '\r' => push_str_limited(out, "\\r", max_len)?,
+            '\u{08}' => push_str_limited(out, "\\b", max_len)?,
+            '\u{0c}' => push_str_limited(out, "\\f", max_len)?,
+            // every other control character must be escaped
+            ctrl if (ctrl as u32) < 0x20 => {
+                let esc = format!("\\u{:04x}", ctrl as u32);
+                push_str_limited(out, &esc, max_len)?;
+            }
+            other => push_str_limited(out, other.encode_utf8(&mut buf), max_len)?,
+        }
+    }
+    push_str_limited(out, "\"", max_len)
+}
+
+fn json_stringify_value(
+    v: &Value,
+    out: &mut String,
+    depth: usize,
+    max_len: usize,
+) -> Result<(), String> {
+    if depth > MAX_JSON_DEPTH {
+        return Err("Converting circular structure to JSON".into());
+    }
+    match v {
+        Value::Str(s) => json_quote(s, out, max_len),
+        // NaN and Infinity have no JSON form
+        Value::Num(n) if n.is_finite() => push_str_limited(out, &fmt_num(*n), max_len),
+        Value::Num(_) => push_str_limited(out, "null", max_len),
+        Value::Bool(b) => push_str_limited(out, if *b { "true" } else { "false" }, max_len),
+        Value::Null | Value::Undefined => push_str_limited(out, "null", max_len),
         Value::Array(a) => {
-            out.push('[');
+            push_str_limited(out, "[", max_len)?;
             for (i, item) in a.borrow().iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    push_str_limited(out, ",", max_len)?;
                 }
-                json_stringify_value(item, out);
+                json_stringify_value(item, out, depth + 1, max_len)?;
             }
-            out.push(']');
+            push_str_limited(out, "]", max_len)
         }
         Value::Object(o) => {
-            out.push('{');
+            push_str_limited(out, "{", max_len)?;
             let mut first = true;
-            for (k, val) in o.borrow().props.iter() {
+            let o = o.borrow();
+            for k in o.keys() {
+                let val = match o.props.get(k) {
+                    Some(val) => val,
+                    None => continue,
+                };
                 if matches!(
                     val,
                     Value::Undefined | Value::Function(_) | Value::Native(_)
@@ -680,23 +816,24 @@ fn json_stringify_value(v: &Value, out: &mut String) {
                     continue;
                 }
                 if !first {
-                    out.push(',');
+                    push_str_limited(out, ",", max_len)?;
                 }
                 first = false;
-                out.push('"');
-                out.push_str(k);
-                out.push_str("\":");
-                json_stringify_value(val, out);
+                json_quote(k, out, max_len)?;
+                push_str_limited(out, ":", max_len)?;
+                json_stringify_value(val, out, depth + 1, max_len)?;
             }
-            out.push('}');
+            push_str_limited(out, "}", max_len)
         }
-        _ => out.push_str("null"),
+        _ => push_str_limited(out, "null", max_len),
     }
 }
 
 pub fn json_stringify(v: &Value) -> String {
     let mut out = String::new();
-    json_stringify_value(v, &mut out);
+    if json_stringify_value(v, &mut out, 0, usize::MAX).is_err() {
+        out = "null".into();
+    }
     out
 }
 
@@ -852,5 +989,1178 @@ mod iter8_tests {
     fn array_destructuring() {
         let v = run("const [x, y] = [10, 20]; y - x").unwrap();
         assert_eq!(v, Value::Num(10.0));
+    }
+}
+
+#[cfg(test)]
+mod harden_tests {
+    use super::*;
+
+    /// The error `src` fails with.
+    fn err_of(src: &str) -> String {
+        run(src).expect_err(src)
+    }
+
+    /// The error `src` fails to parse with (None when it parses).
+    fn parse_err(src: &str) -> Option<String> {
+        parse(src).err()
+    }
+
+    // 1: `return` inside a loop keeps its value
+    #[test]
+    fn return_value_survives_loops() {
+        assert_eq!(num("function f() { for (;;) { return 42; } } f()"), 42.0);
+        assert_eq!(
+            num("function f() { while (true) { return 42; } } f()"),
+            42.0
+        );
+        assert_eq!(
+            num("function f() { for (var x of [1, 2, 3]) { return x + 40; } } f()"),
+            41.0
+        );
+        assert_eq!(
+            num("function f() { do { return 7; } while (true); } f()"),
+            7.0
+        );
+    }
+
+    // 2: a catch block without a binding still catches
+    #[test]
+    fn catch_without_binding_still_catches() {
+        assert_eq!(
+            num("var r = 0; try { throw 'boom'; r = 1; } catch { r = 42; } r"),
+            42.0
+        );
+        assert_eq!(
+            num("var r = 0; try { null.x; r = 1; } catch { r = 7; } r"),
+            7.0
+        );
+        // a binding still receives the thrown value
+        assert_eq!(
+            str_of("var m = ''; try { throw 'boom'; } catch (e) { m = e; } m"),
+            "boom"
+        );
+    }
+
+    // 3: finally always runs
+    #[test]
+    fn finally_always_runs() {
+        // the catch block throws: finally runs, then the error escapes
+        assert_eq!(
+            str_of("var m = ''; try { try { throw 'inner'; } catch (e) { throw 'from-catch'; } finally { m += 'F'; } } catch (e) { m += ':' + e; } m"),
+            "F:from-catch"
+        );
+        // an uncaught error: finally runs before it propagates
+        assert_eq!(
+            num("var r = 0; try { try { r = 1; throw 'x'; } finally { r += 10; } } catch (e) { r += 100; } r"),
+            111.0
+        );
+        // normal completion keeps its value and flow
+        assert_eq!(
+            num("function f() { try { return 1; } finally { var x = 2; } } f()"),
+            1.0
+        );
+        assert_eq!(
+            num("var r = 0; for (var i = 0; i < 3; i++) { try { if (i === 1) continue; r += 10; } finally { r += 1; } } r"),
+            23.0
+        );
+        // an abrupt completion inside finally wins
+        assert_eq!(
+            num("function f() { try { return 1; } finally { return 2; } } f()"),
+            2.0
+        );
+    }
+
+    // 4: JSON escapes
+    #[test]
+    fn json_parse_decodes_escapes() {
+        // (JSON text, the string JSON.parse must produce)
+        let cases = [
+            (r#""\u0041""#, "A"),
+            (r#""\u00e9""#, "é"),
+            (r#""😀""#, "😀"),
+            (r#""\b\f\/\\\"""#, "\u{08}\u{0c}/\\\""),
+            (r#""line\nnext\ttab\r""#, "line\nnext\ttab\r"),
+        ];
+        for (json, want) in cases {
+            // Rust's Debug string is a valid JS string literal for ASCII
+            let src = format!("JSON.parse({:?})", json);
+            assert_eq!(str_of(&src), want, "parsing {json}");
+        }
+        // raw control characters are not valid JSON
+        assert_eq!(
+            run("JSON.parse('\"a\\tb\"')"),
+            Err("control character in string".into())
+        );
+        assert_eq!(run("JSON.parse('\"\\\\u12\"')"), Err("bad escape".into()));
+    }
+
+    #[test]
+    fn json_stringify_emits_valid_json() {
+        // control characters are escaped, in values and in keys
+        let obj = {
+            let mut o = Obj::default();
+            o.set("k\u{1}", Value::Str("a\u{1}b\"c\\".into()));
+            Object::new(o)
+        };
+        assert_eq!(
+            json_stringify(&Value::Object(obj)),
+            "{\"k\\u0001\":\"a\\u0001b\\\"c\\\\\"}"
+        );
+        // keys keep insertion order
+        assert_eq!(
+            str_of("var o = {b: 1, a: 2}; JSON.stringify(o)"),
+            "{\"b\":1,\"a\":2}"
+        );
+        // NaN and Infinity have no JSON form
+        assert_eq!(
+            str_of("JSON.stringify([NaN, Infinity, -Infinity])"),
+            "[null,null,null]"
+        );
+        // what stringify emits, parse reads back
+        assert_eq!(
+            str_of("var o = {k: JSON.parse('\"\\\\u0001\"')}; JSON.stringify(o)"),
+            "{\"k\":\"\\u0001\"}"
+        );
+        assert_eq!(
+            str_of("JSON.parse(JSON.stringify({s: 'a\\nb', t: ['x', null]})).s"),
+            "a\nb"
+        );
+        // a cyclic structure is an error, not a crash
+        assert_eq!(
+            err_of("var a = []; a[0] = a; JSON.stringify(a)"),
+            "Converting circular structure to JSON"
+        );
+    }
+
+    // 5: unary plus converts to a number
+    #[test]
+    fn unary_plus_converts_to_number() {
+        assert_eq!(num("+'42'"), 42.0);
+        assert_eq!(num("var s = '7'; +s + 1"), 8.0);
+        assert_eq!(num("+true"), 1.0);
+        assert!(num("+ 'nope'").is_nan());
+        assert!(matches!(
+            run("typeof +'x'"),
+            Ok(Value::Str(s)) if s == "number"
+        ));
+    }
+
+    // 6: a template made only of interpolations is still a string
+    #[test]
+    fn template_of_only_interpolations_is_a_string() {
+        assert_eq!(str_of("`${5}`"), "5");
+        assert_eq!(str_of("`${1 + 1}${2}`"), "22");
+        assert_eq!(str_of("`${{}}`"), "[object Object]");
+        assert_eq!(str_of("var n = null; `${n}`"), "null");
+    }
+
+    // 7: array methods let callback exceptions escape
+    #[test]
+    fn array_callbacks_propagate_errors() {
+        let boom = "function (x) { if (x === 1) throw 'boom'; return x; }";
+        for m in [
+            "map", "filter", "forEach", "find", "some", "every", "reduce",
+        ] {
+            let src = format!("[1, 2, 3].{m}({boom})");
+            assert_eq!(run(&src), Err("boom".into()), "{m}");
+        }
+        // a callback that mutates the array must not break the iteration
+        assert_eq!(
+            num("var a = [1, 2, 3]; a.map(function (x) { a.push(x); return x; }).length"),
+            3.0
+        );
+    }
+
+    // 8: function declarations are hoisted to the top of their scope
+    #[test]
+    fn function_declarations_hoist() {
+        assert_eq!(num("f(); function f() { return 1; } f()"), 1.0);
+        assert_eq!(
+            num("function g() { return h() + 1; function h() { return 41; } } g()"),
+            42.0
+        );
+        // nested blocks hoist only within their block
+        assert_eq!(
+            num("var r = 0; { h(); function h() { r = 5; } } (typeof h === 'undefined') ? r : -1"),
+            5.0
+        );
+        // the declaration statement never undoes an assignment
+        assert_eq!(
+            num("var f = function () { return 1; }; function f() { return 2; } f()"),
+            1.0
+        );
+        assert_eq!(
+            num("function f() { return 1; } f = function () { return 3; }; function f() { return 2; } f()"),
+            3.0
+        );
+    }
+
+    // 9: reserved words
+    #[test]
+    fn reserved_words_are_keywords() {
+        let toks = crate::lexer::tokenize(
+            "in instanceof delete void do switch case default with debugger enum export import super",
+        )
+        .unwrap();
+        assert!(toks[..14].iter().all(|t| matches!(t, Tok::Keyword(_))));
+        assert_eq!(toks[14], Tok::Eof);
+        // they stay usable as property names
+        assert_eq!(
+            num("var o = {default: 1, case: 2, in: 3, delete: 4}; o.default + o.case + o['in'] + o.delete"),
+            10.0
+        );
+        assert_eq!(
+            num("class K { default() { return 3; } static case() { return 4; } } new K().default() + K.case()"),
+            7.0
+        );
+        assert_eq!(
+            num("var {default: d, case: c} = {default: 5, case: 6}; d + c"),
+            11.0
+        );
+    }
+
+    #[test]
+    fn unsupported_reserved_words_are_clear_errors() {
+        for kw in ["with", "debugger", "enum", "export", "import", "super"] {
+            let want = Some(format!("{kw} is not supported"));
+            assert_eq!(parse_err(&format!("var x = {kw};")), want.clone(), "{kw}");
+            assert_eq!(parse_err(kw), want.clone(), "{kw}");
+        }
+        assert_eq!(
+            parse_err("import x from 'y';"),
+            Some("import is not supported".into())
+        );
+        assert_eq!(
+            parse_err("for (var k in o) {}"),
+            Some("for…in is not supported".into())
+        );
+        assert_eq!(
+            parse_err("for (k in o) {}"),
+            Some("for…in is not supported".into())
+        );
+    }
+
+    #[test]
+    fn do_while_and_switch() {
+        assert_eq!(num("var i = 0; do { i++; } while (i < 3); i"), 3.0);
+        // the body runs once before the condition
+        assert_eq!(
+            num("var i = 0, n = 0; do { n++; i++; } while (i < 0); n"),
+            1.0
+        );
+        assert_eq!(
+            num("var i = 0, s = 0; do { i++; if (i % 2) continue; s += i; } while (i < 6); s"),
+            12.0
+        );
+        // fall-through from the matching case; `break` stops it
+        assert_eq!(
+            str_of("var r = ''; switch (2) { case 1: r += 'a'; case 2: r += 'b'; case 3: r += 'c'; break; case 4: r += 'd'; } r"),
+            "bc"
+        );
+        // default keeps its place, and later cases are still tested first
+        assert_eq!(
+            str_of("var r = ''; switch (9) { case 1: r += 'a'; default: r += 'D'; case 2: r += 'b'; } r"),
+            "Db"
+        );
+        assert_eq!(
+            num("var n = 0; switch ('b') { case 'a': n = 1; break; default: n = 2; break; case 'b': n = 3; break; } n"),
+            3.0
+        );
+        assert_eq!(
+            str_of("var r = 'x'; switch (9) { case 1: r = 'y'; } r"),
+            "x"
+        );
+        // matching is strict
+        assert_eq!(
+            str_of("var r = 'no'; switch ('1') { case 1: r = 'loose'; break; default: r = 'strict'; } r"),
+            "strict"
+        );
+        // break/continue/return pass through to the enclosing loop or function
+        assert_eq!(
+            num("var s = 0; for (var i = 0; i < 3; i++) { switch (i) { case 1: continue; } s += i; } s"),
+            2.0
+        );
+        assert_eq!(
+            str_of("function f(x) { switch (x) { case 1: return 'one'; default: return 'other'; } } f(1) + f(9)"),
+            "oneother"
+        );
+    }
+
+    #[test]
+    fn void_delete_and_in() {
+        assert!(matches!(run("void 0"), Ok(Value::Undefined)));
+        assert!(matches!(
+            run("var o = {}; o.a = void 'x'; typeof o.a"),
+            Ok(Value::Str(s)) if s == "undefined"
+        ));
+        // delete removes an own property and returns true
+        assert_eq!(
+            str_of("var o = {a: 1, b: 2}; var r = delete o.a; '' + r + (typeof o.a) + ('a' in o) + ('b' in o)"),
+            "trueundefinedfalsetrue"
+        );
+        assert_eq!(
+            str_of("var a = [1, 2]; delete a[0]; '' + a.length + a[0]"),
+            "2undefined"
+        );
+        // a non-member operand is just evaluated, and yields true
+        assert_eq!(str_of("var x = 1; '' + delete x + x"), "true1");
+        // `in` looks up properties and array indices
+        assert_eq!(
+            num("var o = {a: 1}; ('a' in o) + ('b' in o) + ('toString' in o)"),
+            1.0
+        );
+        assert_eq!(num("var a = [7]; (0 in a) + (1 in a)"), 1.0);
+        assert_eq!(
+            err_of("'a' in 5"),
+            "Cannot use 'in' operator to search for 'a' in 5"
+        );
+        // same precedence tier as the relational operators
+        assert!(matches!(
+            run("var o = {a: 1}; ('a' in o) === true"),
+            Ok(Value::Bool(true))
+        ));
+    }
+
+    #[test]
+    fn instanceof_checks_the_constructor() {
+        assert_eq!(
+            num("function C() {} var o = new C(); (o instanceof C) ? 1 : 0"),
+            1.0
+        );
+        assert!(matches!(
+            run("function C() {} ({}) instanceof C"),
+            Ok(Value::Bool(false))
+        ));
+        assert!(matches!(
+            run("function C() {} 5 instanceof C"),
+            Ok(Value::Bool(false))
+        ));
+        assert!(matches!(
+            run("class A {} new A() instanceof A"),
+            Ok(Value::Bool(true))
+        ));
+        assert!(matches!(
+            run("class A {} class B {} new A() instanceof B"),
+            Ok(Value::Bool(false))
+        ));
+        // a constructor declared further down the body is hoisted
+        assert!(matches!(
+            run("function f() { var o = new C(); return o instanceof C; function C() {} } f()"),
+            Ok(Value::Bool(true))
+        ));
+        // never evaluates to its left operand
+        assert!(matches!(
+            run("function g(x) { return x instanceof g; } g({})"),
+            Ok(Value::Bool(false))
+        ));
+        assert_eq!(
+            err_of("function C() {} ({}) instanceof 5"),
+            "Right-hand side of 'instanceof' is not callable"
+        );
+    }
+
+    // 10: nesting limits, and call depth is always restored
+    #[test]
+    fn deep_nesting_is_an_error_not_a_crash() {
+        on_big_stack(|| {
+            for (open, close) in [("(", ")"), ("[", "]"), ("{a: ", "}")] {
+                let src = format!("x = {open}{open}{open}1{close}{close}{close}");
+                assert!(parse(&src).is_ok(), "{src}");
+            }
+            let want = Some("nesting too deep".to_string());
+            assert_eq!(
+                parse_err(&format!("x = {}1{}", "(".repeat(5000), ")".repeat(5000))),
+                want
+            );
+            assert_eq!(
+                parse_err(&format!("x = {}1{}", "[".repeat(5000), "]".repeat(5000))),
+                want
+            );
+            assert_eq!(
+                parse_err(&format!("x = {}1{}", "{a: ".repeat(5000), "}".repeat(5000))),
+                want
+            );
+            assert_eq!(parse_err(&format!("{}1;", "if (1) ".repeat(5000))), want);
+            // nested templates re-enter the parser but share the budget
+            assert_eq!(
+                parse_err(&format!("{}1{}", "`${".repeat(500), "}`".repeat(500))),
+                want
+            );
+            // the same for JSON
+            assert_eq!(
+                run(&format!(
+                    "JSON.parse('{}1{}')",
+                    "[".repeat(5000),
+                    "]".repeat(5000)
+                )),
+                Err("nesting too deep".into())
+            );
+        });
+    }
+
+    #[test]
+    fn call_depth_is_restored_after_early_returns() {
+        // a throwing default parameter returns before the body: the depth
+        // counter must not leak, or later calls start failing
+        assert_eq!(
+            num("function boom() { throw 'x'; } \
+                 function f(a = boom()) { return 1; } \
+                 function C(a = boom()) {} \
+                 var ok = 0; \
+                 for (var i = 0; i < 600; i++) { try { f(); } catch (e) { ok++; } try { new C(); } catch (e) { ok++; } } \
+                 function g() { return 5; } g() + ok"),
+            1205.0
+        );
+    }
+
+    // recursion budget: calls, nested statements and expressions share it
+    #[test]
+    fn recursion_budget_covers_nested_statements() {
+        // 40 nested blocks per call level, about 80 statement frames each.
+        // Counting only calls, this needed more than 64 MB of native stack.
+        let deep = format!(
+            "function f(n) {{ {} if (n > 0) {{ return f(n - 1); }} return 0; {} }} f(100000)",
+            "if (1) {".repeat(40),
+            "}".repeat(40)
+        );
+        // plain recursion costs 4 units per level (call, `return`, the
+        // ternary, the call expression): 700 levels fit in 3000, 2000 do not
+        let shallow = "function f(n) { return n === 0 ? 0 : f(n - 1); } f(700)".to_string();
+        let too_deep = "function f(n) { return n === 0 ? 0 : f(n - 1); } f(2000)".to_string();
+        let got = on_big_stack(move || {
+            let run_src = |src: &str| {
+                let mut it = Interp::new();
+                install_builtins(&mut it);
+                match it.run(&parse(src).unwrap()) {
+                    Ok(v) => format!("Ok({v:?})"),
+                    Err(e) => format!("Err({e})"),
+                }
+            };
+            (run_src(&deep), run_src(&shallow), run_src(&too_deep))
+        });
+        assert_eq!(
+            got,
+            (
+                "Err(maximum call depth exceeded)".to_string(),
+                "Ok(0)".to_string(),
+                "Err(maximum call depth exceeded)".to_string()
+            )
+        );
+    }
+
+    // blocks forward the value of their last expression statement
+    #[test]
+    fn block_completion_value() {
+        assert_eq!(num("{ 1; }"), 1.0);
+        assert_eq!(num("if (true) { 2; }"), 2.0);
+        assert_eq!(num("try { 3; } finally { var x = 1; }"), 3.0);
+        assert_eq!(num("var r = ''; try { throw 'x'; } catch (e) { 4; }"), 4.0);
+        assert_eq!(str_of("switch (1) { case 1: 's'; }"), "s");
+        assert_eq!(
+            str_of("switch (1) { case 1: 's'; break; case 2: 't'; }"),
+            "s"
+        );
+        // a function without `return` still yields undefined
+        assert!(matches!(
+            run("function f() { 1; } f()"),
+            Ok(Value::Undefined)
+        ));
+    }
+
+    // 11: an execution budget stops infinite loops
+    #[test]
+    fn fuel_limit_stops_infinite_loops() {
+        let mut it = Interp::new();
+        install_builtins(&mut it);
+        it.set_fuel(Some(1000));
+        let started = std::time::Instant::now();
+        let r = it.run(&parse("while (true) {}").unwrap());
+        assert_eq!(r, Err("script execution budget exhausted".into()));
+        assert!(started.elapsed().as_secs() < 5);
+        // once exhausted, try/catch/finally cannot keep a loop alive
+        let r = it.run(&parse("while (true) { try {} catch (e) {} finally {} }").unwrap());
+        assert_eq!(r, Err("script execution budget exhausted".into()));
+        let r = it.run(&parse("1").unwrap());
+        assert_eq!(r, Err("script execution budget exhausted".into()));
+        // a new budget re-arms the interpreter
+        it.set_fuel(Some(50_000));
+        assert_eq!(
+            it.run(&parse("var i = 0; for (;;) { i++; if (i >= 5000) break; } i").unwrap()),
+            Ok(Value::Num(5000.0))
+        );
+        // None lifts the limit
+        it.set_fuel(None);
+        assert_eq!(
+            it.run(&parse("var i = 0; for (;;) { i++; if (i >= 5000) break; } i").unwrap()),
+            Ok(Value::Num(5000.0))
+        );
+    }
+
+    // 12: two references to the same class are equal
+    #[test]
+    fn class_identity() {
+        assert!(matches!(run("class A {} A === A"), Ok(Value::Bool(true))));
+        assert!(matches!(run("class A {} A !== A"), Ok(Value::Bool(false))));
+        assert!(matches!(
+            run("class A {} class B {} A === B"),
+            Ok(Value::Bool(false))
+        ));
+    }
+
+    // 13: native constructors receive the real arguments
+    #[test]
+    fn native_constructors_get_real_arguments() {
+        assert_eq!(num("new Number(5) + 1"), 6.0);
+        assert_eq!(num("Number(new Number('3'))"), 3.0);
+    }
+
+    // 14: parseInt honours the radix and the 0x/0o/0b prefixes
+    #[test]
+    fn parse_int_honours_radix_and_prefixes() {
+        let cases = [
+            ("parseInt('0x1F')", 31.0),
+            ("parseInt('0X1f', 16)", 31.0),
+            ("parseInt('0b101')", 5.0),
+            ("parseInt('0o17')", 15.0),
+            ("parseInt('ff', 16)", 255.0),
+            ("parseInt('101', 2)", 5.0),
+            ("parseInt('777', 8)", 511.0),
+            ("parseInt('z', 36)", 35.0),
+            ("parseInt('10')", 10.0),
+            ("parseInt('10', 10)", 10.0),
+            ("parseInt('10', undefined)", 10.0),
+            ("parseInt('08')", 8.0),
+            ("parseInt('  -42px')", -42.0),
+            ("parseInt('-0x10', 16)", -16.0),
+            ("parseInt('1F', 16)", 31.0),
+            // the prefix is skipped only when the radix agrees
+            ("parseInt('0x10', 10)", 0.0),
+        ];
+        for (src, want) in cases {
+            assert_eq!(num(src), want, "{src}");
+        }
+        for src in [
+            "parseInt('10', 1)",
+            "parseInt('10', 37)",
+            "parseInt('', 2)",
+            "parseInt('x')",
+            "parseInt('0x')",
+        ] {
+            assert!(num(src).is_nan(), "{src}");
+        }
+    }
+
+    // hardening: a huge index must not allocate gigabytes
+    #[test]
+    fn huge_array_index_is_an_error() {
+        assert_eq!(
+            str_of("var a = []; try { a[1000000000] = 1; } catch (e) { 'capped ' + a.length }"),
+            "capped 0"
+        );
+        // at most MAX_ARRAY_GAP elements of growth per write
+        assert_eq!(num("var a = []; a[999999] = 1; a.length"), 1_000_000.0);
+        assert_eq!(
+            str_of("var a = []; try { a[1000000] = 1; } catch (e) { 'cap ' + a.length }"),
+            "cap 0"
+        );
+        // ordinary growth and in-bounds writes are unaffected
+        assert_eq!(
+            num("var a = [1]; a[3] = 4; a[0] = 9; a.length + a[0]"),
+            13.0
+        );
+    }
+}
+
+/// Bounded fuzz smoke test: random JS-ish input must never panic the
+/// lexer, parser or evaluator. Fixed seed, small, about a second.
+#[cfg(test)]
+mod fuzz {
+    use super::*;
+
+    /// xorshift64* with a fixed seed, so every run sees the same inputs.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            (x.wrapping_mul(0x2545_F491_4F6C_DD1D) % n as u64) as usize
+        }
+
+        fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+            items[self.below(items.len())]
+        }
+    }
+
+    /// JS-ish fragments: keywords, operators, brackets, strings, numbers,
+    /// unicode. Concatenated at random these are mostly syntax errors.
+    const FRAGMENTS: &[&str] = &[
+        // keywords, reserved ones included
+        "var",
+        "let",
+        "const",
+        "function",
+        "return",
+        "if",
+        "else",
+        "while",
+        "for",
+        "true",
+        "false",
+        "null",
+        "undefined",
+        "typeof",
+        "break",
+        "continue",
+        "new",
+        "try",
+        "catch",
+        "finally",
+        "throw",
+        "class",
+        "async",
+        "await",
+        "in",
+        "instanceof",
+        "delete",
+        "void",
+        "do",
+        "switch",
+        "case",
+        "default",
+        "with",
+        "debugger",
+        "enum",
+        "export",
+        "import",
+        "super",
+        // identifiers
+        "x",
+        "y",
+        "obj",
+        "a",
+        "f",
+        "of",
+        "static",
+        "this",
+        "_$",
+        "é",
+        "中文",
+        "\u{feff}",
+        // operators
+        "+",
+        "-",
+        "*",
+        "/",
+        "%",
+        "=",
+        "==",
+        "===",
+        "!=",
+        "!==",
+        "<",
+        ">",
+        "<=",
+        ">=",
+        "&&",
+        "||",
+        "!",
+        "?",
+        ":",
+        "=>",
+        "++",
+        "--",
+        "+=",
+        "**",
+        "?.",
+        // brackets and separators
+        "(",
+        ")",
+        "[",
+        "]",
+        "{",
+        "}",
+        ",",
+        ";",
+        ".",
+        "...",
+        // strings and templates
+        "'s'",
+        "\"t\"",
+        "`tpl`",
+        "`${x}`",
+        "`${",
+        "}$",
+        "}`",
+        "'\\n'",
+        "\"\\u0041\"",
+        "'\\",
+        "\"",
+        "`",
+        // numbers
+        "0",
+        "1",
+        "2.5",
+        "1e3",
+        "0x1F",
+        ".5",
+        "1_000",
+        "NaN",
+        "Infinity",
+        "1e",
+        // comments, whitespace, unicode
+        "//c\n",
+        "/*c*/",
+        "/*",
+        "*/",
+        " ",
+        "\n",
+        "\u{2028}",
+        "\u{1F600}",
+        "\0",
+        "\\",
+    ];
+
+    /// Statements the engine accepts; random sequences of them are scripts
+    /// that mostly parse and run.
+    const STATEMENTS: &[&str] = &[
+        "var x = 1;",
+        "let y = x + 1;",
+        "const z = [1, 2, 3];",
+        "x++;",
+        "--y;",
+        "function f(a) { return a + x; }",
+        "f(1);",
+        "f(f(x));",
+        "if (x > 0) { x = -1; } else if (y) y = 0;",
+        "while (x < 3) { x++; }",
+        "for (var i = 0; i < 3; i++) continue;",
+        "for (const v of [1, 2]) { x += v; }",
+        "for (;;);",
+        "do { x++; } while (x < 0);",
+        "while (true) break;",
+        "switch (x) { case 1: x = 2; break; default: x = 3; }",
+        "try { throw 'e'; } catch (e) { x = 1; } finally { y = 0; }",
+        "try { null.p; } catch { x = 0; }",
+        "var o = { a: 1, default: 2, in: 3 };",
+        "delete o.a;",
+        "'a' in o;",
+        "o['default'];",
+        "x = void 0;",
+        "x = void f();",
+        "x = +y;",
+        "var a = [x, y, [1, [2]]];",
+        "delete a[0];",
+        "a.push(x);",
+        "a[3] = 9;",
+        "a[1000000000] = 1;",
+        "a.map(function (v) { a.push(v); return v; });",
+        "a.filter(v => v > 0);",
+        "a.forEach(function () { throw 'stop'; });",
+        "[1, 2].reduce((p, v) => p + v);",
+        "class K { constructor(v) { this.v = v; } get() { return this.v; } }",
+        "var k = new K(1);",
+        "k instanceof K;",
+        "({}) instanceof K;",
+        "x instanceof 5;",
+        "var s = `x=${x} y=${y}`;",
+        "var t = `${x}`;",
+        "s = 'a' + 'b'.toUpperCase();",
+        "JSON.stringify({ x: x, y: [1] });",
+        "JSON.parse('[1, {\"a\": 2}]');",
+        "JSON.parse('{\"a\":\"\\\\u0041}');",
+        "x = typeof y;",
+        "throw 'done';",
+        "break;",
+        "continue;",
+        "return;",
+        "x = y === x ? 1 : 2;",
+        "var p = a[0];",
+        "function r(n) { return n > 0 ? r(n - 1) : 0; } r(5000);",
+        "(function () { var x = 5; return x; })();",
+        "var g = (q, w = 1) => q + w;",
+        "g(1);",
+        "x += y;",
+        "x = -x;",
+        "x = !x;",
+        "{ let q = 1; }",
+        "var { a: aa, b: bb } = { a: 1, b: 2 };",
+        "var [q, w] = [1, 2];",
+        "f.a = 1;",
+        "Math.max(x, y);",
+        "parseInt('0x1F', 16);",
+    ];
+
+    /// Run `f`, reporting the input it panicked on.
+    fn no_panic<T>(src: &str, f: impl FnOnce() -> T) -> T {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(v) => v,
+            Err(_) => panic!("panicked on {src:?}"),
+        }
+    }
+
+    #[test]
+    fn random_input_never_panics() {
+        // scripts reach the recursion limit, which takes more native stack
+        // than a default test thread has in a debug build
+        let (parsed, reached, ran, elapsed) = on_big_stack(|| {
+            let started = std::time::Instant::now();
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+            // 20,000 strings of random fragments through lexer + parser
+            let mut parsed = 0usize;
+            for _ in 0..20_000 {
+                let src: String = (0..1 + rng.below(24))
+                    .map(|_| rng.pick(FRAGMENTS))
+                    .collect();
+                if no_panic(&src, || parse(&src)).is_ok() {
+                    parsed += 1;
+                }
+            }
+            // 3,000 scripts of random statements, some with noise mixed in,
+            // through the evaluator on a fuel budget. A syntax error from
+            // the noise is fine; a panic is not.
+            let (mut reached, mut ran) = (0usize, 0usize);
+            for _ in 0..3_000 {
+                let mut src = String::new();
+                for _ in 0..1 + rng.below(10) {
+                    if rng.below(8) == 0 {
+                        src.push_str(rng.pick(FRAGMENTS));
+                    }
+                    src.push_str(rng.pick(STATEMENTS));
+                    src.push('\n');
+                }
+                if let Ok(stmts) = no_panic(&src, || parse(&src)) {
+                    reached += 1;
+                    let mut it = Interp::new();
+                    install_builtins(&mut it);
+                    it.set_fuel(Some(2000));
+                    if no_panic(&src, || it.run(&stmts)).is_ok() {
+                        ran += 1;
+                    }
+                }
+            }
+            (parsed, reached, ran, started.elapsed())
+        });
+        println!(
+            "fuzz: {parsed} of 20000 noise strings parsed; \
+             {reached} of 3000 scripts executed, {ran} without error; {elapsed:?}"
+        );
+        // the corpus must really exercise the engine
+        assert!(parsed > 1000, "only {parsed} noise strings parsed");
+        assert!(reached > 2000, "only {reached} scripts executed");
+        assert!(ran > 500, "only {ran} scripts ran without error");
+        // well under a second here; generous for slower machines
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "fuzzing took {elapsed:?}"
+        );
+    }
+}
+
+/// What a page script can build but used to kill the process: an array
+/// holding itself, arrays, objects or closures nested 300,000 deep (their
+/// drop glue recursed once per level), a string doubled in a loop until
+/// allocation aborted. Each script runs on a thread with a 2 MB stack: a
+/// debug build of the evaluator alone needs 64 MB at its recursion limit,
+/// so anything here that still recursed per nesting level would overflow
+/// that stack, taking the test process down with it.
+#[cfg(test)]
+mod deep_structure_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Run `f` on a thread with a 2 MB stack. Whatever `f` builds must be
+    /// dropped inside `f`: only its return value comes back to this thread.
+    fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e))
+    }
+
+    /// Evaluate `src` in `it`.
+    fn eval_in(it: &mut Interp, src: &str) -> Result<Value, String> {
+        it.run(&parse(src)?)
+    }
+
+    // An array holding itself: string conversion never ran out of levels.
+    // A cyclic array shows its own contents once per level, down to the
+    // nesting limit, where they stop.
+    #[test]
+    fn cyclic_array_stringifies() {
+        let got = on_small_stack(|| {
+            [
+                "var a = []; a[0] = a; a + ''",
+                "var a = []; a[0] = a; String(a)",
+                "var a = [1]; a[1] = a; '' + a",
+                "var a = [1]; a[1] = a; a.join('-')",
+                "var a = []; a[0] = a; `${a}`",
+                "var a = []; a.push(a, 2); [a].join('')",
+            ]
+            .map(str_of)
+        });
+        assert_eq!(
+            got,
+            [
+                String::new(),
+                String::new(),
+                "1,".repeat(64),
+                format!("1-{}", "1,".repeat(63)),
+                String::new(),
+                ",2".repeat(63),
+            ]
+        );
+        assert!(got.iter().all(|s| !s.contains("undefined")), "{got:?}");
+    }
+
+    // An object holding itself, directly and through an array
+    #[test]
+    fn cyclic_object_stringifies() {
+        let got = on_small_stack(|| {
+            str_of("var o = {}; o.self = o; var a = [o]; o.a = a; '' + [o, a, o.self, o.a]")
+        });
+        assert_eq!(
+            got,
+            "[object Object],[object Object],[object Object],[object Object]"
+        );
+        assert!(!got.contains("undefined"), "{got:?}");
+    }
+
+    // Exactly `MAX_STRING_DEPTH` levels of nesting render; the next one is
+    // the empty string. Ordinary arrays are what they always were.
+    #[test]
+    fn arrays_stringify_as_before() {
+        assert_eq!(str_of("[1,[2,[3]]] + ''"), "1,2,3");
+        assert_eq!(str_of("String([1,[2,[3]]])"), "1,2,3");
+        assert_eq!(str_of("[1, [2, [3]]].join('-')"), "1-2,3");
+        // built by a loop: the parser's own nesting limit is 200
+        // `wraps + 1` arrays around a 1
+        let around_one = |wraps: usize, rest: &str| {
+            format!("var a = [1]; for (var i = 0; i < {wraps}; i++) {{ a = [a]; }} {rest}")
+        };
+        assert_eq!(str_of(&around_one(63, "a + ''")), "1");
+        assert_eq!(str_of(&around_one(64, "a + ''")), "");
+        // the levels that do render keep their separators
+        assert_eq!(str_of(&around_one(64, "[7, a, 8] + ''")), "7,,8");
+        assert_eq!(str_of(&around_one(1000, "[7, a, 8] + ''")), "7,,8");
+    }
+
+    // 300,000 nested arrays: freeing them recursed once per level
+    #[test]
+    fn deep_nested_array_is_freed_iteratively() {
+        let depth = on_small_stack(|| {
+            let mut it = Interp::new();
+            install_builtins(&mut it);
+            // the completion value is the outermost array
+            let head = eval_in(
+                &mut it,
+                "var a = []; \
+                 for (var i = 0; i < 300000; i++) { a = [a]; } \
+                 var depth = 0; \
+                 (function walk(x) { while (x.length === 1) { x = x[0]; depth++; } })(a); \
+                 a",
+            )
+            .unwrap();
+            let depth = it.global.lookup("depth").map(|v| v.num());
+            drop(it);
+            assert!(matches!(head, Value::Array(_)));
+            // the whole chain is freed here, on this thread's small stack
+            drop(head);
+            depth
+        });
+        assert_eq!(depth, Some(300_000.0));
+    }
+
+    // A chain of 300,000 objects, freed together with the interpreter
+    #[test]
+    fn deep_object_chain_is_freed_iteratively() {
+        on_small_stack(|| {
+            let mut it = Interp::new();
+            install_builtins(&mut it);
+            let r = eval_in(
+                &mut it,
+                "var o = {}; var c = o; \
+                 for (var i = 0; i < 300000; i++) { c.next = {}; c = c.next; } \
+                 var depth = 0; \
+                 (function walk(x) { while (x.next) { x = x.next; depth++; } })(o); \
+                 0",
+            );
+            assert_eq!(r, Ok(Value::Num(0.0)));
+            let depth = it.global.lookup("depth").map(|v| v.num());
+            // the chain lives in the global scope: it is freed right here
+            drop(it);
+            assert_eq!(depth, Some(300_000.0));
+        });
+    }
+
+    // 300,000 closures, each capturing the previous one
+    #[test]
+    fn deep_closure_chain_is_freed_iteratively() {
+        on_small_stack(|| {
+            let mut it = Interp::new();
+            install_builtins(&mut it);
+            // The chain is a reference cycle through the global scope, so
+            // the script gives up its head explicitly: the whole chain is
+            // freed by that assignment, while the loop's scope is alive.
+            let r = eval_in(
+                &mut it,
+                "var f = function () {}; \
+                 for (var i = 0; i < 300000; i++) { \
+                     f = (function (g) { return function () { return g; }; })(f); \
+                 } \
+                 var n = 0; var h = f; while (typeof h === 'function') { n++; h = h(); } \
+                 f = null; n",
+            );
+            assert_eq!(r, Ok(Value::Num(300_001.0)));
+            drop(it);
+        });
+    }
+
+    // `s += s` in a loop used to end in an allocation abort
+    #[test]
+    fn string_growth_stops_at_the_limit() {
+        /// Every way a script has of making a string twice as long as `s`.
+        const DOUBLINGS: [&str; 12] = [
+            "s + s",
+            "s += s",
+            "s.concat(s)",
+            "''.concat(s, s)",
+            "[s, s].join('')",
+            "[s, s].join(s)",
+            "`${s}${s}`",
+            "'' + [s, [s]]",
+            "String([s, s])",
+            "JSON.stringify([s, s])",
+            "console.log(s, s)",
+            "s.replace('x', s)",
+        ];
+        const LIMIT: usize = 1 << 20;
+        // Only plain data leaves the thread: a `Value` is not `Send`.
+        let (first, refused, held, after, raised, elapsed) = on_small_stack(|| {
+            let mut it = Interp::new();
+            install_builtins(&mut it);
+            it.set_max_string_len(LIMIT);
+            let started = Instant::now();
+            let first = eval_in(
+                &mut it,
+                "var s = 'x'; for (var i = 0; i < 40; i++) { s += s; } s.length",
+            )
+            .map(|v| v.num());
+            // on a string that is already as long as the limit allows
+            let refused = DOUBLINGS.map(|src| eval_in(&mut it, src).err());
+            // the largest string the script holds, buffers included
+            let held = match it.global.lookup("s") {
+                Some(Value::Str(s)) => (s.len(), s.capacity()),
+                other => panic!("s is not a string: {other:?}"),
+            };
+            // the interpreter is none the worse
+            let after = eval_in(&mut it, "s.length").map(|v| v.num());
+            assert!(it.output.is_empty());
+            // with room for it, the same expression succeeds
+            it.set_max_string_len(2 * LIMIT);
+            let raised = eval_in(&mut it, "var t = s + s; t.length").map(|v| v.num());
+            (first, refused, held, after, raised, started.elapsed())
+        });
+        let too_long = Some(INVALID_STRING_LENGTH.to_string());
+        assert_eq!(first, Err(INVALID_STRING_LENGTH.to_string()));
+        for (src, r) in DOUBLINGS.into_iter().zip(refused) {
+            assert_eq!(r, too_long, "{src}");
+        }
+        // the last string the loop could build: exactly at the limit
+        assert_eq!(held, (LIMIT, LIMIT));
+        assert_eq!(after, Ok(LIMIT as f64));
+        assert_eq!(raised, Ok((2 * LIMIT) as f64));
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the limit took {elapsed:?} to stop the loop"
+        );
+    }
+
+    #[test]
+    fn string_limit_defaults_to_the_engines_order() {
+        assert_eq!(MAX_STRING_LEN, 1 << 28);
+        assert_eq!(Interp::new().max_string_len(), MAX_STRING_LEN);
+    }
+
+    // `replace` in a loop doubles too, and a case mapping can expand a
+    // string that is already at the limit; a literal past a lowered limit
+    // is refused like any other string.
+    #[test]
+    fn string_limit_covers_the_other_growers() {
+        on_small_stack(|| {
+            let mut it = Interp::new();
+            install_builtins(&mut it);
+            it.set_max_string_len(1 << 20);
+            let too_long = Err(INVALID_STRING_LENGTH.to_string());
+            // `ΐ` (U+0390, two bytes) upper-cases to three code points (six
+            // bytes); `İ` (U+0130, two bytes) lower-cases to `i` plus a
+            // combining mark (three bytes)
+            let cases = [
+                ("var u = 'ΐ'; for (var i = 0; i < 19; i++) { u += u; } u.length", Ok(524_288.0)),
+                ("u.toUpperCase()", too_long.clone()),
+                ("var w = u.toLowerCase(); w.length", Ok(524_288.0)),
+                ("var v = 'İ'; for (var i = 0; i < 19; i++) { v += v; } v.length", Ok(524_288.0)),
+                ("v.toLowerCase()", too_long.clone()),
+                ("var s = 'x'; for (var i = 0; i < 20; i++) { s += s; } s.length", Ok(1_048_576.0)),
+                ("var w = s.toUpperCase(); w.length", Ok(1_048_576.0)),
+                // a loop through `replace` is stopped like one through `+`
+                // (`xy` → `xxy` → `xxxxy` → ...: one short of doubling)
+                (
+                    "var r = 'xy'; for (var i = 0; i < 40; i++) { r = r.replace('y', r); } r.length",
+                    too_long.clone(),
+                ),
+            ];
+            for (src, want) in cases {
+                assert_eq!(eval_in(&mut it, src).map(|v| v.num()), want, "{src}");
+            }
+            // a string literal is a string like any other
+            it.set_max_string_len(4);
+            assert_eq!(
+                eval_in(&mut it, "'12345'"),
+                Err(INVALID_STRING_LENGTH.to_string())
+            );
+            assert_eq!(eval_in(&mut it, "'1234'"), Ok(Value::Str("1234".into())));
+        });
+    }
+
+    // 300,000 bound array methods, each held by an array holding the
+    // previous one: the nesting sits inside what a native function captured
+    #[test]
+    fn deep_native_chain_is_freed_iteratively() {
+        on_small_stack(|| {
+            let mut it = Interp::new();
+            install_builtins(&mut it);
+            let r = eval_in(
+                &mut it,
+                "var f = function () {}; \
+                 for (var i = 0; i < 300000; i++) { f = [f].map; } \
+                 f = null; 0",
+            );
+            assert_eq!(r, Ok(Value::Num(0.0)));
+            drop(it);
+        });
+    }
+
+    // Arrays and objects 300,000 deep in turn: one worklist, two kinds
+    #[test]
+    fn deep_mixed_chain_is_freed_iteratively() {
+        on_small_stack(|| {
+            let mut it = Interp::new();
+            install_builtins(&mut it);
+            let r = eval_in(
+                &mut it,
+                "var x = []; \
+                 for (var i = 0; i < 300000; i++) { if (i % 2) { x = [x]; } else { x = { next: x }; } } \
+                 x = null; 0",
+            );
+            assert_eq!(r, Ok(Value::Num(0.0)));
+            drop(it);
+        });
     }
 }

@@ -1,0 +1,9 @@
+# Page scripts run on the UI thread, and the JS engine's recursion budget
+# (3000 nested calls/statements) needs far more than the 1 MB Windows gives
+# the main thread by default. 64 MB is reserved, not committed up front; it
+# covers debug builds, whose frames are several times larger than release.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-arg=-Wl,--stack,67108864"]
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:67108864"]
