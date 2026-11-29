@@ -14,9 +14,9 @@ crates/
 ├── uf-text      Text shaping via cosmic-text (word-level, cached)
 ├── uf-layout    Block + inline layout, flexbox subset, overflow clipping, positioned boxes
 ├── uf-render    CPU rasterizer (tiny-skia): boxes, borders, gradients, text, images, clipping, stacking
-├── uf-net       HTTP (reqwest/rustls), file:// and data: URLs, cookie jar, cache, request API, WebSocket codec, storage
+├── uf-net       HTTP (reqwest/rustls), file:// and data: URLs, cookie jar, cache, request API, WebSocket codec + transport, storage
 ├── uf-js        ES2020 parser + a tree-walking interpreter (lexer, parser, evaluator)
-└── shell        winit + softbuffer window, omnibox, scrolling, links, events, focus, DOM bindings
+└── shell        winit + softbuffer window, omnibox, scrolling, links, events, focus, DOM + network bindings
 tools/           local CI for cmd.exe, screenshot regression harness
 ```
 
@@ -100,6 +100,7 @@ committed.
 | M5 | Flexbox subset (row/column, gap, justify-content) | ✅ subset |
 | M6 | Foundation: document-order scripts, cookies + cache, navigation epochs, script budget, conformance ratchets | ✅ |
 | M7 | Spec HTML tree construction, ES2020 grammar, CSS coverage (custom properties, calc(), media queries, clipping, gradients, stacking), events + focus + DOM API, net groundwork (request API, WebSocket codec, storage) | ✅ |
+| M8 | Network APIs for pages: XMLHttpRequest, WebSocket (its own TLS transport), localStorage + sessionStorage | ✅ |
 
 ## Known limits (by design)
 
@@ -107,8 +108,12 @@ No SVG/video/canvas/WebGL/grid/animations/webfonts/workers/extensions. Single
 process. The JS engine parses the ES2020 grammar, but regex literals,
 getters/setters, `class` with `extends` or fields, generators, modules and
 tagged templates are not evaluated yet, `async` functions run synchronously
-and there are no Promises. `fetch`, XMLHttpRequest and localStorage are not
-wired into the page yet, and WebSocket has no transport. An explicit `height`
+and there are no Promises. `fetch` is not wired into the page yet. Until the
+CORS protocol exists, XMLHttpRequest reads only the document's own origin and
+data: URLs (anything else is refused without being sent, and a local file
+reads nothing); a WebSocket does not report the subprotocol the server
+picked and connects directly, without a proxy; a synchronous XMLHttpRequest
+blocks the window, as in browsers. An explicit `height`
 acts as a floor when a box shows its overflow, `text-align: justify` is
 accepted but not applied, and `position: absolute` is placed against the
 parent box rather than the nearest positioned ancestor. This is an engine, not
