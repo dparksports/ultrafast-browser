@@ -28,6 +28,11 @@ cosmic-text = "0.12"
 softbuffer = "0.4"
 winit = "0.30"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip"] }
+# WebSocket transport: its own socket and TLS (the same roots as the HTTP client)
+tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "sync", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 
 [profile.release]
 lto = "thin"

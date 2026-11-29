@@ -11,6 +11,7 @@ mod redirect;
 mod sha1;
 mod storage;
 mod websocket;
+mod ws_stream;
 
 use std::io::Read;
 use std::sync::OnceLock;
@@ -25,7 +26,10 @@ pub mod request;
 pub use storage::{storage_origin, Storage, StorageError};
 pub use websocket::{
     encode_close, encode_frame, handshake_request, validate_handshake_response, Frame,
-    FrameDecoder, Opcode, WsError,
+    FrameDecoder, Opcode, WsError, MAX_MESSAGE_BYTES,
+};
+pub use ws_stream::{
+    connect as websocket_connect, TransportError, WsConnection, WsEvent, WsMessage, WsSender,
 };
 
 #[derive(Debug, Clone)]

@@ -19,6 +19,10 @@ const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// The most a control frame (close, ping, pong) may carry; section 5.5.
 const MAX_CONTROL_PAYLOAD: usize = 125;
 
+/// The most one data message may hold, in one frame or joined from
+/// fragments: a peer that announces more fails the connection.
+pub const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Opcode {
     Continuation,
@@ -389,7 +393,8 @@ pub fn encode_close(code: u16, reason: &str, mask_key: [u8; 4]) -> Vec<u8> {
 /// in between the fragments. Everything RFC 6455 says fails the connection
 /// is an error: a masked frame, a reserved bit or opcode, a control frame
 /// that is fragmented or too long, a continuation out of turn, text that is
-/// not UTF-8, a close payload that is not a valid code and reason.
+/// not UTF-8, a close payload that is not a valid code and reason, and a
+/// message over [`MAX_MESSAGE_BYTES`].
 ///
 /// After an error the connection is finished as far as the protocol is
 /// concerned: the decoder drops what it holds and returns that same error
@@ -468,6 +473,11 @@ impl FrameDecoder {
             // a message in one frame
             (opcode, None) => message(opcode, frame.payload, frames),
             (Opcode::Continuation, Some((first, mut payload))) => {
+                if payload.len() + frame.payload.len() > MAX_MESSAGE_BYTES {
+                    return Err(WsError::InvalidFrame(format!(
+                        "a fragmented {first:?} message over {MAX_MESSAGE_BYTES} bytes"
+                    )));
+                }
                 payload.extend_from_slice(&frame.payload);
                 if frame.fin {
                     message(first, payload, frames)
@@ -595,6 +605,12 @@ fn next_frame(pending: &[u8], offset: usize) -> Result<Option<(usize, WireFrame)
                 "a {opcode:?} frame with {length} payload bytes; a control frame carries at most {MAX_CONTROL_PAYLOAD}"
             )));
         }
+    } else if length > MAX_MESSAGE_BYTES {
+        // known from the header alone: a peer cannot make this side wait on,
+        // or hold, more than a message may be
+        return Err(WsError::InvalidFrame(format!(
+            "a {opcode:?} frame announcing {length} payload bytes; a message carries at most {MAX_MESSAGE_BYTES}"
+        )));
     }
     if length > bytes.len() - header {
         return Ok(None);
@@ -856,13 +872,28 @@ mod tests {
     }
 
     #[test]
-    fn a_huge_declared_length_is_waited_for_not_allocated() {
+    fn a_huge_declared_length_is_refused_from_its_header() {
+        // what a message may hold at most is waited for, and not allocated for
         let mut decoder = FrameDecoder::new();
-        let declared = hex("82 7f 7f ff ff ff ff ff ff ff");
+        let declared = hex("82 7f 00 00 00 00 04 00 00 00");
+        assert_eq!(declared.len(), 10);
         assert!(decoder.push(&declared).unwrap().is_empty());
         assert!(decoder.push(b"12345678").unwrap().is_empty());
         assert_eq!(decoder.pending.len(), declared.len() + 8);
         assert!(decoder.pending.capacity() < 4096);
+        // one byte more is known to be too much before any of it arrives
+        assert_eq!(
+            decode(&hex("82 7f 00 00 00 00 04 00 00 01")),
+            Err(WsError::InvalidFrame(
+                "a Binary frame announcing 67108865 payload bytes; a message carries at most 67108864".to_string()
+            ))
+        );
+        assert_eq!(
+            decode(&hex("82 7f 7f ff ff ff ff ff ff ff")),
+            Err(WsError::InvalidFrame(
+                "a Binary frame announcing 9223372036854775807 payload bytes; a message carries at most 67108864".to_string()
+            ))
+        );
         // the first bit of the 64-bit length makes it no length at all
         assert_eq!(
             decode(&hex("82 7f 80 00 00 00 00 00 00 00")),
