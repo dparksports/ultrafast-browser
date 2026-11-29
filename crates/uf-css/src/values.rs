@@ -36,6 +36,7 @@ pub enum LengthUnit {
 pub struct Length(pub f32, pub LengthUnit);
 
 /// Full resolution context (viewport-aware units need it).
+#[derive(Debug, Clone, Copy)]
 pub struct ResolveCtx {
     pub parent_font: f32,
     pub root_font: f32,
@@ -82,6 +83,12 @@ pub enum Value {
     Auto,
     None,
     Url(String),
+    /// `calc(…)` as a sum of terms. A sum that is one term is a plain `Length`.
+    Calc(CalcLength),
+    /// Value text that is not parsed yet: it calls `var()`, so it is
+    /// substituted and parsed once the element's custom properties are known.
+    /// A custom property's own value is kept this way, verbatim.
+    Raw(String),
 }
 
 /// side = top/right/bottom/left
@@ -463,4 +470,536 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
     };
     let byte = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
     (byte(r), byte(g), byte(b))
+}
+
+// ------------------------------------------------------------------ calc()
+
+/// A length that may be a sum of terms, as `calc()` produces it:
+/// `calc(100% - 20px + 1em)` is `percent: 100, px: -20, em: 1`. A plain length
+/// is the one-term case (`From<Length>`). A percentage is of a size that is
+/// only known where the value is used, so the terms are kept apart until then.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CalcLength {
+    pub px: f32,
+    pub percent: f32,
+    pub em: f32,
+    pub rem: f32,
+    pub vw: f32,
+    pub vh: f32,
+}
+
+impl From<Length> for CalcLength {
+    fn from(l: Length) -> Self {
+        let mut sum = CalcLength::ZERO;
+        sum.add(l, 1.0);
+        sum
+    }
+}
+
+impl CalcLength {
+    pub const ZERO: Self = Self {
+        px: 0.0,
+        percent: 0.0,
+        em: 0.0,
+        rem: 0.0,
+        vw: 0.0,
+        vh: 0.0,
+    };
+
+    /// Add `k` times the term of `l`.
+    fn add(&mut self, l: Length, k: f32) {
+        let v = l.0 * k;
+        match l.1 {
+            LengthUnit::Px => self.px += v,
+            LengthUnit::Em => self.em += v,
+            LengthUnit::Rem => self.rem += v,
+            LengthUnit::Percent => self.percent += v,
+            LengthUnit::Vw => self.vw += v,
+            LengthUnit::Vh => self.vh += v,
+        }
+    }
+
+    fn scaled(self, k: f32) -> Self {
+        Self {
+            px: self.px * k,
+            percent: self.percent * k,
+            em: self.em * k,
+            rem: self.rem * k,
+            vw: self.vw * k,
+            vh: self.vh * k,
+        }
+    }
+
+    /// The term-by-term sum of two values.
+    fn added(self, other: Self) -> Self {
+        Self {
+            px: self.px + other.px,
+            percent: self.percent + other.percent,
+            em: self.em + other.em,
+            rem: self.rem + other.rem,
+            vw: self.vw + other.vw,
+            vh: self.vh + other.vh,
+        }
+    }
+
+    fn is_finite(self) -> bool {
+        self.px.is_finite()
+            && self.percent.is_finite()
+            && self.em.is_finite()
+            && self.rem.is_finite()
+            && self.vw.is_finite()
+            && self.vh.is_finite()
+    }
+
+    pub fn is_zero(self) -> bool {
+        self == Self::ZERO
+    }
+
+    /// The one term this sum is, when every other coefficient is zero:
+    /// what a property that cannot defer a percentage accepts.
+    pub fn single_term(self) -> Option<Length> {
+        const UNITS: [LengthUnit; 6] = [
+            LengthUnit::Px,
+            LengthUnit::Percent,
+            LengthUnit::Em,
+            LengthUnit::Rem,
+            LengthUnit::Vw,
+            LengthUnit::Vh,
+        ];
+        let values = [self.px, self.percent, self.em, self.rem, self.vw, self.vh];
+        let mut found = None;
+        for (v, unit) in values.iter().zip(UNITS) {
+            if *v != 0.0 {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(Length(*v, unit));
+            }
+        }
+        Some(found.unwrap_or(Length(0.0, LengthUnit::Px)))
+    }
+
+    /// Resolve like `Length::resolve_in`: the percentage is of `container_width`.
+    pub fn resolve_in(self, c: &ResolveCtx) -> f32 {
+        self.px
+            + self.em * c.parent_font
+            + self.rem * c.root_font
+            + self.percent / 100.0 * c.container_width
+            + self.vw / 100.0 * c.viewport.0
+            + self.vh / 100.0 * c.viewport.1
+    }
+
+    /// `resolve_in` for a height (`height`, `top`): the percentage is of the
+    /// containing block's `container_h`, which must then be known (`Some`).
+    pub fn resolve_height_in(self, c: &ResolveCtx, container_h: Option<f32>) -> Option<f32> {
+        if self.percent == 0.0 {
+            return Some(self.resolve_in(c));
+        }
+        let mut height_ctx = *c;
+        height_ctx.container_width = container_h?;
+        Some(self.resolve_in(&height_ctx))
+    }
+}
+
+/// Parse the inside of a `calc( … )`: a sum of products of lengths,
+/// percentages and numbers, with any nesting of parentheses. None unless the
+/// whole expression is a valid length (a bare number is not one).
+pub fn parse_calc(text: &str) -> Option<CalcLength> {
+    let mut parser = CalcParser::new(text);
+    let value = parser.sum()?;
+    if parser.tok != Tok::End {
+        return None; // trailing tokens: the expression is not what it seemed
+    }
+    let Term::Length(sum) = value else {
+        return None; // a plain number: not a length
+    };
+    sum.is_finite().then_some(sum)
+}
+
+/// A `calc()` operand: a number, or a sum of length terms.
+#[derive(Debug, Clone, Copy)]
+enum Term {
+    Number(f32),
+    Length(CalcLength),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Tok {
+    Number(f32),
+    Length(Length),
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    LParen,
+    RParen,
+    End,
+    /// Anything that is not part of a calc expression.
+    Bad,
+}
+
+/// Recursive descent over `sum → product (… ∗ value) → value`, with one token
+/// of lookahead. `+` and `-` are operators only when whitespace sets them
+/// apart from the operands, as CSS requires; otherwise they sign a number.
+struct CalcParser<'a> {
+    s: &'a [u8],
+    pos: usize,
+    tok: Tok,
+}
+
+impl<'a> CalcParser<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut parser = CalcParser {
+            s: text.as_bytes(),
+            pos: 0,
+            tok: Tok::End,
+        };
+        parser.tok = parser.scan();
+        parser
+    }
+
+    /// The current token; the lookahead moves on.
+    fn next(&mut self) -> Tok {
+        let next = self.scan();
+        std::mem::replace(&mut self.tok, next)
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.s.get(self.pos), Some(c) if c.is_ascii_whitespace()) {
+            self.pos += 1;
+        }
+    }
+
+    /// The token that starts at `self.pos`.
+    fn scan(&mut self) -> Tok {
+        self.skip_ws();
+        let Some(&c) = self.s.get(self.pos) else {
+            return Tok::End;
+        };
+        match c {
+            b'(' => self.single(Tok::LParen),
+            b')' => self.single(Tok::RParen),
+            b'*' => self.single(Tok::Star),
+            b'/' => self.single(Tok::Slash),
+            b'+' | b'-' => {
+                let signs_number =
+                    matches!(self.s.get(self.pos + 1), Some(c) if c.is_ascii_digit() || *c == b'.');
+                if signs_number {
+                    return self.number();
+                }
+                // a binary operator: whitespace is required on its left too
+                let spaced = self.pos == 0 || self.s[self.pos - 1].is_ascii_whitespace();
+                self.single(if !spaced {
+                    Tok::Bad
+                } else if c == b'+' {
+                    Tok::Plus
+                } else {
+                    Tok::Minus
+                })
+            }
+            c if c.is_ascii_digit() || c == b'.' => self.number(),
+            _ => self.single(Tok::Bad),
+        }
+    }
+
+    fn single(&mut self, tok: Tok) -> Tok {
+        self.pos += 1;
+        tok
+    }
+
+    /// A number with an optional sign, exponent and unit, starting at `self.pos`.
+    fn number(&mut self) -> Tok {
+        let start = self.pos;
+        if matches!(self.s.get(self.pos), Some(b'+') | Some(b'-')) {
+            self.pos += 1;
+        }
+        let digits_from = self.pos;
+        self.digits();
+        if self.s.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            self.digits();
+        }
+        let has_digits = self.s[digits_from..self.pos]
+            .iter()
+            .any(|b| b.is_ascii_digit());
+        if !has_digits {
+            return Tok::Bad; // `.`, `+` or `-` alone
+        }
+        // an exponent is part of the number only when digits follow it
+        if matches!(self.s.get(self.pos), Some(b'e') | Some(b'E')) {
+            let mut after = self.pos + 1;
+            if matches!(self.s.get(after), Some(b'+') | Some(b'-')) {
+                after += 1;
+            }
+            if matches!(self.s.get(after), Some(c) if c.is_ascii_digit()) {
+                self.pos = after;
+                self.digits();
+            }
+        }
+        // the unit: `%` or letters (`1e5px` is a number of px; `2em` a number of em)
+        if self.s.get(self.pos) == Some(&b'%') {
+            self.pos += 1;
+        } else {
+            while matches!(self.s.get(self.pos), Some(c) if c.is_ascii_alphabetic()) {
+                self.pos += 1;
+            }
+        }
+        let Ok(text) = std::str::from_utf8(&self.s[start..self.pos]) else {
+            return Tok::Bad;
+        };
+        match crate::parser::number(text) {
+            Some(n) => Tok::Number(n),
+            None => match crate::parser::parse_length(text) {
+                Some(l) => Tok::Length(l),
+                None => Tok::Bad,
+            },
+        }
+    }
+
+    fn digits(&mut self) {
+        while matches!(self.s.get(self.pos), Some(c) if c.is_ascii_digit()) {
+            self.pos += 1;
+        }
+    }
+
+    fn sum(&mut self) -> Option<Term> {
+        let mut acc = self.product()?;
+        loop {
+            match self.tok {
+                Tok::Plus | Tok::Minus => {
+                    let minus = self.next() == Tok::Minus;
+                    let rhs = self.product()?;
+                    acc = match (acc, rhs) {
+                        (Term::Number(a), Term::Number(b)) => {
+                            Term::Number(if minus { a - b } else { a + b })
+                        }
+                        (Term::Length(a), Term::Length(b)) => {
+                            // `a + b`, or `a - b`: `b` is the operand negated
+                            Term::Length(if minus {
+                                a.added(b.scaled(-1.0))
+                            } else {
+                                a.added(b)
+                            })
+                        }
+                        // a number and a length do not add up
+                        _ => return None,
+                    };
+                }
+                _ => return Some(acc),
+            }
+        }
+    }
+
+    fn product(&mut self) -> Option<Term> {
+        let mut acc = self.value()?;
+        loop {
+            match self.tok {
+                Tok::Star => {
+                    self.next();
+                    acc = multiply(acc, self.value()?)?;
+                }
+                Tok::Slash => {
+                    self.next();
+                    acc = divide(acc, self.value()?)?;
+                }
+                _ => return Some(acc),
+            }
+        }
+    }
+
+    fn value(&mut self) -> Option<Term> {
+        match self.next() {
+            Tok::Plus => self.value(),
+            Tok::Minus => self.value().map(|t| match t {
+                Term::Number(n) => Term::Number(-n),
+                Term::Length(l) => Term::Length(l.scaled(-1.0)),
+            }),
+            Tok::LParen => {
+                let inner = self.sum()?;
+                (self.next() == Tok::RParen).then_some(inner)
+            }
+            Tok::Number(n) => Some(Term::Number(n)),
+            Tok::Length(l) => Some(Term::Length(CalcLength::from(l))),
+            _ => None,
+        }
+    }
+}
+
+/// `multiply(a, b)` and `divide(a, b)`: one of the operands a number, a
+/// length times a length and a length divided by a length are not lengths.
+fn multiply(a: Term, b: Term) -> Option<Term> {
+    Some(match (a, b) {
+        (Term::Number(n), Term::Number(m)) => Term::Number(n * m),
+        (Term::Number(n), Term::Length(l)) | (Term::Length(l), Term::Number(n)) => {
+            Term::Length(l.scaled(n))
+        }
+        _ => return None,
+    })
+}
+
+fn divide(a: Term, b: Term) -> Option<Term> {
+    Some(match (a, b) {
+        (Term::Number(n), Term::Number(m)) => Term::Number(n / m),
+        (Term::Length(l), Term::Number(m)) => Term::Length(l.scaled(1.0 / m)),
+        _ => return None,
+    })
+}
+
+// ---------------------------------------------------------- linear-gradient()
+
+/// Where a `linear-gradient()` goes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GradientDirection {
+    /// Clockwise from straight up: 0 points to the top, 90 to the right.
+    Angle(f32),
+    /// `to <corner>`: the line goes through that corner of the box. `x` and
+    /// `y` are -1, 0 or 1; `y` is +1 for the top.
+    Corner { x: i8, y: i8 },
+}
+
+impl GradientDirection {
+    /// The direction in degrees (0 = up, clockwise) through a `w × h` box.
+    pub fn degrees(self, w: f32, h: f32) -> f32 {
+        match self {
+            GradientDirection::Angle(degrees) => degrees,
+            GradientDirection::Corner { x, y } => (x as f32 * w).atan2(y as f32 * h).to_degrees(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GradientStop {
+    pub color: Color,
+    /// Where the stop sits on the gradient line: a percentage of its length,
+    /// or a length from its start. None leaves it to the neighbouring stops.
+    pub position: Option<Length>,
+}
+
+/// A `linear-gradient()` background.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinearGradient {
+    pub direction: GradientDirection,
+    pub stops: Vec<GradientStop>,
+}
+
+/// Parse the inside of `linear-gradient( … )`. `currentColor` resolves to `current`.
+pub fn parse_linear_gradient(args: &str, current: Color) -> Option<LinearGradient> {
+    parse_linear_gradient_stops(args, current).map(|(gradient, _)| gradient)
+}
+
+/// `parse_linear_gradient`, also returning the indices of the stops that were
+/// `currentColor`: they are resolved to `current` as given, and a caller who
+/// does not know the element's colour yet re-resolves them later.
+pub(crate) fn parse_linear_gradient_stops(
+    args: &str,
+    current: Color,
+) -> Option<(LinearGradient, Vec<usize>)> {
+    let mut direction = GradientDirection::Angle(180.0); // `to bottom`
+    let mut stops: Vec<GradientStop> = Vec::new();
+    let mut current_stops: Vec<usize> = Vec::new();
+    for (i, part) in split_top_level(args, ',').into_iter().enumerate() {
+        let part = part.trim();
+        if i == 0 {
+            if let Some(d) = parse_gradient_direction(part) {
+                direction = d;
+                continue;
+            }
+        }
+        for (color, was_current, position) in parse_gradient_stops(part, current)? {
+            if was_current {
+                current_stops.push(stops.len());
+            }
+            stops.push(GradientStop { color, position });
+        }
+    }
+    (stops.len() >= 2).then_some((LinearGradient { direction, stops }, current_stops))
+}
+
+/// The leading `<angle>` or `to <side-or-corner>` of a gradient, when the
+/// first component is one.
+fn parse_gradient_direction(part: &str) -> Option<GradientDirection> {
+    use GradientDirection::{Angle, Corner};
+    let lower = part.trim().to_ascii_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    let corner = |x: i8, y: i8| Some(Corner { x, y });
+    match words.as_slice() {
+        ["to", "top"] => Some(Angle(0.0)),
+        ["to", "right"] => Some(Angle(90.0)),
+        ["to", "bottom"] => Some(Angle(180.0)),
+        ["to", "left"] => Some(Angle(270.0)),
+        ["to", a, b] => match (*a, *b) {
+            ("top", "right") | ("right", "top") => corner(1, 1),
+            ("top", "left") | ("left", "top") => corner(-1, 1),
+            ("bottom", "right") | ("right", "bottom") => corner(1, -1),
+            ("bottom", "left") | ("left", "bottom") => corner(-1, -1),
+            _ => None,
+        },
+        _ if ["deg", "grad", "rad", "turn"]
+            .iter()
+            .any(|u| lower.ends_with(u)) =>
+        {
+            hue_degrees(&lower).map(Angle)
+        }
+        _ => None,
+    }
+}
+
+/// One gradient component as colour stops: `<color> [ <position> ]{1,2}`, so
+/// `red 10% 20%` is two stops. Each is (colour, it was `currentColor`, position).
+fn parse_gradient_stops(part: &str, current: Color) -> Option<Vec<(Color, bool, Option<Length>)>> {
+    let mut words = crate::parser::split_components(part).into_iter();
+    let color_word = words.next()?;
+    let was_current = color_word.eq_ignore_ascii_case("currentcolor");
+    let color = if was_current {
+        current
+    } else {
+        parse_color(color_word)?
+    };
+    let mut positions: Vec<Length> = Vec::new();
+    for word in words {
+        if positions.len() == 2 {
+            return None;
+        }
+        positions.push(crate::parser::parse_length(word)?);
+    }
+    let stop = |position| (color, was_current, position);
+    Some(if positions.is_empty() {
+        vec![stop(None)]
+    } else {
+        positions.into_iter().map(|p| stop(Some(p))).collect()
+    })
+}
+
+/// Split `text` on `sep` wherever brackets and quotes are closed: the comma
+/// of `a:not(.x, .y), b` and of `rgb(1, 2, 3), red` is not a separator.
+pub(crate) fn split_top_level(text: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            _ if c == sep && depth == 0 => {
+                parts.push(&text[start..i]);
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[start..]);
+    parts
 }

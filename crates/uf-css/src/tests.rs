@@ -1,7 +1,7 @@
 //! CSS engine tests.
 
 use crate::*;
-use uf_dom::{append_child, Node, NodeKind, NodeRef};
+use uf_dom::{append_child, append_text, Node, NodeKind, NodeRef};
 
 fn zero() -> Length {
     Length(0.0, LengthUnit::Px)
@@ -477,8 +477,23 @@ fn parse_sides_rejects_unparsable_components() {
         Value::Number(0.0)
     );
     // so the declaration is ignored instead of half-applied
-    let s = cascade_for("p", None, &[], "p { margin: 10px calc(1px + 2px); }", None);
+    let s = cascade_for("p", None, &[], "p { margin: 10px foo; }", None);
     assert_eq!(s.margin.top, Some(Length(1.0, LengthUnit::Em))); // UA margin survives
+                                                                 // a `calc()` that does not parse is such a component, too
+    assert!(crate::parser::parse_sides("10px calc(1px + red)").is_none());
+    let s = cascade_for("p", None, &[], "p { margin: 10px calc(1px + red); }", None);
+    assert_eq!(s.margin.top, Some(Length(1.0, LengthUnit::Em))); // UA margin survives
+                                                                 // while one that does is a length: the value is whole, not one component shorter
+    let s = cascade_for("div", None, &[], "", Some("margin: 10px calc(1px + 2px)"));
+    assert_eq!(
+        s.margin,
+        Sides {
+            top: Some(Length(10.0, LengthUnit::Px)),
+            right: Some(Length(3.0, LengthUnit::Px)),
+            bottom: Some(Length(10.0, LengthUnit::Px)),
+            left: Some(Length(3.0, LengthUnit::Px)),
+        }
+    );
 }
 
 #[test]
@@ -764,9 +779,34 @@ fn font_shorthand_resets_and_rejects() {
     assert_eq!(s.font_weight, 400);
 
     // unsupported or invalid forms are ignored, never half-applied
-    let s = cascade_for("p", None, &[], "p { color: red; font-size: 18px; }", Some("font: inherit; font: caption; font: 14px; font: bold 14px 700px serif; font: bold bold 14px serif"));
+    let s = cascade_for(
+        "p",
+        None,
+        &[],
+        "p { color: red; font-size: 18px; }",
+        Some("font: caption; font: 14px; font: bold 14px 700px serif; font: bold bold 14px serif"),
+    );
     assert_eq!(s.font_size, 18.0);
     assert_eq!(s.color, Color::rgb(255, 0, 0));
+
+    // `font: inherit` is a supported form: it takes the parent's whole font.
+    // On the root that is the initial font
+    let s = cascade_for(
+        "p",
+        None,
+        &[],
+        "p { color: red; font-size: 18px; }",
+        Some("font: inherit"),
+    );
+    assert_eq!(s.font_size, 16.0);
+    assert_eq!(s.color, Color::rgb(255, 0, 0));
+    // ... and below a styled parent, every part of it
+    let s = cascade_child("font: italic bold 20px/2 serif", "span", "font: inherit");
+    assert_eq!(s.font_size, 20.0);
+    assert_eq!(s.font_weight, 700);
+    assert_eq!(s.font_style, FontStyle::Italic);
+    assert_eq!(s.line_height, LineHeight::Number(2.0));
+    assert_eq!(s.font_family, FamilyKind::Serif);
 }
 
 #[test]
@@ -997,6 +1037,1327 @@ fn invalid_values_leave_earlier_declarations_alone() {
     assert_eq!(s.border_width, Sides::uniform(2.0));
 }
 
+// ---------------------------------------- custom properties and var()
+
+/// An element with `attrs`.
+fn el(tag: &str, attrs: &[(&str, &str)]) -> NodeRef {
+    let n = Node::element(tag);
+    if let NodeKind::Element(e) = &mut n.borrow_mut().kind {
+        for (k, v) in attrs {
+            e.set_attr(k, v);
+        }
+    }
+    n
+}
+
+/// `node`'s computed `color` under one author sheet.
+fn color_with(node: &NodeRef, css: &str) -> Color {
+    let sheet = Stylesheet::parse(css);
+    compute_styles(node, ua_stylesheet(), &[&sheet], None, 800.0).color
+}
+
+#[test]
+fn custom_properties_cascade_and_substitute() {
+    // names keep their case; the value is whatever text was written
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        ":root { --Brand-Color: 1px  solid  red; } div { border: var(--Brand-Color); }",
+        None,
+    );
+    assert_eq!(s.border_width, Sides::uniform(1.0));
+    assert_eq!(s.border_style, Sides::uniform(BorderStyle::Solid));
+    assert_eq!(s.border_color, Color::rgb(255, 0, 0));
+    // ... so the other spelling is another variable: the fallback is used
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        ":root { --brand: red; } div { color: var(--Brand, blue); }",
+        None,
+    );
+    assert_eq!(s.color, Color::rgb(0, 0, 255));
+}
+
+#[test]
+fn custom_properties_follow_the_cascade() {
+    // later beats earlier at equal specificity, a class beats a tag, and
+    // !important beats both
+    let css = "div { --c: red; } div { --c: blue; } .x { --c: green; } \
+               div { --d: red !important; } .x { --d: blue; }";
+    let s = cascade_for("div", None, &["x"], css, None);
+    assert_eq!(s.custom_prop("--c"), Some("green"));
+    assert_eq!(s.custom_prop("--d"), Some("red"));
+    // the inline style is the last word
+    let s = cascade_for("div", None, &[], "div { --c: green; }", Some("--c: black"));
+    assert_eq!(s.custom_prop("--c"), Some("black"));
+}
+
+#[test]
+fn custom_properties_are_inherited() {
+    let s = cascade_child(
+        "--c: green; --pad: 4px 8px",
+        "span",
+        "color: var(--c); padding: var(--pad)",
+    );
+    assert_eq!(s.color, Color::rgb(0, 128, 0));
+    assert_eq!(
+        s.padding,
+        Sides {
+            top: Length(4.0, LengthUnit::Px),
+            right: Length(8.0, LengthUnit::Px),
+            bottom: Length(4.0, LengthUnit::Px),
+            left: Length(8.0, LengthUnit::Px),
+        }
+    );
+    assert_eq!(s.custom_prop("--c"), Some("green"));
+    // an element's own declaration covers what it inherits
+    let s = cascade_child("--c: green", "span", "--c: red; color: var(--c)");
+    assert_eq!(s.color, Color::rgb(255, 0, 0));
+    // a variable may be defined after the property that reads it
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "div { color: var(--c); } div { --c: teal; }",
+        None,
+    );
+    assert_eq!(s.color, Color::rgb(0, 128, 128));
+    // a variable's value may be another var()
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "div { --a: var(--b); --b: navy; color: var(--a); }",
+        None,
+    );
+    assert_eq!(s.color, Color::rgb(0, 0, 128));
+    // `initial` makes an inherited variable undefined again
+    let s = cascade_child("--x: red", "span", "--x: initial; color: var(--x, blue)");
+    assert_eq!(s.color, Color::rgb(0, 0, 255));
+}
+
+#[test]
+fn var_fallbacks_and_invalid_values() {
+    let s = cascade_for("p", None, &[], "", Some("color: var(--nope, orange)"));
+    assert_eq!(s.color, Color::rgb(255, 165, 0));
+    // a fallback may hold several values, commas among them, and nest var()
+    let s = cascade_for(
+        "p",
+        None,
+        &[],
+        "",
+        Some("--a: 2px; border: var(--nope, 1px var(--also-nope, dashed) var(--nope, rgb(0, 128, 0)))"),
+    );
+    assert_eq!(s.border_style, Sides::uniform(BorderStyle::Dashed));
+    assert_eq!(s.border_color, Color::rgb(0, 128, 0));
+    let s = cascade_for(
+        "p",
+        None,
+        &[],
+        "",
+        Some("margin: var(--nope, 1px 2px 3px 4px)"),
+    );
+    assert_eq!(s.margin.top, Some(Length(1.0, LengthUnit::Px)));
+    assert_eq!(s.margin.left, Some(Length(4.0, LengthUnit::Px)));
+    // an undefined variable without a fallback makes the declaration invalid:
+    // it is ignored, and what came before stands
+    let s = cascade_for(
+        "p",
+        None,
+        &[],
+        "p { color: red; color: var(--nope); }",
+        None,
+    );
+    assert_eq!(s.color, Color::rgb(255, 0, 0));
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "div { width: 50px; width: var(--nope); }",
+        None,
+    );
+    assert_eq!(s.width, Some(Length(50.0, LengthUnit::Px)));
+    // so does a value that is not valid once substituted
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "div { --w: banana; width: 50px; width: var(--w); }",
+        None,
+    );
+    assert_eq!(s.width, Some(Length(50.0, LengthUnit::Px)));
+    // two variables that refer to each other never resolve: the declaration
+    // is dropped instead of looping
+    let s = cascade_for(
+        "p",
+        None,
+        &[],
+        "p { --a: var(--b); --b: var(--a); color: var(--a); }",
+        None,
+    );
+    assert_eq!(s.color, Color::BLACK);
+}
+
+// ----------------------------------------------------------------- calc()
+
+#[test]
+fn calc_parses_to_a_sum_of_terms() {
+    let sum = |text: &str| match parse_value(text) {
+        Some(Value::Calc(c)) => Some(c),
+        _ => None,
+    };
+    assert_eq!(
+        sum("calc(100% - 20px)"),
+        Some(CalcLength {
+            percent: 100.0,
+            px: -20.0,
+            ..CalcLength::ZERO
+        })
+    );
+    // nested parentheses, and products bind tighter than sums
+    assert_eq!(
+        sum("calc((1px + 2px) * 3)"),
+        Some(CalcLength {
+            px: 9.0,
+            ..CalcLength::ZERO
+        })
+    );
+    assert_eq!(
+        sum("calc(1px + 2px * 3)"),
+        Some(CalcLength {
+            px: 7.0,
+            ..CalcLength::ZERO
+        })
+    );
+    assert_eq!(
+        sum("calc(10px / 4)"),
+        Some(CalcLength {
+            px: 2.5,
+            ..CalcLength::ZERO
+        })
+    );
+    assert_eq!(
+        sum("calc(2 * (50% - 1em))"),
+        Some(CalcLength {
+            percent: 100.0,
+            em: -2.0,
+            ..CalcLength::ZERO
+        })
+    );
+    // a `-` before a number signs it, between two operands it subtracts
+    assert_eq!(
+        sum("calc(5px - -3px)"),
+        Some(CalcLength {
+            px: 8.0,
+            ..CalcLength::ZERO
+        })
+    );
+    assert_eq!(
+        sum("calc(2*-3px)"),
+        Some(CalcLength {
+            px: -6.0,
+            ..CalcLength::ZERO
+        })
+    );
+    // units convert as `parse_length` does: 2ex is 1em
+    assert_eq!(
+        sum("calc( -2ex + 1em )"),
+        Some(CalcLength {
+            em: 0.0,
+            ..CalcLength::ZERO
+        })
+    );
+    // a number is not a length, and neither is a malformed expression
+    for bad in [
+        "calc(5)",
+        "calc(1px + red)",
+        "calc(1px + 2)",
+        "calc(1px * 2px)",
+        "calc(1px / 0)",
+        "calc(1px + 2px",
+        "calc(1px-2px)",
+        "calc(1px +2px)",
+        "calc()",
+    ] {
+        assert!(sum(bad).is_none(), "{bad}");
+    }
+    // and these are not calc at all
+    assert_eq!(
+        parse_value("calc"),
+        Some(Value::Keyword("calc".to_string()))
+    );
+    assert_eq!(
+        parse_value("var(--x, 1px)"),
+        Some(Value::Raw("var(--x, 1px)".to_string()))
+    );
+}
+
+#[test]
+fn calc_lengths_resolve_at_used_value_time() {
+    let c = CalcLength {
+        px: 10.0,
+        percent: 50.0,
+        em: 1.0,
+        rem: 2.0,
+        vw: 10.0,
+        vh: 20.0,
+    };
+    let ctx = ResolveCtx {
+        parent_font: 20.0,
+        root_font: 10.0,
+        container_width: 200.0,
+        viewport: (800.0, 600.0),
+    };
+    // 10 + 50% of 200 + 1em + 2rem + 10vw + 20vh
+    assert_eq!(
+        c.resolve_in(&ctx),
+        10.0 + 100.0 + 20.0 + 20.0 + 80.0 + 120.0
+    );
+    // for a height the percentage is of the containing height, which has to
+    // be known
+    assert_eq!(
+        c.resolve_height_in(&ctx, Some(100.0)),
+        Some(10.0 + 50.0 + 20.0 + 20.0 + 80.0 + 120.0)
+    );
+    assert_eq!(c.resolve_height_in(&ctx, None), None);
+    // a sum without a percentage does not need it
+    let plain = CalcLength { percent: 0.0, ..c };
+    assert_eq!(
+        plain.resolve_height_in(&ctx, None),
+        Some(plain.resolve_in(&ctx))
+    );
+    // a plain length is the one-term case
+    let em = CalcLength::from(Length(3.0, LengthUnit::Em));
+    assert_eq!(em.single_term(), Some(Length(3.0, LengthUnit::Em)));
+    assert_eq!(c.single_term(), None);
+    assert!(CalcLength::from(zero()).is_zero());
+}
+
+#[test]
+fn calc_in_sizing_properties() {
+    // several terms: kept as a sum, since a percentage waits for the
+    // containing block
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("width: calc(100% - 40px); height: calc(50% + 1em); max-width: calc(10rem + 2vw); min-height: calc(5vh - 2px)"),
+    );
+    assert_eq!(s.width, None);
+    assert_eq!(
+        s.used_width(),
+        Some(CalcLength {
+            percent: 100.0,
+            px: -40.0,
+            ..CalcLength::ZERO
+        })
+    );
+    assert_eq!(
+        s.used_height(),
+        Some(CalcLength {
+            percent: 50.0,
+            em: 1.0,
+            ..CalcLength::ZERO
+        })
+    );
+    assert_eq!(
+        s.used_max_width(),
+        Some(CalcLength {
+            rem: 10.0,
+            vw: 2.0,
+            ..CalcLength::ZERO
+        })
+    );
+    assert_eq!(
+        s.used_min_height(),
+        Some(CalcLength {
+            vh: 5.0,
+            px: -2.0,
+            ..CalcLength::ZERO
+        })
+    );
+    // one term: it is that length
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("width: calc(2px * 3); height: calc(50% / 2)"),
+    );
+    assert_eq!(s.width, Some(Length(6.0, LengthUnit::Px)));
+    assert_eq!(s.height, Some(Length(25.0, LengthUnit::Percent)));
+    assert_eq!(s.calc.width, None);
+    // margins, paddings and offsets, per side
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("margin: 0 calc(1em + 4px); padding-left: calc(2rem + 1px); top: calc(50% - 10px)"),
+    );
+    let frame = CalcLength {
+        em: 1.0,
+        px: 4.0,
+        ..CalcLength::ZERO
+    };
+    assert_eq!(
+        s.used_margin(),
+        Sides {
+            top: Some(CalcLength::from(zero())),
+            right: Some(frame),
+            bottom: Some(CalcLength::from(zero())),
+            left: Some(frame),
+        }
+    );
+    // the plain side of a calc() margin is a length, not `auto`
+    assert_eq!(s.margin.right, Some(zero()));
+    assert_eq!(s.padding.left, zero());
+    assert_eq!(
+        s.used_padding().left,
+        CalcLength {
+            rem: 2.0,
+            px: 1.0,
+            ..CalcLength::ZERO
+        }
+    );
+    assert_eq!(
+        s.used_offsets().top,
+        Some(CalcLength {
+            percent: 50.0,
+            px: -10.0,
+            ..CalcLength::ZERO
+        })
+    );
+    // a later plain value replaces a calc(), and the other way round
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("margin-left: calc(1em + 4px); margin-left: 10px; width: 10px; width: calc(1px + 2%)"),
+    );
+    assert_eq!(
+        s.used_margin().left,
+        Some(CalcLength::from(Length(10.0, LengthUnit::Px)))
+    );
+    assert_eq!(s.calc.margin.left, None);
+    assert_eq!(
+        s.used_width(),
+        Some(CalcLength {
+            px: 1.0,
+            percent: 2.0,
+            ..CalcLength::ZERO
+        })
+    );
+    // auto margins still center a calc() width
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("width: calc(50% - 20px); margin: 0 auto"),
+    );
+    assert!(s.margins_auto_center());
+}
+
+#[test]
+fn calc_in_other_properties_needs_a_single_term() {
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "div { display: flex; }",
+        Some("gap: calc(4px * 2); border: calc(1px + 2px) solid red; top: calc(0.5rem * 2); margin-top: calc(1em + 2px)"),
+    );
+    assert_eq!(s.gap, Some(Length(8.0, LengthUnit::Px)));
+    assert_eq!(s.border_width, Sides::uniform(3.0));
+    assert_eq!(s.offsets.top, Some(Length(1.0, LengthUnit::Rem)));
+    // the margin keeps its sum: there is a containing block for it in layout
+    assert_eq!(
+        s.used_margin().top,
+        Some(CalcLength {
+            em: 1.0,
+            px: 2.0,
+            ..CalcLength::ZERO
+        })
+    );
+    // a sum of terms is not accepted where nothing can resolve the percentage
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "div { display: flex; gap: 4px; border-radius: 6px; line-height: 1.5; }",
+        Some("gap: calc(1em + 2px); border-radius: calc(50% - 5px); line-height: calc(1em + 2px)"),
+    );
+    assert_eq!(s.gap, Some(Length(4.0, LengthUnit::Px)));
+    assert_eq!(s.border_radius, Some(Length(6.0, LengthUnit::Px)));
+    assert_eq!(s.line_height, LineHeight::Number(1.5));
+    // one term is
+    let s = cascade_for("div", None, &[], "", Some("line-height: calc(1px + 1px)"));
+    assert_eq!(
+        s.line_height,
+        LineHeight::Length(Length(2.0, LengthUnit::Px))
+    );
+    // font-size resolves a calc() at once: a percentage is of the parent's font
+    assert_eq!(
+        cascade_child("font-size: 20px", "span", "font-size: calc(1em + 4px)").font_size,
+        24.0
+    );
+    let s = cascade_child("font-size: 20px", "span", "font-size: calc(120% - 8px)");
+    assert!((s.font_size - 16.0).abs() < 1e-4);
+}
+
+// ------------------------------------------- CSS-wide keywords, currentColor
+
+#[test]
+fn inherit_takes_the_parents_value() {
+    // properties that are not inherited by default
+    let s = cascade_child("margin-top: 7px", "p", "margin-top: inherit");
+    assert_eq!(s.margin.top, Some(Length(7.0, LengthUnit::Px))); // not the UA sheet's 1em
+    let s = cascade_child("display: flex", "span", "display: inherit");
+    assert_eq!(s.display, Display::Flex);
+    let s = cascade_child(
+        "width: 120px; opacity: 0.5",
+        "p",
+        "width: inherit; opacity: inherit",
+    );
+    assert_eq!(s.width, Some(Length(120.0, LengthUnit::Px)));
+    assert_eq!(s.opacity, 0.5);
+    let s = cascade_child("border: 3px dotted red", "p", "border: inherit");
+    assert_eq!(s.border_width, Sides::uniform(3.0));
+    assert_eq!(s.border_style, Sides::uniform(BorderStyle::Dotted));
+    assert_eq!(s.border_color, Color::rgb(255, 0, 0));
+    let s = cascade_child(
+        "box-sizing: border-box; overflow: hidden; z-index: 4",
+        "p",
+        "box-sizing: inherit; overflow: inherit; z-index: inherit",
+    );
+    assert_eq!(s.box_sizing, BoxSizing::BorderBox);
+    assert_eq!(s.overflow_x, Overflow::Hidden);
+    assert_eq!(s.z_index, ZIndex::Integer(4));
+    // ... and those that are, explicitly
+    let s = cascade_child("color: red", "p", "color: inherit");
+    assert_eq!(s.color, Color::rgb(255, 0, 0));
+    // a calc() value is inherited as such
+    let s = cascade_child("width: calc(50% - 10px)", "p", "width: inherit");
+    assert_eq!(
+        s.used_width(),
+        Some(CalcLength {
+            percent: 50.0,
+            px: -10.0,
+            ..CalcLength::ZERO
+        })
+    );
+}
+
+#[test]
+fn initial_resets_and_unset_follows_inheritance() {
+    let css = "div { color: red; margin-top: 5px; visibility: hidden; line-height: 2; }";
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        css,
+        Some("color: initial; margin-top: initial; visibility: initial"),
+    );
+    assert_eq!(s.color, Color::BLACK);
+    assert_eq!(s.margin.top, Some(zero()));
+    assert_eq!(s.visibility, Visibility::Visible);
+    // on the root, `inherit` has nothing to take: the initial value
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        css,
+        Some("color: inherit; line-height: inherit"),
+    );
+    assert_eq!(s.color, Color::BLACK);
+    assert_eq!(s.line_height, LineHeight::Normal);
+    // a shorthand resets every part it stands for
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "div { border: 2px solid red; font-size: 20px; }",
+        Some("border: initial; font: initial"),
+    );
+    assert!(!s.border_visible());
+    assert_eq!(s.font_size, 16.0);
+    assert_eq!(s.line_height, LineHeight::Normal);
+    // `unset` inherits what inherits ...
+    let s = cascade_child(
+        "color: red; visibility: hidden",
+        "p",
+        "color: unset; visibility: unset",
+    );
+    assert_eq!(s.color, Color::rgb(255, 0, 0));
+    assert_eq!(s.visibility, Visibility::Hidden);
+    // ... and resets the rest, whatever came before it in the cascade
+    let s = cascade_child("margin-top: 9px", "p", "margin-top: unset; width: unset");
+    assert_eq!(s.margin.top, Some(zero()));
+    assert_eq!(s.width, None);
+}
+
+#[test]
+fn current_color_is_the_elements_own_color() {
+    // `color: currentColor` is the inherited colour
+    assert_eq!(
+        cascade_child("color: red", "p", "color: currentColor").color,
+        Color::rgb(255, 0, 0)
+    );
+    // whichever order the two are declared in
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some(
+            "border: 2px solid currentColor; background-color: currentColor; color: rgb(0, 128, 0)",
+        ),
+    );
+    assert_eq!(s.border_color, Color::rgb(0, 128, 0));
+    assert_eq!(s.background_color, Color::rgb(0, 128, 0));
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "div { color: blue; border-color: currentcolor; }",
+        None,
+    );
+    assert_eq!(s.border_color, Color::rgb(0, 0, 255));
+    // a border colour nobody declared is currentColor, its initial value
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "div { color: rgb(0, 128, 0); border: 1px solid; }",
+        None,
+    );
+    assert_eq!(s.border_color, Color::rgb(0, 128, 0));
+    // ... and so is a gradient stop that says so, even below a later `color`
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "div { background-image: linear-gradient(currentColor, blue); color: red; }",
+        None,
+    );
+    assert_eq!(
+        s.background_gradient.unwrap().stops[0].color,
+        Color::rgb(255, 0, 0)
+    );
+}
+
+// ------------------------------------------------------------- new longhands
+
+#[test]
+fn box_model_longhands_compute() {
+    let d = ComputedStyle::default();
+    assert_eq!(d.box_sizing, BoxSizing::ContentBox);
+    assert_eq!(d.visibility, Visibility::Visible);
+    assert_eq!(
+        (d.overflow_x, d.overflow_y),
+        (Overflow::Visible, Overflow::Visible)
+    );
+    assert_eq!(d.z_index, ZIndex::Auto);
+    assert_eq!(d.vertical_align, VerticalAlign::Baseline);
+    assert!(!d.line_through);
+    assert_eq!(d.text_overflow, TextOverflow::Clip);
+    assert_eq!((d.min_height, d.max_height), (None, None));
+
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("box-sizing: border-box; min-height: 10px; max-height: 50%; z-index: -3; text-overflow: ellipsis; vertical-align: sub"),
+    );
+    assert_eq!(s.box_sizing, BoxSizing::BorderBox);
+    assert_eq!(s.min_height, Some(Length(10.0, LengthUnit::Px)));
+    assert_eq!(s.max_height, Some(Length(50.0, LengthUnit::Percent)));
+    assert_eq!(s.z_index, ZIndex::Integer(-3));
+    assert_eq!(s.text_overflow, TextOverflow::Ellipsis);
+    assert_eq!(s.vertical_align, VerticalAlign::Sub);
+    // `max-height: none` is no limit
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("max-height: 50%; max-height: none"),
+    );
+    assert_eq!(s.max_height, None);
+    // vertical-align: a length, or a percentage left for the line height
+    let align = |v: &str| cascade_for("img", None, &[], "", Some(v)).vertical_align;
+    assert_eq!(
+        align("vertical-align: 3px"),
+        VerticalAlign::Length(Length(3.0, LengthUnit::Px))
+    );
+    assert_eq!(
+        align("vertical-align: 50%"),
+        VerticalAlign::Length(Length(50.0, LengthUnit::Percent))
+    );
+    assert_eq!(align("vertical-align: middle"), VerticalAlign::Middle);
+    assert_eq!(align("vertical-align: top"), VerticalAlign::Top);
+    assert_eq!(align("vertical-align: bottom"), VerticalAlign::Bottom);
+    assert_eq!(align("vertical-align: super"), VerticalAlign::Super);
+    assert_eq!(align("vertical-align: baseline"), VerticalAlign::Baseline);
+    // it is not inherited
+    assert_eq!(
+        cascade_child("vertical-align: super", "span", "").vertical_align,
+        VerticalAlign::Baseline
+    );
+    // a z-index is an integer
+    assert_eq!(
+        cascade_for("div", None, &[], "", Some("z-index: 2.6")).z_index,
+        ZIndex::Integer(3)
+    );
+    assert_eq!(
+        cascade_for("div", None, &[], "", Some("z-index: 10; z-index: auto")).z_index,
+        ZIndex::Auto
+    );
+    assert_eq!(
+        cascade_for("div", None, &[], "", Some("z-index: 10; z-index: 5")).z_index,
+        ZIndex::Integer(5)
+    );
+}
+
+#[test]
+fn overflow_axes_and_visibility_compute() {
+    let s = cascade_for("div", None, &[], "", Some("overflow: hidden"));
+    assert_eq!(
+        (s.overflow_x, s.overflow_y),
+        (Overflow::Hidden, Overflow::Hidden)
+    );
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("overflow: clip; overflow-y: scroll"),
+    );
+    assert_eq!(
+        (s.overflow_x, s.overflow_y),
+        (Overflow::Clip, Overflow::Scroll)
+    );
+    let s = cascade_for("div", None, &[], "", Some("overflow: auto"));
+    assert_eq!(
+        (s.overflow_x, s.overflow_y),
+        (Overflow::Auto, Overflow::Auto)
+    );
+    // one clipped axis makes a `visible` one `auto`: it cannot stay open
+    let s = cascade_for("div", None, &[], "", Some("overflow-x: hidden"));
+    assert_eq!(
+        (s.overflow_x, s.overflow_y),
+        (Overflow::Hidden, Overflow::Auto)
+    );
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("overflow-y: auto; overflow-x: visible"),
+    );
+    assert_eq!(
+        (s.overflow_x, s.overflow_y),
+        (Overflow::Auto, Overflow::Auto)
+    );
+    // `clip` cuts its own axis off only: the other may stay visible
+    let s = cascade_for("div", None, &[], "", Some("overflow-x: clip"));
+    assert_eq!(
+        (s.overflow_x, s.overflow_y),
+        (Overflow::Clip, Overflow::Visible)
+    );
+    // visibility is inherited, and a child may show itself again
+    assert_eq!(
+        cascade_child("visibility: hidden", "span", "").visibility,
+        Visibility::Hidden
+    );
+    assert_eq!(
+        cascade_child("visibility: hidden", "span", "visibility: visible").visibility,
+        Visibility::Visible
+    );
+    assert_eq!(
+        cascade_for("tr", None, &[], "", Some("visibility: collapse")).visibility,
+        Visibility::Collapse
+    );
+}
+
+#[test]
+fn text_decoration_lines_compute() {
+    let lines = |v: &str| {
+        let s = cascade_for("p", None, &[], "", Some(v));
+        (s.underline, s.line_through)
+    };
+    assert_eq!(lines("text-decoration: line-through"), (false, true));
+    assert_eq!(
+        lines("text-decoration: underline line-through"),
+        (true, true)
+    );
+    assert_eq!(
+        lines("text-decoration: underline dotted red"),
+        (true, false)
+    );
+    // `none` clears both
+    assert_eq!(
+        lines("text-decoration: underline line-through; text-decoration: none"),
+        (false, false)
+    );
+    assert_eq!(lines("text-decoration-line: line-through"), (false, true));
+    // the longhand resets the line it does not name
+    assert_eq!(
+        lines("text-decoration: underline line-through; text-decoration-line: underline"),
+        (true, false)
+    );
+    // the UA sheet: links are underlined, <s> struck through
+    assert_eq!(
+        (
+            cascade_for("a", None, &[], "", None).underline,
+            cascade_for("a", None, &[], "", None).line_through
+        ),
+        (true, false)
+    );
+    for tag in ["s", "strike", "del"] {
+        let s = cascade_for(tag, None, &[], "", None);
+        assert!(s.line_through && !s.underline, "<{tag}>");
+    }
+    assert!(cascade_for("ins", None, &[], "", None).underline);
+    // and an author rule turns the link's underline off
+    assert_eq!(
+        (
+            cascade_for("a", None, &[], "a { text-decoration: none; }", None).underline,
+            cascade_for("a", None, &[], "a { text-decoration: none; }", None).line_through
+        ),
+        (false, false)
+    );
+}
+
+#[test]
+fn white_space_variants_compute() {
+    let ws = |v: &str| cascade_for("p", None, &[], "", Some(v)).white_space;
+    assert_eq!(ws("white-space: normal"), WhiteSpace::Normal);
+    assert_eq!(ws("white-space: pre"), WhiteSpace::Pre);
+    assert_eq!(ws("white-space: nowrap"), WhiteSpace::NoWrap);
+    assert_eq!(ws("white-space: pre-wrap"), WhiteSpace::PreWrap);
+    assert_eq!(ws("white-space: pre-line"), WhiteSpace::PreLine);
+    assert_eq!(ws("white-space: banana"), WhiteSpace::Normal);
+    // inherited
+    assert_eq!(
+        cascade_child("white-space: nowrap", "span", "").white_space,
+        WhiteSpace::NoWrap
+    );
+    // what each one means to layout
+    assert!(WhiteSpace::Normal.wraps());
+    assert!(!WhiteSpace::NoWrap.wraps() && !WhiteSpace::NoWrap.preserves_newlines());
+    assert!(!WhiteSpace::Pre.wraps() && WhiteSpace::Pre.preserves_spaces());
+    assert!(
+        WhiteSpace::PreWrap.wraps()
+            && WhiteSpace::PreWrap.preserves_spaces()
+            && WhiteSpace::PreWrap.preserves_newlines()
+    );
+    assert!(
+        WhiteSpace::PreLine.wraps()
+            && !WhiteSpace::PreLine.preserves_spaces()
+            && WhiteSpace::PreLine.preserves_newlines()
+    );
+    // <pre> keeps its newlines from the UA sheet
+    assert_eq!(
+        cascade_for("pre", None, &[], "", None).white_space,
+        WhiteSpace::Pre
+    );
+}
+
+#[test]
+fn ua_sheet_sup_sub_mark_and_th() {
+    let sup = cascade_for("sup", None, &[], "", None);
+    assert_eq!(sup.vertical_align, VerticalAlign::Super);
+    assert!((sup.font_size - 12.8).abs() < 1e-4); // `smaller` than 16px
+    assert_eq!(
+        cascade_for("sub", None, &[], "", None).vertical_align,
+        VerticalAlign::Sub
+    );
+    let mark = cascade_for("mark", None, &[], "", None);
+    assert_eq!(mark.background_color, Color::rgb(255, 255, 0));
+    assert_eq!(mark.color, Color::BLACK);
+    let th = cascade_for("th", None, &[], "", None);
+    assert_eq!(th.text_align, TextAlign::Center);
+    assert_eq!(th.font_weight, 700);
+    assert_eq!(
+        cascade_for("td", None, &[], "", None).text_align,
+        TextAlign::Left
+    );
+    // form controls keep the display they had
+    for tag in ["input", "button", "select", "textarea"] {
+        assert_eq!(
+            cascade_for(tag, None, &[], "", None).display,
+            Display::Block,
+            "{tag}"
+        );
+    }
+}
+
+// -------------------------------------------------------------- gradients
+
+#[test]
+fn linear_gradients_parse() {
+    let gradient = |v: &str| cascade_for("div", None, &[], "", Some(v)).background_gradient;
+    let g = gradient("background-image: linear-gradient(red, blue)").unwrap();
+    assert_eq!(g.direction, GradientDirection::Angle(180.0)); // `to bottom`
+    assert_eq!(g.stops.len(), 2);
+    assert_eq!(
+        g.stops[0],
+        GradientStop {
+            color: Color::rgb(255, 0, 0),
+            position: None,
+        }
+    );
+    assert_eq!(g.stops[1].color, Color::rgb(0, 0, 255));
+    // the direction: a side, a corner, or an angle
+    let direction = |v: &str| gradient(v).unwrap().direction;
+    assert_eq!(
+        direction("background-image: linear-gradient(to right, red, blue)"),
+        GradientDirection::Angle(90.0)
+    );
+    assert_eq!(
+        direction("background-image: linear-gradient(to top left, red, blue)"),
+        GradientDirection::Corner { x: -1, y: 1 }
+    );
+    assert_eq!(
+        direction("background-image: linear-gradient(45deg, red, blue)"),
+        GradientDirection::Angle(45.0)
+    );
+    // stops with positions; two positions make two stops
+    let g =
+        gradient("background-image: linear-gradient(red 10%, rgb(0, 128, 0) 50px, blue 20% 30%)")
+            .unwrap();
+    assert_eq!(g.stops.len(), 4);
+    assert_eq!(g.stops[0].position, Some(Length(10.0, LengthUnit::Percent)));
+    assert_eq!(g.stops[1].position, Some(Length(50.0, LengthUnit::Px)));
+    assert_eq!(g.stops[2].position, Some(Length(20.0, LengthUnit::Percent)));
+    assert_eq!(g.stops[3].position, Some(Length(30.0, LengthUnit::Percent)));
+    assert_eq!(g.stops[2].color, Color::rgb(0, 0, 255));
+    // a corner follows the box: the diagonal of a square, flatter in a wide one
+    let corner = GradientDirection::Corner { x: 1, y: 1 };
+    assert!((corner.degrees(100.0, 100.0) - 45.0).abs() < 1e-3);
+    assert!(corner.degrees(200.0, 100.0) > 45.0);
+    // what is not a gradient
+    assert!(gradient("background-image: linear-gradient(red)").is_none());
+    assert!(gradient("background-image: linear-gradient(red, banana)").is_none());
+    assert!(gradient("background-image: radial-gradient(red, blue)").is_none());
+    assert!(gradient("background-image: url(a.png)").is_none());
+}
+
+#[test]
+fn background_shorthand_combines_colour_and_gradient() {
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("background: linear-gradient(to right, red, blue)"),
+    );
+    assert_eq!(
+        s.background_gradient.unwrap().direction,
+        GradientDirection::Angle(90.0)
+    );
+    assert_eq!(s.background_color, Color::TRANSPARENT); // reset, as the shorthand does
+                                                        // colour and gradient, either order, among parts this engine skips
+    let css = "background: rgb(0, 128, 0) linear-gradient(red, blue) no-repeat";
+    let s = cascade_for("div", None, &[], "", Some(css));
+    assert_eq!(s.background_color, Color::rgb(0, 128, 0));
+    assert!(s.background_gradient.is_some());
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("background: linear-gradient(red, blue) rgb(0, 128, 0)"),
+    );
+    assert_eq!(s.background_color, Color::rgb(0, 128, 0));
+    assert!(s.background_gradient.is_some());
+    // the parts a `background` leaves out are reset
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("background-color: red; background: linear-gradient(red, blue)"),
+    );
+    assert_eq!(s.background_color, Color::TRANSPARENT);
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("background: linear-gradient(red, blue); background: red"),
+    );
+    assert!(s.background_gradient.is_none());
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("background: red; background: none"),
+    );
+    assert_eq!(s.background_color, Color::TRANSPARENT);
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("background-image: linear-gradient(red, blue); background-image: none"),
+    );
+    assert!(s.background_gradient.is_none());
+    // an image and a colour
+    let s = cascade_for("div", None, &[], "", Some("background: red url(a.png)"));
+    assert_eq!(s.background_image.as_deref(), Some("a.png"));
+    assert_eq!(s.background_color, Color::rgb(255, 0, 0));
+    // a gradient may come from a variable
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        ":root { --bg: linear-gradient(red, blue); } div { background-image: var(--bg); }",
+        None,
+    );
+    assert!(s.background_gradient.is_some());
+}
+
+// --------------------------------------------------------------- selectors
+
+/// `html > body` with `children` in the body: (html, body, document).
+fn tree(children: &[NodeRef]) -> (NodeRef, NodeRef, NodeRef) {
+    let doc = Node::new(NodeKind::Document);
+    let html = el("html", &[("lang", "en-US")]);
+    let body = el("body", &[("class", "page")]);
+    append_child(&doc, html.clone());
+    append_child(&html, body.clone());
+    for c in children {
+        append_child(&body, c.clone());
+    }
+    (html, body, doc)
+}
+
+/// <ul> of four items — the second holds a link, the third has a class — as
+/// (ul, items, link).
+fn item_list() -> (NodeRef, Vec<NodeRef>, NodeRef) {
+    let link = el("a", &[("href", "https://e.test/")]);
+    let items = vec![
+        el("li", &[("class", "first"), ("data-x", "abc")]),
+        el("li", &[("data-x", "ABC")]),
+        el("li", &[("class", "x"), ("data-x", "q en-US")]),
+        Node::element("li"),
+    ];
+    let ul = Node::element("ul");
+    append_child(&items[1], link.clone());
+    for item in &items {
+        append_child(&ul, item.clone());
+    }
+    (ul, items, link)
+}
+
+#[test]
+fn structural_selectors_match_in_the_cascade() {
+    let (ul, items, link) = item_list();
+    let blank = Node::element("p");
+    append_text(&blank, "   ");
+    let (html, body, _) = tree(&[ul, Node::element("div"), blank.clone()]);
+    let red = Color::rgb(255, 0, 0);
+    let matches = |node: &NodeRef, css: &str| color_with(node, css) == red;
+
+    // where an element sits among its siblings
+    assert!(matches(&items[0], "li:first-child { color: red; }"));
+    assert!(!matches(&items[1], "li:first-child { color: red; }"));
+    assert!(matches(&items[3], "li:last-child { color: red; }"));
+    assert!(!matches(&items[2], "li:last-child { color: red; }"));
+    assert!(!matches(&items[0], "li:only-child { color: red; }"));
+    assert!(matches(&items[1], "li:nth-child(2) { color: red; }"));
+    assert!(!matches(&items[2], "li:nth-child(2) { color: red; }"));
+    for (i, item) in items.iter().enumerate() {
+        assert_eq!(
+            matches(item, "li:nth-child(odd) { color: red; }"),
+            i % 2 == 0,
+            "{i}"
+        );
+        assert_eq!(
+            matches(item, "li:nth-child(2n + 2) { color: red; }"),
+            i % 2 == 1,
+            "{i}"
+        );
+        assert_eq!(
+            matches(item, "li:nth-child(-n + 3) { color: red; }"),
+            i < 3,
+            "{i}"
+        );
+        assert_eq!(
+            matches(item, "li:nth-child(n + 3) { color: red; }"),
+            i >= 2,
+            "{i}"
+        );
+    }
+    assert!(matches(&items[2], "li:nth-last-child(2) { color: red; }"));
+    assert!(!matches(&items[3], "li:nth-last-child(2) { color: red; }"));
+    assert!(matches(&items[3], "li:nth-last-child(1) { color: red; }"));
+    // of-type counts same-tag siblings only: the <a> inside the second item
+    // is a first child, but no `li`
+    assert!(matches(&items[1], "li:nth-of-type(2) { color: red; }"));
+    assert!(!matches(&link, "li:nth-of-type(2) { color: red; }"));
+    assert!(matches(&items[0], "li:first-of-type { color: red; }"));
+    assert!(matches(&items[3], "li:last-of-type { color: red; }"));
+    assert!(!matches(&items[0], "li:only-of-type { color: red; }"));
+    assert!(matches(&link, "a:first-of-type { color: red; }"));
+    assert!(matches(&link, "a:nth-child(1) { color: red; }"));
+    assert!(matches(&link, "a:only-child { color: red; }"));
+    assert!(matches(&link, "a:only-of-type { color: red; }"));
+    // :root, and :empty (whitespace does not count)
+    assert!(matches(&html, ":root { color: red; }"));
+    assert!(!matches(&body, ":root { color: red; }"));
+    assert!(matches(&body, "html:root > body { color: red; }"));
+    assert!(matches(&items[3], "li:empty { color: red; }"));
+    assert!(!matches(&items[1], "li:empty { color: red; }"));
+    assert!(matches(&blank, "p:empty { color: red; }"));
+    // :not, with a list and with a structural selector inside
+    assert!(matches(&items[0], "li:not(.x) { color: red; }"));
+    assert!(!matches(&items[2], "li:not(.x) { color: red; }"));
+    assert!(matches(&items[1], "li:not(:first-child) { color: red; }"));
+    assert!(!matches(&items[0], "li:not(:first-child) { color: red; }"));
+    assert!(matches(&link, "a:not(li, p) { color: red; }"));
+    assert!(matches(&body, "body:not(ul) { color: red; }"));
+    assert!(!matches(&body, "body:not(body) { color: red; }"));
+}
+
+#[test]
+fn attribute_selectors_match_in_the_cascade() {
+    let (ul, items, link) = item_list();
+    let (html, _, _doc) = tree(&[ul]);
+    let red = Color::rgb(255, 0, 0);
+    let matches = |node: &NodeRef, css: &str| color_with(node, css) == red;
+
+    assert!(matches(&items[0], "[data-x] { color: red; }"));
+    assert!(!matches(&items[3], "[data-x] { color: red; }"));
+    assert!(matches(&items[0], "[data-x=abc] { color: red; }"));
+    // values keep their case, unless the ` i` flag says otherwise
+    assert!(!matches(&items[1], "[data-x=abc] { color: red; }"));
+    assert!(matches(&items[1], "[data-x='ABC'] { color: red; }"));
+    assert!(matches(&items[1], "[data-x=abc i] { color: red; }"));
+    assert!(!matches(&items[1], "[data-x=abc s] { color: red; }"));
+    assert!(matches(&items[0], "[data-x^=a] { color: red; }"));
+    assert!(!matches(&items[1], "[data-x^=a] { color: red; }"));
+    assert!(matches(&items[0], "[data-x$=bc] { color: red; }"));
+    assert!(matches(&items[1], "[data-x*=B] { color: red; }"));
+    assert!(!matches(&items[0], "[data-x*=B] { color: red; }"));
+    assert!(matches(&items[2], "[data-x~=q] { color: red; }"));
+    assert!(!matches(&items[2], "[data-x~=Q] { color: red; }"));
+    // `|=` needs the value to start with `en-`; a word later in it is not enough
+    assert!(!matches(&items[2], "[data-x|=en] { color: red; }"));
+    assert!(!matches(&items[2], "[data-x|=q] { color: red; }"));
+    assert!(matches(&html, "[lang|=en] { color: red; }"));
+    assert!(matches(&html, "[lang|=en-US] { color: red; }"));
+    assert!(!matches(&html, "[lang|=e] { color: red; }"));
+    assert!(matches(&link, "a[href^='https://'] { color: red; }"));
+    assert!(matches(&link, "ul [href$='/'] { color: red; }"));
+    // attribute names ignore case
+    assert!(matches(&html, "[LANG=en-US] { color: red; }"));
+    // a selector list splits on its own commas, not on those inside brackets
+    assert!(matches(
+        &items[3],
+        "[data-x=a,b], li:last-child { color: red; }"
+    ));
+}
+
+#[test]
+fn sibling_combinators_match_in_the_cascade() {
+    let (ul, items, link) = item_list();
+    // bound by name: a `_` would drop the document, and the ancestors with it
+    let (_html, _body, _doc) = tree(&[ul]);
+    let red = Color::rgb(255, 0, 0);
+    let matches = |node: &NodeRef, css: &str| color_with(node, css) == red;
+
+    // `+`: the element right before it
+    assert!(!matches(&items[0], "li + li { color: red; }"));
+    assert!(matches(&items[1], "li + li { color: red; }"));
+    assert!(matches(&items[3], "li + li { color: red; }"));
+    assert!(matches(&items[1], ".first + li { color: red; }"));
+    assert!(!matches(&items[2], ".first + li { color: red; }"));
+    // `~`: any element before it under the same parent
+    assert!(matches(&items[2], ".first ~ li { color: red; }"));
+    assert!(!matches(&items[0], ".first ~ li { color: red; }"));
+    assert!(matches(&items[3], "li:nth-child(2) ~ li { color: red; }"));
+    assert!(!matches(&items[1], "li:nth-child(2) ~ li { color: red; }"));
+    // the link has no previous sibling, whatever its parent has
+    assert!(!matches(&link, "li + a { color: red; }"));
+    // ... and a descendant of a sibling, as `li + li a` reads
+    assert!(matches(&link, "li:first-child + li a { color: red; }"));
+    assert!(!matches(&link, "li:nth-child(3) + li a { color: red; }"));
+    assert!(matches(&link, ".first ~ li a { color: red; }"));
+}
+
+#[test]
+fn descendant_matching_backtracks() {
+    // `.a > .b p`: the nearest .b is not under .a; the one above it is
+    let p = Node::element("p");
+    let inner = el("div", &[("class", "b")]);
+    let section = Node::element("section");
+    let outer = el("div", &[("class", "b")]);
+    let a = el("div", &[("class", "a")]);
+    append_child(&inner, p.clone());
+    append_child(&section, inner);
+    append_child(&outer, section);
+    append_child(&a, outer);
+    let red = Color::rgb(255, 0, 0);
+    assert_eq!(color_with(&p, ".a > .b p { color: red; }"), red);
+    assert_eq!(
+        color_with(&p, ".a > section p { color: red; }"),
+        Color::BLACK
+    );
+}
+
+#[test]
+fn selector_api_parses_and_reports() {
+    let sel =
+        parse_selector("li + li.item ~ a[href^='https://']:not(.x, #y):nth-child(2n + 1)").unwrap();
+    assert_eq!(sel.compounds.len(), 3);
+    assert_eq!(
+        sel.combinators,
+        [Combinator::NextSibling, Combinator::LaterSibling]
+    );
+    assert_eq!(
+        sel.compounds[2].attributes,
+        [AttrSelector {
+            name: "href".to_string(),
+            op: Some(AttrOp::Prefix),
+            value: "https://".to_string(),
+            case_insensitive: false,
+        }]
+    );
+    assert_eq!(
+        sel.compounds[2].pseudo_classes,
+        [
+            PseudoClass::Not(vec![
+                parse_selector(".x").unwrap(),
+                parse_selector("#y").unwrap()
+            ]),
+            PseudoClass::NthChild(2, 1)
+        ]
+    );
+    // an attribute selector and a pseudo-class count like a class, `:not` as
+    // its most specific argument
+    assert_eq!(
+        sel.specificity(),
+        Specificity {
+            ids: 1,
+            classes: 3,
+            elements: 3
+        }
+    );
+    assert!(!sel.has_pseudo);
+    // what this engine cannot evaluate never matches, and says so
+    assert!(parse_selector("a:hover").unwrap().has_pseudo);
+    // a selector list is split by the stylesheet, not by `parse_selector`
+    assert!(parse_selector("a:focus, b").is_none());
+    let list = Stylesheet::parse("a:focus, b { color: red; }");
+    assert_eq!(list.rules[0].selectors.len(), 2);
+    assert!(list.rules[0].selectors[0].has_pseudo);
+    assert!(!list.rules[0].selectors[1].has_pseudo);
+    assert!(parse_selector("a::before").unwrap().has_pseudo);
+    assert!(parse_selector("a::first-line(2)").unwrap().has_pseudo);
+    // what cannot be parsed is no selector
+    for bad in [
+        "",
+        "  ",
+        "> a",
+        "a >",
+        "a >> b",
+        "a +",
+        ".",
+        "#",
+        "[",
+        "[a=",
+        ":nth-child(2n+)",
+        ":not(",
+        "a:hover(x",
+    ] {
+        assert!(parse_selector(bad).is_none(), "{bad:?}");
+    }
+    // what needs the element's siblings
+    assert!(!parse_selector("li").unwrap().needs_siblings());
+    assert!(!parse_selector("ul li").unwrap().needs_siblings());
+    assert!(!parse_selector(":root").unwrap().needs_siblings());
+    assert!(!parse_selector("a:empty").unwrap().needs_siblings());
+    assert!(parse_selector("li + li").unwrap().needs_siblings());
+    assert!(parse_selector("li ~ a").unwrap().needs_siblings());
+    assert!(parse_selector("li:nth-of-type(2)")
+        .unwrap()
+        .needs_siblings());
+    assert!(parse_selector("li:not(:first-child)")
+        .unwrap()
+        .needs_siblings());
+}
+
+#[test]
+fn the_array_based_matches_still_works() {
+    // the chain and the arrays of `matching_descendant_and_child`
+    let tags = ["html", "body", "div", "p"];
+    let ids = [None, None, None, Some("t")];
+    let classes = [
+        vec![],
+        vec![],
+        vec!["a".to_string()],
+        vec!["inner".to_string()],
+    ];
+    let sel = parse_selector("div p").unwrap();
+    assert!(sel.matches("p", Some("t"), &classes[3], &tags, &ids, &classes));
+    // `:root` needs the chain alone
+    let root = parse_selector(":root").unwrap();
+    assert!(root.matches("html", None, &[], &[], &[], &[]));
+    assert!(!root.matches("p", None, &[], &tags, &ids, &classes));
+    // it has no attributes and no siblings to offer
+    assert!(!parse_selector("li + li")
+        .unwrap()
+        .matches("li", None, &[], &[], &[], &[]));
+    assert!(!parse_selector("li:first-child")
+        .unwrap()
+        .matches("li", None, &[], &[], &[], &[]));
+    assert!(!parse_selector("[href]")
+        .unwrap()
+        .matches("a", None, &[], &[], &[], &[]));
+    // the rest of the selector engine is reachable
+    let s = parse_selector("p:not(.missing)").unwrap();
+    assert!(s.matches("p", Some("t"), &classes[3], &tags, &ids, &classes));
+}
+
+#[test]
+fn matches_node_reads_the_tree() {
+    let (ul, items, link) = item_list();
+    let in_body = [ul.clone()];
+    let (html, body, _) = tree(&in_body);
+    let yes = |node: &NodeRef, text: &str| parse_selector(text).unwrap().matches_node(node);
+    assert!(yes(&items[0], "li:first-child"));
+    assert!(!yes(&items[1], "li:first-child"));
+    assert!(yes(&items[2], "li + li"));
+    assert!(!yes(&items[0], "li + li"));
+    assert!(yes(&items[1], "ul > li[data-x*=B]"));
+    assert!(yes(&link, "body :nth-child(2) a[href]"));
+    assert!(yes(&link, "html[lang^=en] .page li:nth-child(2) > a"));
+    assert!(!yes(&body, "body :nth-child(2)"));
+    assert!(yes(&html, ":root"));
+    // where an element sits, as the pseudo-classes see it
+    let chain = [html.clone(), body.clone(), ul.clone()];
+    let target = SelectorTarget::new(&items[2], &chain);
+    assert_eq!(
+        target.position(),
+        ElementPosition {
+            index: 3,
+            index_of_type: 3,
+            later: 1,
+            later_of_type: 1,
+        }
+    );
+}
+
 // --------------------------------------------------------------- fuzz
 
 /// Fixed-seed xorshift32, so every run explores the same strings.
@@ -1093,6 +2454,14 @@ impl XorShift {
             "inherit",
             "red",
             "aliceblue",
+            "--x",
+            "var(",
+            "~",
+            "[a=b]",
+            ":not(",
+            "linear-gradient(",
+            "inherit",
+            "initial",
         ];
         const CHARS: &[char] = &[
             '{', '}', ':', ';', '(', ')', '@', '#', '%', '/', ',', '!', '-', '+', '.', '>', ' ',
@@ -1134,5 +2503,20 @@ fn fuzz_parsers_do_not_panic() {
             format!("@{s}media {s} {{ p:hover {{ {s}: {s} ! {s}; border: {s}; font: {s} }} }}");
         Stylesheet::parse(&wrapped);
         parse_declarations(&wrapped);
+    }
+}
+
+/// The same garbage where a page puts it: in a rule and in a `style`
+/// attribute, then cascaded. `var()`, `calc()` and the selectors must not
+/// panic there either.
+#[test]
+fn fuzz_cascade_does_not_panic() {
+    let mut rng = XorShift(0x1234_5678);
+    for _ in 0..2000 {
+        let s = rng.cssish();
+        let el = Node::element("div");
+        set_style(&el, &s);
+        let author = Stylesheet::parse(&format!("div {{ {s} }} :root {{ {s} }}"));
+        compute_styles(&el, ua_stylesheet(), &[&author], None, 800.0);
     }
 }

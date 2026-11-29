@@ -1,14 +1,36 @@
 //! CPU rasterizer: layout tree -> RGBA pixels.
 //!
-//! Backgrounds + borders as solid fills, glyph bitmaps alpha-blended,
-//! images scaled and blitted, links underlined. Viewport clipping via
-//! scroll offset + bounds checks.
+//! Backgrounds, gradients and borders; glyph bitmaps alpha-blended, images
+//! scaled and blitted, inline backgrounds and text decorations. Viewport
+//! clipping via scroll offset + bounds checks, and a clip stack that cuts a
+//! box's content off at its `overflow` padding box.
 
 use std::collections::HashMap;
 
 use tiny_skia::Pixmap;
+use uf_css::{Color, LinearGradient, Visibility};
 use uf_layout::{LayoutBox, LayoutResult, LineBox, Rect, Run};
 use uf_text::{FamilyKind, FontSpec, TextSystem};
+
+/// The clip painting starts from: the whole plane, so that nothing is cut off.
+pub const UNCLIPPED: Rect = Rect {
+    x: -uf_layout::CLIP_UNBOUNDED,
+    y: -uf_layout::CLIP_UNBOUNDED,
+    w: 2.0 * uf_layout::CLIP_UNBOUNDED,
+    h: 2.0 * uf_layout::CLIP_UNBOUNDED,
+};
+
+/// The part of `a` that lies inside `b` (an empty rect when they are apart).
+fn intersect(a: Rect, b: Rect) -> Rect {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    Rect {
+        x,
+        y,
+        w: (a.x + a.w).min(b.x + b.w) - x,
+        h: (a.y + a.h).min(b.y + b.h) - y,
+    }
+}
 
 /// Decoded images by src. Values are straight-alpha RGBA8 buffers.
 pub struct ImageStore {
@@ -92,6 +114,7 @@ pub fn paint(
         scale: result.scale,
         images,
         text,
+        clip: UNCLIPPED,
     };
     paint_box(&mut painter, root, pixmap, scroll_y);
     // position:fixed boxes are viewport-anchored: painted without scroll
@@ -101,11 +124,22 @@ pub fn paint(
 }
 
 /// What the recursive box painters share: the device scale (styles are in CSS
-/// px, layout and the pixmap in device px), the image store and the shaper.
+/// px, layout and the pixmap in device px), the image store, the shaper, and
+/// the clip in force.
 struct Painter<'a> {
     scale: f32,
     images: &'a ImageStore,
     text: &'a mut TextSystem,
+    /// What the content being painted may paint into: the padding boxes of
+    /// the `overflow` ancestors it is inside, intersected. Viewport coordinates.
+    clip: Rect,
+}
+
+impl Painter<'_> {
+    /// Fill a rect under the clip in force.
+    fn fill(&self, pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color) {
+        fill_rect_in(pixmap, x, y, w, h, color, self.clip);
+    }
 }
 
 fn visible(y: f32, h: f32, view_h: f32) -> bool {
@@ -121,7 +155,8 @@ fn paint_border_side(
     rect: Rect,
     horizontal: bool,
     style: uf_css::BorderStyle,
-    color: uf_css::Color,
+    color: Color,
+    clip: Rect,
 ) {
     let Rect { x, y, w, h } = rect;
     let (thickness, len) = if horizontal { (h, w) } else { (w, h) };
@@ -130,9 +165,9 @@ fn paint_border_side(
     }
     let seg = |pixmap: &mut Pixmap, start: f32, length: f32| {
         if horizontal {
-            fill_rect(pixmap, x + start, y, length, h, color);
+            fill_rect_in(pixmap, x + start, y, length, h, color, clip);
         } else {
-            fill_rect(pixmap, x, y + start, w, length, color);
+            fill_rect_in(pixmap, x, y + start, w, length, color, clip);
         }
     };
     match style {
@@ -146,11 +181,11 @@ fn paint_border_side(
             // two lines with a gap of about the same thickness between them
             let t = (thickness / 3.0).max(1.0);
             if horizontal {
-                fill_rect(pixmap, x, y, w, t, color);
-                fill_rect(pixmap, x, y + h - t, w, t, color);
+                fill_rect_in(pixmap, x, y, w, t, color, clip);
+                fill_rect_in(pixmap, x, y + h - t, w, t, color, clip);
             } else {
-                fill_rect(pixmap, x, y, t, h, color);
-                fill_rect(pixmap, x + w - t, y, t, h, color);
+                fill_rect_in(pixmap, x, y, t, h, color, clip);
+                fill_rect_in(pixmap, x + w - t, y, t, h, color, clip);
             }
         }
         uf_css::BorderStyle::Dashed | uf_css::BorderStyle::Dotted => {
@@ -169,6 +204,10 @@ fn paint_border_side(
 }
 
 fn paint_box(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, scroll_y: f32) {
+    // `visibility: hidden`: the box keeps its space, but nothing in it is painted
+    if b.style.visibility != Visibility::Visible {
+        return;
+    }
     // element opacity: paint the subtree into an offscreen layer, then
     // composite with the alpha factor
     if b.style.opacity < 1.0 {
@@ -178,48 +217,86 @@ fn paint_box(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, scroll_y
     paint_box_inner(painter, b, pixmap, scroll_y);
 }
 
-fn paint_line(line: &LineBox, pixmap: &mut Pixmap, scroll_y: f32, images: &ImageStore) {
+/// An underline: how far below the run's baseline, and how thick (device px).
+const UNDERLINE: (f32, f32) = (1.5, 1.2);
+/// A line-through is drawn through the middle of the x-height: this fraction
+/// of the font size above the run's baseline.
+const STRIKE_EM: f32 = 0.3;
+
+/// Paint a line: the inline elements' backgrounds, then the text
+/// decorations over them, then the glyphs and images.
+fn paint_line(painter: &Painter, line: &LineBox, pixmap: &mut Pixmap, scroll_y: f32) {
     let view_h = pixmap.height() as f32;
     let line_y = line.y - scroll_y;
     if !visible(line_y, line.height, view_h) {
         return;
+    }
+    let clip = painter.clip;
+    for run in &line.runs {
+        let inline = run.run.inline();
+        if inline.background.a > 0 && inline.bg_w > 0.0 {
+            painter.fill(
+                pixmap,
+                run.x,
+                line_y,
+                inline.bg_w,
+                line.height,
+                inline.background,
+            );
+        }
+    }
+    for run in &line.runs {
+        let inline = run.run.inline();
+        let Run::Text {
+            color, underline, ..
+        } = &run.run
+        else {
+            continue;
+        };
+        // the run's own baseline, raised or lowered as `vertical-align` says
+        let baseline = line_y + line.baseline - inline.shift;
+        if *underline {
+            painter.fill(
+                pixmap,
+                run.x,
+                baseline + UNDERLINE.0,
+                inline.bg_w,
+                UNDERLINE.1,
+                *color,
+            );
+        }
+        if inline.line_through {
+            let y = baseline - STRIKE_EM * inline.font_px - UNDERLINE.1 / 2.0;
+            painter.fill(pixmap, run.x, y, inline.bg_w, UNDERLINE.1, *color);
+        }
     }
     for run in &line.runs {
         match &run.run {
             Run::Text {
                 shaped,
                 color,
-                underline,
+                inline,
                 ..
             } => {
                 // align run baseline to line baseline
-                let run_top = line_y + line.baseline - shaped.baseline_y;
+                let run_top = line_y + line.baseline - inline.shift - shaped.baseline_y;
                 for patch in &shaped.patches {
                     // blend_patch adds patch.x/y internally
-                    blend_patch(pixmap, run.x, run_top, patch, *color);
-                }
-                if *underline {
-                    let uy = line_y + line.baseline + 1.5;
-                    fill_rect(pixmap, run.x, uy, run.width, 1.2, *color);
+                    blend_patch_in(pixmap, run.x, run_top, patch, *color, clip);
                 }
             }
-            Run::Image { src, w, h, .. } => {
+            Run::Image {
+                src, w, h, inline, ..
+            } => {
                 if *w <= 0.0 || *h <= 0.0 {
                     continue;
                 }
-                let y = line_y + line.baseline - h.max(0.0);
-                if let Some(img) = images.images.get(src) {
-                    blit_scaled(pixmap, run.x, y, *w, *h, img);
+                let y = line_y + line.baseline - inline.shift - h.max(0.0);
+                if let Some(img) = painter.images.images.get(src) {
+                    blit_scaled(pixmap, run.x, y, *w, *h, img, clip);
                 } else {
                     // placeholder box
-                    fill_rect(
-                        pixmap,
-                        run.x,
-                        y,
-                        *w,
-                        *h,
-                        uf_css::Color::rgba(192, 192, 210, 255),
-                    );
+                    painter.fill(pixmap, run.x, y, *w, *h, Color::rgba(192, 192, 210, 255));
                 }
             }
         }
@@ -228,42 +305,68 @@ fn paint_line(line: &LineBox, pixmap: &mut Pixmap, scroll_y: f32, images: &Image
 
 // ---------------------------------------------------------------- primitives
 
-/// Solid fill, straight alpha, clipped to pixmap.
-pub fn fill_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: uf_css::Color) {
-    let (pw, ph) = (pixmap.width() as i32, pixmap.height() as i32);
-    let x0 = x.floor().max(0.0) as i32;
-    let y0 = y.floor().max(0.0) as i32;
-    let x1 = (x + w).ceil().min(pw as f32) as i32;
-    let y1 = (y + h).ceil().min(ph as f32) as i32;
-    if x1 <= x0 || y1 <= y0 || x0 >= pw || y0 >= ph {
-        return;
+/// The pixels of `rect` that are inside the pixmap and inside `clip`, as
+/// (x0, y0, x1, y1): the first column and row, and one past the last.
+fn clipped_span(pixmap: &Pixmap, rect: Rect, clip: Rect) -> Option<(i32, i32, i32, i32)> {
+    let (pw, ph) = (pixmap.width() as f32, pixmap.height() as f32);
+    let x0 = rect.x.max(clip.x).floor().max(0.0);
+    let y0 = rect.y.max(clip.y).floor().max(0.0);
+    let x1 = (rect.x + rect.w).min(clip.x + clip.w).ceil().min(pw);
+    let y1 = (rect.y + rect.h).min(clip.y + clip.h).ceil().min(ph);
+    if !(x0 < x1 && y0 < y1) {
+        return None;
     }
+    Some((x0 as i32, y0 as i32, x1 as i32, y1 as i32))
+}
+
+/// Blend a source of `color` and alpha `sa` (0..255) over the pixel at `idx`.
+#[inline]
+fn blend_over(data: &mut [u8], idx: usize, color: Color, sa: u32) {
+    let da = data[idx + 3] as u32;
+    let inv = 255 - sa;
+    for (c, sv) in [color.r, color.g, color.b].iter().enumerate() {
+        let src_p = (*sv as u32 * sa + 127) / 255;
+        let dst_p = data[idx + c] as u32;
+        data[idx + c] = (src_p + dst_p * inv / 255).min(255) as u8;
+    }
+    data[idx + 3] = (sa + da * inv / 255).min(255) as u8;
+}
+
+/// Solid fill, straight alpha, clipped to pixmap.
+pub fn fill_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color) {
+    fill_rect_in(pixmap, x, y, w, h, color, UNCLIPPED);
+}
+
+/// `fill_rect` restricted to `clip` as well.
+pub fn fill_rect_in(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color, clip: Rect) {
+    let rect = Rect { x, y, w, h };
+    let Some((x0, y0, x1, y1)) = clipped_span(pixmap, rect, clip) else {
+        return;
+    };
+    let pw = pixmap.width() as i32;
     let data = pixmap.data_mut();
-    let sa = color.a as u32;
     for py in y0..y1 {
         let row = (py * pw) as usize;
         for px in x0..x1 {
-            let idx = (row + px as usize) * 4;
-            let da = data[idx + 3] as u32;
-            let inv = 255 - sa;
-            for (c, sv) in [color.r, color.g, color.b].iter().enumerate() {
-                let src_p = (*sv as u32 * sa + 127) / 255;
-                let dst_p = data[idx + c] as u32;
-                data[idx + c] = (src_p + dst_p * inv / 255).min(255) as u8;
-            }
-            data[idx + 3] = (sa + da * inv / 255).min(255) as u8;
+            blend_over(data, (row + px as usize) * 4, color, color.a as u32);
         }
     }
 }
 
 /// Alpha-blend one glyph bitmap at absolute position. Mask glyphs are tinted
 /// with `color`; colour glyphs (emoji) keep their own pixels.
-pub fn blend_patch(
+pub fn blend_patch(pixmap: &mut Pixmap, x: f32, y: f32, patch: &uf_text::GlyphPatch, color: Color) {
+    blend_patch_in(pixmap, x, y, patch, color, UNCLIPPED);
+}
+
+/// `blend_patch` restricted to `clip` as well: a glyph is cut off at its edge.
+pub fn blend_patch_in(
     pixmap: &mut Pixmap,
     x: f32,
     y: f32,
     patch: &uf_text::GlyphPatch,
-    color: uf_css::Color,
+    color: Color,
+    clip: Rect,
 ) {
     let (w, h) = (patch.w as i32, patch.h as i32);
     if w <= 0 || h <= 0 {
@@ -283,6 +386,15 @@ pub fn blend_patch(
     // only the part of the glyph inside the pixmap is visited
     let (row0, row1) = ((-py).max(0), (ph - py).min(h));
     let (col0, col1) = ((-px).max(0), (pw - px).min(w));
+    // ... and inside the clip
+    let (col0, col1) = (
+        col0.max(clip.x.floor() as i32 - px),
+        col1.min((clip.x + clip.w).ceil() as i32 - px),
+    );
+    let (row0, row1) = (
+        row0.max(clip.y.floor() as i32 - py),
+        row1.min((clip.y + clip.h).ceil() as i32 - py),
+    );
     let data = pixmap.data_mut();
     for row in row0..row1 {
         let dy = py + row;
@@ -315,8 +427,16 @@ pub fn blend_patch(
 }
 
 /// Scale (triangle filter is overkill at paint time — nearest is fine for v1)
-/// and blit a decoded image into the target rect.
-fn blit_scaled(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, img: &DecodedImage) {
+/// and blit a decoded image into the target rect, cut off at `clip`.
+fn blit_scaled(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    img: &DecodedImage,
+    clip: Rect,
+) {
     if w <= 0.0 || h <= 0.0 || img.rgba.is_empty() || img.width == 0 || img.height == 0 {
         return;
     }
@@ -326,6 +446,15 @@ fn blit_scaled(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, img: &Decode
     // only the visible part of the destination rect is iterated
     let (row0, row1) = ((-y0).max(0), (ph - y0).min(h));
     let (col0, col1) = ((-x0).max(0), (pw - x0).min(w));
+    // ... and the part inside the clip
+    let (col0, col1) = (
+        col0.max(clip.x.floor() as i32 - x0),
+        col1.min((clip.x + clip.w).ceil() as i32 - x0),
+    );
+    let (row0, row1) = (
+        row0.max(clip.y.floor() as i32 - y0),
+        row1.min((clip.y + clip.h).ceil() as i32 - y0),
+    );
     let data = pixmap.data_mut();
     for row in row0..row1 {
         let dy = y0 + row;
@@ -609,21 +738,9 @@ mod tests {
     }
 }
 
-/// Fill a rounded rectangle (single radius) via a cubic-bezier path.
-pub fn fill_rounded_rect(
-    pixmap: &mut Pixmap,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    radius: f32,
-    color: uf_css::Color,
-) {
-    let r = radius.min(w / 2.0).min(h / 2.0);
-    if r <= 0.5 {
-        fill_rect(pixmap, x, y, w, h, color);
-        return;
-    }
+/// The rounded-rect path of `rect` with its corners rounded by `r`.
+fn rounded_path(rect: Rect, r: f32) -> Option<tiny_skia::Path> {
+    let Rect { x, y, w, h } = rect;
     let k = 0.552_284_7 * r; // circle kappa
     let mut pb = tiny_skia::PathBuilder::new();
     // start at top edge, clockwise
@@ -637,18 +754,74 @@ pub fn fill_rounded_rect(
     pb.line_to(x, y + r);
     pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
     pb.close();
-    if let Some(path) = pb.finish() {
-        let mut paint = tiny_skia::Paint::default();
-        paint.set_color_rgba8(color.r, color.g, color.b, color.a);
-        paint.anti_alias = true;
-        pixmap.fill_path(
-            &path,
-            &paint,
-            tiny_skia::FillRule::EvenOdd,
-            tiny_skia::Transform::identity(),
-            None,
-        );
+    pb.finish()
+}
+
+/// `clip` as a mask over `pixmap`, for a tiny-skia fill to paint through.
+/// `None` when the clip changes nothing: it is the whole plane, or already
+/// contains `rect`.
+fn clip_mask(pixmap: &Pixmap, clip: Rect, rect: Rect) -> Option<tiny_skia::Mask> {
+    let holds = |rect: Rect, clip: Rect| {
+        rect.x >= clip.x
+            && rect.y >= clip.y
+            && rect.x + rect.w <= clip.x + clip.w
+            && rect.y + rect.h <= clip.y + clip.h
+    };
+    if clip == UNCLIPPED || holds(rect, clip) {
+        return None;
     }
+    let area = tiny_skia::Rect::from_ltrb(clip.x, clip.y, clip.x + clip.w, clip.y + clip.h)?;
+    let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height())?;
+    mask.fill_path(
+        &tiny_skia::PathBuilder::from_rect(area),
+        tiny_skia::FillRule::Winding,
+        false,
+        tiny_skia::Transform::identity(),
+    );
+    Some(mask)
+}
+
+/// Fill a rounded rectangle (single radius) via a cubic-bezier path.
+pub fn fill_rounded_rect(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    color: Color,
+) {
+    let rect = Rect { x, y, w, h };
+    fill_rounded_rect_in(pixmap, rect, radius, color, UNCLIPPED);
+}
+
+/// `fill_rounded_rect` restricted to `clip` as well.
+pub fn fill_rounded_rect_in(
+    pixmap: &mut Pixmap,
+    rect: Rect,
+    radius: f32,
+    color: Color,
+    clip: Rect,
+) {
+    let r = radius.min(rect.w / 2.0).min(rect.h / 2.0);
+    if r <= 0.5 {
+        fill_rect_in(pixmap, rect.x, rect.y, rect.w, rect.h, color, clip);
+        return;
+    }
+    let Some(path) = rounded_path(rect, r) else {
+        return;
+    };
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color_rgba8(color.r, color.g, color.b, color.a);
+    paint.anti_alias = true;
+    let mask = clip_mask(pixmap, clip, rect);
+    pixmap.fill_path(
+        &path,
+        &paint,
+        tiny_skia::FillRule::EvenOdd,
+        tiny_skia::Transform::identity(),
+        mask.as_ref(),
+    );
 }
 
 /// Paint a subtree with element `opacity` into an offscreen layer and
@@ -691,9 +864,17 @@ fn paint_opacity_layer(painter: &mut Painter, b: &LayoutBox, target: &mut Pixmap
 fn paint_box_inner(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, scroll_y: f32) {
     let view_h = pixmap.height() as f32;
     let scale = painter.scale;
+    // the box's own paint is not cut off by its own `overflow`
+    let clip = painter.clip;
     let bb = b.border_box();
     let bb_y = bb.y - scroll_y;
-    let bg = b.style.background_color;
+    let box_rect = Rect {
+        x: bb.x,
+        y: bb_y,
+        w: bb.w,
+        h: bb.h,
+    };
+    let shown = visible(bb_y, bb.h, view_h);
     // percentages are of the (device px) box, everything else is CSS px
     let radius = b
         .style
@@ -707,72 +888,65 @@ fn paint_box_inner(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, sc
             }
         })
         .unwrap_or(0.0);
-    let bg_image = b.style.background_image.clone();
-    if bg.a > 0 && visible(bb_y, bb.h, view_h) {
+    let bg = b.style.background_color;
+    if bg.a > 0 && shown {
         if radius > 0.0 {
-            fill_rounded_rect(pixmap, bb.x, bb_y, bb.w, bb.h, radius, bg);
+            fill_rounded_rect_in(pixmap, box_rect, radius, bg, clip);
         } else {
-            fill_rect(pixmap, bb.x, bb_y, bb.w, bb.h, bg);
+            fill_rect_in(pixmap, bb.x, bb_y, bb.w, bb.h, bg, clip);
         }
     }
-    if let Some(url) = &bg_image {
-        if visible(bb_y, bb.h, view_h) {
-            if let Some(img) = painter.images.images.get(url) {
-                blit_scaled(pixmap, bb.x, bb_y, bb.w, bb.h, img);
-            }
+    if shown {
+        // a gradient over the colour, then an image over both
+        if let Some(gradient) = &b.style.background_gradient {
+            let font_px = b.style.font_size * scale;
+            paint_gradient(pixmap, box_rect, radius, gradient, font_px, clip);
+        }
+        if let Some(img) = b
+            .style
+            .background_image
+            .as_ref()
+            .and_then(|url| painter.images.images.get(url))
+        {
+            blit_scaled(pixmap, bb.x, bb_y, bb.w, bb.h, img, clip);
         }
     }
     let border = b.style.border_color;
-    if b.style.border_visible() && visible(bb_y, bb.h, view_h) {
+    if b.style.border_visible() && shown {
         let style = b.style.border_style;
+        let side = |x: f32, y: f32, w: f32, h: f32| Rect { x, y, w, h };
         // top, right, bottom, left
         paint_border_side(
             pixmap,
-            Rect {
-                x: bb.x,
-                y: bb_y,
-                w: bb.w,
-                h: b.border.top,
-            },
+            side(bb.x, bb_y, bb.w, b.border.top),
             true,
             style.top,
             border,
+            clip,
         );
         paint_border_side(
             pixmap,
-            Rect {
-                x: bb.x + bb.w - b.border.right,
-                y: bb_y,
-                w: b.border.right,
-                h: bb.h,
-            },
+            side(bb.x + bb.w - b.border.right, bb_y, b.border.right, bb.h),
             false,
             style.right,
             border,
+            clip,
         );
         paint_border_side(
             pixmap,
-            Rect {
-                x: bb.x,
-                y: bb_y + bb.h - b.border.bottom,
-                w: bb.w,
-                h: b.border.bottom,
-            },
+            side(bb.x, bb_y + bb.h - b.border.bottom, bb.w, b.border.bottom),
             true,
             style.bottom,
             border,
+            clip,
         );
         paint_border_side(
             pixmap,
-            Rect {
-                x: bb.x,
-                y: bb_y,
-                w: b.border.left,
-                h: bb.h,
-            },
+            side(bb.x, bb_y, b.border.left, bb.h),
             false,
             style.left,
             border,
+            clip,
         );
     }
     if let Some(m) = &b.marker {
@@ -798,16 +972,204 @@ fn paint_box_inner(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, sc
         let y0 = baseline - shaped.baseline_y - scroll_y;
         if visible(y0, shaped.line_height, view_h) {
             for patch in &shaped.patches {
-                blend_patch(pixmap, mx, y0, patch, b.style.color);
+                blend_patch_in(pixmap, mx, y0, patch, b.style.color, clip);
             }
         }
     }
+    // from here on the box's `overflow` cuts its content off at its padding box
+    let outer = painter.clip;
+    if let Some(c) = b.clip {
+        painter.clip = intersect(
+            outer,
+            Rect {
+                x: c.x,
+                y: c.y - scroll_y,
+                w: c.w,
+                h: c.h,
+            },
+        );
+    }
+    paint_content(painter, b, pixmap, scroll_y);
+    painter.clip = outer;
+}
+
+/// A box's content: the children that stack below the inline content, then
+/// the lines, then the other children, lower levels first.
+fn paint_content(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, scroll_y: f32) {
+    // the usual case: every child at level 0, in tree order
+    if b.children.iter().all(|c| c.z_index == 0) {
+        for line in &b.all_lines {
+            paint_line(painter, line, pixmap, scroll_y);
+        }
+        for child in &b.children {
+            paint_box(painter, child, pixmap, scroll_y);
+        }
+        return;
+    }
+    let mut order: Vec<usize> = (0..b.children.len()).collect();
+    // a stable sort keeps the children of one level in tree order
+    order.sort_by_key(|&i| b.children[i].z_index);
+    // `partition_point` counts the elements its predicate is true for, so it
+    // must be true for the levels below the content: the negative ones
+    let below = order.partition_point(|&i| b.children[i].z_index < 0);
+    for &i in &order[..below] {
+        paint_box(painter, &b.children[i], pixmap, scroll_y);
+    }
     for line in &b.all_lines {
-        paint_line(line, pixmap, scroll_y, painter.images);
+        paint_line(painter, line, pixmap, scroll_y);
     }
-    for child in &b.children {
-        paint_box(painter, child, pixmap, scroll_y);
+    for &i in &order[below..] {
+        paint_box(painter, &b.children[i], pixmap, scroll_y);
     }
+}
+
+// --------------------------------------------------------------- gradients
+
+/// Paint a `linear-gradient()` over a box: the line runs through its centre,
+/// as long as the box is wide along it, and the stops are placed on it.
+pub fn paint_gradient(
+    pixmap: &mut Pixmap,
+    rect: Rect,
+    radius: f32,
+    gradient: &LinearGradient,
+    font_px: f32,
+    clip: Rect,
+) {
+    let Rect { x, y, w, h } = rect;
+    if !(w > 0.0 && h > 0.0) {
+        return;
+    }
+    let radians = gradient.direction.degrees(w, h).to_radians();
+    // the unit vector the gradient runs along (y grows downwards)
+    let (dx, dy) = (radians.sin(), -radians.cos());
+    let length = len(w, h, dx, dy);
+    if length <= 0.0 {
+        return;
+    }
+    // the line's start: half its length back from the centre
+    let (sx, sy) = (
+        x + w / 2.0 - dx * length / 2.0,
+        y + h / 2.0 - dy * length / 2.0,
+    );
+    let stops = resolve_stops(gradient, length, font_px);
+    let Some((x0, y0, x1, y1)) = clipped_span(pixmap, rect, clip) else {
+        return;
+    };
+    let r = radius.min(w / 2.0).min(h / 2.0);
+    let pw = pixmap.width() as i32;
+    let data = pixmap.data_mut();
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
+            if r > 0.5 && !inside_rounded(fx - x, fy - y, w, h, r) {
+                continue;
+            }
+            let t = ((fx - sx) * dx + (fy - sy) * dy) / length;
+            let color = color_at(&stops, t.clamp(0.0, 1.0));
+            blend_over(data, ((py * pw + px) * 4) as usize, color, color.a as u32);
+        }
+    }
+}
+
+/// How long the gradient line is through a `w × h` box, along `(dx, dy)`.
+fn len(w: f32, h: f32, dx: f32, dy: f32) -> f32 {
+    (w * dx).abs() + (h * dy).abs()
+}
+
+/// Whether a point of the box, `fx` in and `fy` down from its corner, is
+/// inside its rounded outline.
+fn inside_rounded(fx: f32, fy: f32, w: f32, h: f32, r: f32) -> bool {
+    let corner = |cx: f32, cy: f32| (fx - cx).powi(2) + (fy - cy).powi(2) <= r * r;
+    (fx >= r || fy >= r || corner(r, r))
+        && (fx <= w - r || fy >= r || corner(w - r, r))
+        && (fx >= r || fy <= h - r || corner(r, h - r))
+        && (fx <= w - r || fy <= h - r || corner(w - r, h - r))
+}
+
+/// The stops with a position each, as a fraction of the gradient line of
+/// `length`: a percentage is of it, a length is from its start, and a stop
+/// left unpositioned sits evenly between its positioned neighbours.
+fn resolve_stops(gradient: &LinearGradient, length: f32, font_px: f32) -> Vec<(f32, Color)> {
+    let position = |l: &uf_css::Length| match l.1 {
+        uf_css::LengthUnit::Percent => l.0 / 100.0,
+        _ => l.resolve(font_px, 16.0, 0.0) / length,
+    };
+    let mut stops: Vec<(Option<f32>, Color)> = gradient
+        .stops
+        .iter()
+        .map(|s| (s.position.as_ref().map(position), s.color))
+        .collect();
+    let Some(first) = stops.iter().position(|(p, _)| p.is_some()) else {
+        // none is positioned: evenly spaced from end to end
+        let step = 1.0 / (stops.len() - 1) as f32;
+        return stops
+            .iter()
+            .enumerate()
+            .map(|(i, (_, c))| (i as f32 * step, *c))
+            .collect();
+    };
+    let last = stops
+        .iter()
+        .rposition(|(p, _)| p.is_some())
+        .unwrap_or(first);
+    let mut i = 0;
+    while i < stops.len() {
+        if stops[i].0.is_some() {
+            i += 1;
+            continue;
+        }
+        // a run of unpositioned stops ...
+        let (start, mut end) = (i, i);
+        while end < stops.len() && stops[end].0.is_none() {
+            end += 1;
+        }
+        // ... up to the start, past the end, or between two positioned ones
+        let (from, to) = match (start > first, end - 1 < last) {
+            (false, _) => (0.0, 0.0),
+            (_, true) => (1.0, 1.0),
+            _ => (stops[start - 1].0.unwrap(), stops[end].0.unwrap()),
+        };
+        let gaps = (end - start + 1) as f32;
+        for k in 0..end - start {
+            stops[start + k].0 = Some(from + (to - from) * (k + 1) as f32 / gaps);
+        }
+        i = end;
+    }
+    // never decreasing, as a browser places them
+    let mut previous = 0.0;
+    stops
+        .into_iter()
+        .map(|(p, c)| {
+            let p = p.unwrap_or(previous).max(previous);
+            previous = p;
+            (p, c)
+        })
+        .collect()
+}
+
+/// The colour of the gradient at `t` of its line, between the stops around it.
+fn color_at(stops: &[(f32, Color)], t: f32) -> Color {
+    let mut previous = stops[0];
+    for &(position, color) in stops {
+        if t <= position {
+            let span = position - previous.0;
+            // where `t` sits between the two stops; a hard edge if they coincide
+            let k = if span > 0.0 {
+                ((t - previous.0) / span).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * k).round() as u8;
+            return Color::rgba(
+                mix(previous.1.r, color.r),
+                mix(previous.1.g, color.g),
+                mix(previous.1.b, color.b),
+                mix(previous.1.a, color.a),
+            );
+        }
+        previous = (position, color);
+    }
+    stops[stops.len() - 1].1
 }
 
 #[cfg(test)]
@@ -903,6 +1265,521 @@ mod iter3_tests {
             data[idx + 2] > 200,
             "blue bg image expected: b={}",
             data[idx + 2]
+        );
+    }
+}
+
+/// What painting the properties this engine gained puts on the page.
+#[cfg(test)]
+mod css_paint_tests {
+    use super::*;
+    use uf_dom::{append_child, append_text, Node, NodeKind, NodeRef};
+    use uf_layout::LayoutBox;
+
+    const RED: Color = Color::rgb(255, 0, 0);
+    const BLUE: Color = Color::rgb(0, 0, 255);
+    const YELLOW: Color = Color::rgb(255, 255, 0);
+
+    fn styled(tag: &str, style: &str) -> NodeRef {
+        let n = Node::element(tag);
+        if let NodeKind::Element(e) = &mut n.borrow_mut().kind {
+            e.set_attr("style", style);
+        }
+        n
+    }
+
+    fn with_text(node: &NodeRef, text: &str) -> NodeRef {
+        append_text(node, text);
+        node.clone()
+    }
+
+    /// Lay `body`'s children out under `css` at 1x and paint them on white:
+    /// (the layout, the page).
+    fn render(body: &[&NodeRef], css: &str, width: u32, height: u32) -> (LayoutResult, Pixmap) {
+        let doc = Node::new(NodeKind::Document);
+        let html = Node::element("html");
+        let body_box = Node::element("body");
+        append_child(&doc, html.clone());
+        append_child(&html, body_box.clone());
+        for c in body {
+            append_child(&body_box, (*c).clone());
+        }
+        let sheet = uf_css::Stylesheet::parse(css);
+        let mut text = TextSystem::new();
+        let result = uf_layout::layout(
+            &doc,
+            &[&sheet],
+            width as f32,
+            height as f32,
+            1.0,
+            &mut text,
+            &HashMap::new(),
+        );
+        let mut pixmap = Pixmap::new(width, height).expect("pixmap");
+        paint(
+            &result,
+            &mut pixmap,
+            0.0,
+            Color::WHITE,
+            &ImageStore::new(),
+            &mut text,
+        );
+        (result, pixmap)
+    }
+
+    fn pixel(pixmap: &Pixmap, x: i32, y: i32) -> [u8; 4] {
+        let i = ((y * pixmap.width() as i32 + x) * 4) as usize;
+        pixmap.data()[i..i + 4].try_into().unwrap()
+    }
+
+    /// A CSS colour as the opaque premultiplied RGBA8 the pixmap stores.
+    fn rgba(c: Color) -> [u8; 4] {
+        [c.r, c.g, c.b, c.a]
+    }
+
+    fn count(pixmap: &Pixmap, is: impl Fn([u8; 4]) -> bool) -> usize {
+        pixmap
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| is(**px))
+            .count()
+    }
+
+    /// The box laid out for `node`, searched in the scrolling tree.
+    fn box_of<'a>(r: &'a LayoutResult, node: &NodeRef) -> Option<&'a LayoutBox> {
+        let id = node.borrow().id;
+        let mut found = None;
+        r.root.as_ref()?.walk(&mut |b| {
+            if b.node_id == id {
+                found = Some(b);
+            }
+        });
+        found
+    }
+
+    /// Dark pixels: text and its decorations.
+    fn dark(px: [u8; 4]) -> bool {
+        px[0] < 96 && px[1] < 96 && px[2] < 96
+    }
+
+    #[test]
+    fn inline_background_paints_behind_the_words() {
+        // <p>aa <span style="background: yellow">bb cc</span> dd</p>
+        let span = with_text(&styled("span", "background: yellow"), "bb cc");
+        let p = Node::element("p");
+        append_text(&p, "aa ");
+        append_child(&p, span);
+        append_text(&p, " dd");
+        let (r, pm) = render(&[&p], "", 400, 200);
+        let para = box_of(&r, &p).unwrap();
+        let line = &para.all_lines[0];
+        let runs: Vec<(f32, f32)> = line.runs.iter().map(|r| (r.x, r.width)).collect();
+        assert_eq!(runs.len(), 4);
+        // yellow behind both words of the span ...
+        assert!(
+            count(&pm, |px| px == rgba(YELLOW)) > 100,
+            "a yellow background"
+        );
+        let top = (line.y + 1.0).round() as i32; // above the glyphs, inside the line box
+        for i in [1, 2] {
+            let x = (runs[i].0 + runs[i].1 / 2.0).round() as i32;
+            assert_eq!(pixel(&pm, x, top), rgba(YELLOW), "over word {i}");
+        }
+        // ... and over the span's own space, but not past its end
+        let between = (runs[1].0 + runs[1].1 + 1.0).round() as i32;
+        assert_eq!(
+            pixel(&pm, between, top),
+            rgba(YELLOW),
+            "the span's inner space"
+        );
+        let after = (runs[2].0 + runs[2].1 + 3.0).round() as i32;
+        assert_eq!(pixel(&pm, after, top), rgba(Color::WHITE), "after the span");
+        // ... behind the glyphs themselves: the span's words are still black
+        let (x0, x1) = (runs[1].0.floor() as i32, runs[1].1.ceil() as i32);
+        let (y0, y1) = (line.y.ceil() as i32, (line.y + line.height).floor() as i32);
+        let glyph = |pm: &Pixmap| {
+            (y0..y1)
+                .flat_map(|y| (x0..x0 + x1).map(move |x| (x, y)))
+                .filter(|(x, y)| dark(pixel(pm, *x, *y)))
+                .count()
+        };
+        assert!(glyph(&pm) > 10, "the word is painted over its background");
+        // without the span there is no yellow
+        let plain = with_text(&Node::element("p"), "aa bb cc dd");
+        let (_, pm) = render(&[&plain], "", 400, 200);
+        assert_eq!(count(&pm, |px| px == rgba(YELLOW)), 0);
+    }
+
+    #[test]
+    fn inline_background_covers_every_line_of_a_wrapped_span() {
+        // a span too long for the line: it wraps, and is highlighted on each line
+        let span = with_text(
+            &styled("span", "background: yellow"),
+            "lorem ipsum dolor sit amet consectetur",
+        );
+        let p = styled("p", "width: 120px");
+        append_child(&p, span);
+        let (r, pm) = render(&[&p], "", 400, 200);
+        let lines = &box_of(&r, &p).unwrap().all_lines;
+        assert!(lines.len() > 1, "the span wraps");
+        for (i, line) in lines.iter().enumerate() {
+            let run = line.runs.first().unwrap();
+            let x = (run.x + run.width / 2.0).round() as i32;
+            let y = (line.y + 1.0).round() as i32;
+            assert_eq!(pixel(&pm, x, y), rgba(YELLOW), "line {i}");
+        }
+    }
+
+    #[test]
+    fn mark_is_highlighted() {
+        let p = Node::element("p");
+        append_text(&p, "plain ");
+        append_child(&p, with_text(&Node::element("mark"), "marked"));
+        let (_, pm) = render(&[&p], "", 400, 200);
+        assert!(count(&pm, |px| px == rgba(YELLOW)) > 20, "<mark> is yellow");
+    }
+
+    /// Whether `px` is `c` in every channel, give or take `tol`.
+    fn near(px: [u8; 4], c: Color, tol: i32) -> bool {
+        [(px[0], c.r), (px[1], c.g), (px[2], c.b), (px[3], c.a)]
+            .iter()
+            .all(|(a, b)| (*a as i32 - *b as i32).abs() <= tol)
+    }
+
+    /// The corners of a box's border box as pixel coordinates:
+    /// (left, top, one past the right, one past the bottom).
+    fn corners(bb: Rect) -> (i32, i32, i32, i32) {
+        (
+            bb.x as i32,
+            bb.y as i32,
+            (bb.x + bb.w) as i32,
+            (bb.y + bb.h) as i32,
+        )
+    }
+
+    #[test]
+    fn linear_gradient_runs_across_the_box() {
+        // left to right: red fades into blue over the width
+        let div = styled(
+            "div",
+            "width: 200px; height: 50px; background: linear-gradient(to right, red, blue)",
+        );
+        let (r, pm) = render(&[&div], "", 400, 200);
+        let (left, top, right, _) = corners(box_of(&r, &div).unwrap().border_box());
+        let mid = top + 25;
+        assert!(
+            near(pixel(&pm, left, mid), RED, 4),
+            "{:?}",
+            pixel(&pm, left, mid)
+        );
+        assert!(near(pixel(&pm, right - 1, mid), BLUE, 4));
+        // halfway is an even mix
+        let half = pixel(&pm, left + 100, mid);
+        assert!(near(half, Color::rgb(127, 0, 128), 2), "{half:?}");
+        // an angle of 180deg points down the box
+        let div = styled(
+            "div",
+            "width: 50px; height: 100px; background: linear-gradient(180deg, red, blue)",
+        );
+        let (r, pm) = render(&[&div], "", 400, 200);
+        let bb = box_of(&r, &div).unwrap().border_box();
+        let x = (bb.x + bb.w / 2.0) as i32;
+        assert!(near(pixel(&pm, x, bb.y as i32), RED, 4));
+        assert!(near(pixel(&pm, x, (bb.y + bb.h) as i32 - 1), BLUE, 4));
+        // two stops at one position make a hard edge
+        let div = styled(
+            "div",
+            "width: 200px; height: 50px; background: linear-gradient(to right, red 50%, blue 50%)",
+        );
+        let (r, pm) = render(&[&div], "", 400, 200);
+        let bb = box_of(&r, &div).unwrap().border_box();
+        let (left, _, _, _) = corners(bb);
+        let mid = (bb.y + bb.h / 2.0) as i32;
+        assert_eq!(pixel(&pm, left + 99, mid), rgba(RED));
+        assert_eq!(pixel(&pm, left + 100, mid), rgba(BLUE));
+        // a gradient is cut off by an `overflow` ancestor like any background
+        let div = styled(
+            "div",
+            "width: 200px; height: 50px; background: linear-gradient(to right, red, blue)",
+        );
+        let win = styled("div", "overflow: hidden; width: 100px; height: 50px");
+        append_child(&win, div.clone());
+        let (r, pm) = render(&[&win], "", 400, 200);
+        let clip = box_of(&r, &win).unwrap().clip.expect("a clip rect");
+        let y = (clip.y + clip.h / 2.0) as i32;
+        assert!(near(
+            pixel(&pm, (clip.x + clip.w) as i32 - 1, y),
+            Color::rgb(127, 0, 128),
+            2
+        ));
+        assert_eq!(pixel(&pm, (clip.x + clip.w) as i32, y), rgba(Color::WHITE));
+    }
+
+    #[test]
+    fn overflow_cuts_content_off_at_the_padding_box() {
+        // a 100x40 window on a 200x200 red sheet
+        let sheet = styled("div", "width: 200px; height: 200px; background: red");
+        let win = styled("div", "overflow: hidden; width: 100px; height: 40px");
+        append_child(&win, sheet.clone());
+        let (r, pm) = render(&[&win], "", 400, 200);
+        let clip = box_of(&r, &win).unwrap().clip.expect("a clip rect");
+        assert_eq!((clip.w, clip.h), (100.0, 40.0));
+        let (x, y, right, bottom) = corners(clip);
+        assert_eq!(pixel(&pm, x, y), rgba(RED), "the window's corner");
+        assert_eq!(
+            pixel(&pm, right - 1, bottom - 1),
+            rgba(RED),
+            "its far corner"
+        );
+        // one step outside, on every side: the page
+        for (ox, oy) in [
+            (x - 1, y + 20),
+            (right, y + 20),
+            (x + 50, y - 1),
+            (x + 50, bottom),
+        ] {
+            assert_eq!(pixel(&pm, ox, oy), rgba(Color::WHITE), "({ox}, {oy})");
+        }
+        assert_eq!(
+            count(&pm, |px| px == rgba(RED)),
+            100 * 40,
+            "exactly the window"
+        );
+        // ... the same window, scrolled 30px up: the clip moves with the page
+        let mut pm = Pixmap::new(400, 200).unwrap();
+        paint(
+            &r,
+            &mut pm,
+            30.0,
+            Color::WHITE,
+            &ImageStore::new(),
+            &mut TextSystem::new(),
+        );
+        let shown = (bottom - 30 - (y - 30).max(0)) as usize;
+        assert_eq!(
+            count(&pm, |px| px == rgba(RED)),
+            100 * shown,
+            "the part still in view"
+        );
+        if shown > 0 {
+            assert_eq!(pixel(&pm, x + 50, shown as i32 - 1), rgba(RED));
+        }
+        assert_eq!(pixel(&pm, x + 50, shown as i32), rgba(Color::WHITE));
+
+        // the window's own border is outside the clip, so it is not cut off
+        let win = styled(
+            "div",
+            "overflow: hidden; border: 5px solid blue; width: 90px; height: 30px",
+        );
+        append_child(&win, sheet);
+        let (r, pm) = render(&[&win], "", 400, 200);
+        let clip = box_of(&r, &win).unwrap().clip.expect("a clip rect");
+        assert_eq!((clip.w, clip.h), (90.0, 30.0));
+        let (x, y) = (clip.x as i32, clip.y as i32);
+        assert_eq!(pixel(&pm, x + 45, y + 15), rgba(RED), "inside");
+        for (ox, oy) in [
+            (x - 3, y + 15),
+            (x + 90 + 2, y + 15),
+            (x + 45, y - 3),
+            (x + 45, y + 30 + 2),
+        ] {
+            assert_eq!(pixel(&pm, ox, oy), rgba(BLUE), "the border at ({ox}, {oy})");
+        }
+        assert_eq!(
+            pixel(&pm, x - 6, y + 15),
+            rgba(Color::WHITE),
+            "past the border"
+        );
+
+        // text beyond the window is cut off too
+        let late = with_text(&styled("p", "margin-top: 60px"), "HHHHHHHH");
+        let win = styled("div", "overflow: auto; width: 100px; height: 40px");
+        append_child(&win, late.clone());
+        let (_, pm) = render(&[&win], "", 400, 200);
+        assert_eq!(count(&pm, dark), 0, "nothing of the text shows");
+        let open = styled("div", "width: 100px; height: 40px");
+        append_child(&open, late);
+        let (_, pm) = render(&[&open], "", 400, 200);
+        assert!(count(&pm, dark) > 10, "without `overflow` it does");
+    }
+
+    #[test]
+    fn children_stack_by_z_index_and_tree_order() {
+        // a 60x60 sheet at `left` in the parent's top-left corner
+        let sheet = |left: u32, color: &str, z: &str| {
+            styled(
+                "div",
+                &format!(
+                    "position: absolute; left: {left}px; top: 0; width: 60px; height: 60px; background: {color}; {z}"
+                ),
+            )
+        };
+        let with = |kids: &[&NodeRef]| {
+            let p = styled("div", "position: relative; width: 100px; height: 100px");
+            for k in kids {
+                append_child(&p, (*k).clone());
+            }
+            p
+        };
+        // 30px down, in the middle of the sheets ...
+        let over = |p: &NodeRef, dx: i32| -> (Pixmap, i32, i32, usize) {
+            let (r, pm) = render(&[p], "", 400, 200);
+            let bb = box_of(&r, p).unwrap().rect;
+            // ... and the dark pixels of the parent's first 60 rows
+            let darks = (bb.y as i32..bb.y as i32 + 60)
+                .flat_map(|y| (bb.x as i32..bb.x as i32 + 60).map(move |x| (x, y)))
+                .filter(|(x, y)| dark(pixel(&pm, *x, *y)))
+                .count();
+            (pm, bb.x as i32 + dx, bb.y as i32 + 30, darks)
+        };
+        // the later of two sheets at one level wins
+        let p = with(&[&sheet(0, "red", ""), &sheet(20, "blue", "")]);
+        let (pm, x, y, _) = over(&p, 40);
+        assert_eq!(pixel(&pm, x, y), rgba(BLUE));
+        // ... unless the earlier one is raised
+        let p = with(&[
+            &sheet(0, "red", "z-index: 2"),
+            &sheet(20, "blue", "z-index: 1"),
+        ]);
+        let (pm, x, y, _) = over(&p, 40);
+        assert_eq!(pixel(&pm, x, y), rgba(RED));
+        // a negative level goes under a level of 0
+        let p = with(&[&sheet(0, "red", ""), &sheet(20, "blue", "z-index: -1")]);
+        let (pm, x, y, _) = over(&p, 40);
+        assert_eq!(pixel(&pm, x, y), rgba(RED));
+        let (pm, x, y, _) = over(&p, 70);
+        assert_eq!(pixel(&pm, x, y), rgba(BLUE), "where only the low sheet is");
+        // ... and under the parent's own text, which a level of 0 covers
+        let texted = |z: &str| {
+            let p = with(&[&sheet(0, "red", z)]);
+            with_text(&p, "HHHH");
+            p
+        };
+        let (_, _, _, darks) = over(&texted("z-index: -1"), 0);
+        assert!(darks > 10, "the text shows over a negative level");
+        let (pm, _, _, darks) = over(&texted(""), 0);
+        assert_eq!(darks, 0, "a sheet at level 0 covers the text");
+        assert_eq!(count(&pm, |px| px == rgba(RED)), 60 * 60);
+    }
+
+    #[test]
+    fn hidden_boxes_keep_their_space_and_paint_nothing() {
+        // <div style="visibility: hidden; width: 100px; height: 40px; background: red">text</div>
+        let hidden = with_text(
+            &styled(
+                "div",
+                "visibility: hidden; width: 100px; height: 40px; background: red",
+            ),
+            "text",
+        );
+        let after = styled("div", "width: 100px; height: 20px; background: blue");
+        let (r, pm) = render(&[&hidden, &after], "", 400, 200);
+        assert_eq!(count(&pm, |px| near(px, RED, 0)), 0);
+        assert_eq!(count(&pm, dark), 0, "no text either");
+        // ... and what follows it sits below the space it keeps
+        let (h, a) = (box_of(&r, &hidden).unwrap(), box_of(&r, &after).unwrap());
+        assert!((a.rect.y - h.border_box().y - 40.0).abs() < 0.01);
+        assert_eq!(count(&pm, |px| near(px, BLUE, 0)), 100 * 20);
+        // `visibility: collapse` hides the same way
+        let collapsed = styled(
+            "div",
+            "visibility: collapse; width: 100px; height: 40px; background: red",
+        );
+        let (_, pm) = render(&[&collapsed], "", 400, 200);
+        assert_eq!(count(&pm, |px| near(px, RED, 0)), 0);
+    }
+
+    /// How large a share of a run's width is dark on one row of the page.
+    fn dark_share(pm: &Pixmap, run: (f32, f32), y: i32) -> f32 {
+        let (x0, x1) = (run.0.ceil() as i32, (run.0 + run.1).floor() as i32);
+        let columns = (x1 - x0).max(1);
+        (x0..x1).filter(|x| dark(pixel(pm, *x, y))).count() as f32 / columns as f32
+    }
+
+    #[test]
+    fn decorations_paint_underline_and_line_through() {
+        let (plain, struck, underlined) = (
+            with_text(&Node::element("p"), "HHHHHHHH"),
+            with_text(&styled("p", "text-decoration: line-through"), "HHHHHHHH"),
+            with_text(&styled("p", "text-decoration: underline"), "HHHHHHHH"),
+        );
+        let (r, flat) = render(&[&plain], "", 400, 200);
+        let line = &box_of(&r, &plain).unwrap().all_lines[0];
+        let run = (line.runs[0].x, line.runs[0].width);
+        let baseline = (line.y + line.baseline).round() as i32;
+        // a line-through crosses the middle of the letters: a row that is
+        // mostly gaps in plain text is a solid stroke
+        let strike_row = baseline - (0.3_f32 * 16.0 + 0.6).round() as i32;
+        assert!(
+            dark_share(&flat, run, strike_row) < 0.5,
+            "plain text has gaps"
+        );
+        let (_, pm) = render(&[&struck], "", 400, 200);
+        assert!(
+            dark_share(&pm, run, strike_row) > 0.95,
+            "the strike is a solid line: {}",
+            dark_share(&pm, run, strike_row)
+        );
+        // ... and only on that row: the row above it is as plain as ever
+        assert!(dark_share(&pm, run, strike_row - 4) < 0.5);
+        // an underline lies below the baseline
+        let under_row = baseline + 2;
+        assert!(
+            dark_share(&flat, run, under_row) < 0.5,
+            "nothing under plain text"
+        );
+        let (_, pm) = render(&[&underlined], "", 400, 200);
+        assert!(
+            dark_share(&pm, run, under_row) > 0.95,
+            "the underline is solid"
+        );
+        // `none` paints neither
+        let off = with_text(
+            &styled(
+                "p",
+                "text-decoration: line-through underline; text-decoration: none",
+            ),
+            "HHHHHHHH",
+        );
+        let (_, pm) = render(&[&off], "", 400, 200);
+        assert!(dark_share(&pm, run, strike_row) < 0.5 && dark_share(&pm, run, under_row) < 0.5);
+        // the UA sheet's <s> and <u>, in a paragraph so they sit on the rows measured above
+        let (s, u) = (
+            with_text(&Node::element("s"), "HHHHHHHH"),
+            with_text(&Node::element("u"), "HHHHHHHH"),
+        );
+        let (sp, up) = (Node::element("p"), Node::element("p"));
+        append_child(&sp, s);
+        append_child(&up, u);
+        let (_, pm) = render(&[&sp], "", 400, 200);
+        assert!(
+            dark_share(&pm, run, strike_row) > 0.95,
+            "<s> is struck through"
+        );
+        let (_, pm) = render(&[&up], "", 400, 200);
+        assert!(dark_share(&pm, run, under_row) > 0.95, "<u> is underlined");
+        // a decoration follows a raised run
+        let sup = with_text(&styled("sup", "text-decoration: underline"), "HHHHHHHH");
+        let sup_p = Node::element("p");
+        append_child(&sup_p, sup.clone());
+        let (r, pm) = render(&[&sup_p], "", 400, 200);
+        // `sup` is smaller: its run is narrower; measure what it covers
+        let line = &box_of(&r, &sup_p).unwrap().all_lines[0];
+        let sup_run = (line.runs[0].x, line.runs[0].width);
+        let shift = line.runs[0].run.inline().shift.round() as i32;
+        assert!(shift > 0, "sup is raised");
+        let strut = (line.y + line.baseline).round() as i32;
+        // the underline hangs below the run's own, raised baseline ...
+        assert!(
+            dark_share(&pm, sup_run, strut - shift + 2) > 0.9,
+            "underlined where the run sits"
+        );
+        // ... and only there: not below the baseline the rest of the line sits on
+        assert!(
+            dark_share(&pm, sup_run, strut + 2) < 0.5,
+            "not also on the unraised baseline"
         );
     }
 }

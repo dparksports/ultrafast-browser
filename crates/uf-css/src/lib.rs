@@ -6,16 +6,21 @@ pub mod ua;
 pub mod values;
 
 pub use computed::{
-    compute_styles, compute_styles_in, BorderStyle, ComputedStyle, Display, FamilyKind,
-    FlexDirection, FontStyle, JustifyContent, LineHeight, Position, StyleCtx, TextAlign,
-    TextTransform, WhiteSpace,
+    compute_styles, compute_styles_in, BorderStyle, BoxSizing, CalcSizes, ComputedStyle,
+    CustomProps, Display, FamilyKind, FlexDirection, FontStyle, JustifyContent, LineHeight,
+    Overflow, Position, StyleCtx, TextAlign, TextOverflow, TextTransform, VerticalAlign,
+    Visibility, WhiteSpace, ZIndex,
 };
 pub use parser::{
-    parse_declarations, parse_selector, parse_value, Combinator, Compound, Declaration, Rule,
-    Selector, Specificity, Stylesheet,
+    parse_declarations, parse_selector, parse_value, AttrOp, AttrSelector, Combinator, Compound,
+    Declaration, ElementPosition, PseudoClass, Rule, Selector, SelectorTarget, Specificity,
+    Stylesheet,
 };
 pub use ua::{ua_stylesheet, UA_CSS};
-pub use values::{parse_color, Color, Length, LengthUnit, ResolveCtx, Sides, Value};
+pub use values::{
+    parse_color, parse_linear_gradient, CalcLength, Color, GradientDirection, GradientStop, Length,
+    LengthUnit, LinearGradient, ResolveCtx, Sides, Value,
+};
 
 #[cfg(test)]
 mod tests;

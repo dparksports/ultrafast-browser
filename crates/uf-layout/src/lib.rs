@@ -11,8 +11,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use uf_css::{
-    compute_styles_in, ua_stylesheet, Color, ComputedStyle, Display, FlexDirection, FontStyle,
-    JustifyContent, Length, LengthUnit, StyleCtx, Stylesheet, TextAlign, WhiteSpace,
+    compute_styles_in, ua_stylesheet, BoxSizing, CalcLength, Color, ComputedStyle, Display,
+    FlexDirection, FontStyle, JustifyContent, Length, LengthUnit, StyleCtx, Stylesheet, TextAlign,
+    VerticalAlign, Visibility, WhiteSpace, ZIndex,
 };
 use uf_dom::{NodeId, NodeKind, NodeRef};
 use uf_text::{FontSpec, ShapedWord, TextSystem};
@@ -22,6 +23,14 @@ const ANON_TAG: &str = "__anon";
 
 /// Font size the `rem` unit refers to (CSS px).
 const ROOT_FONT_PX: f32 = 16.0;
+
+/// How far `vertical-align: super` and `sub` move an inline box, in em.
+const SUPER_EM: f32 = 0.34;
+const SUB_EM: f32 = 0.2;
+
+/// The extent of a clip axis that is not clipped: `LayoutBox::clip` is a
+/// rectangle, and a box clipping one axis only spans this on the other.
+pub const CLIP_UNBOUNDED: f32 = 1.0e9;
 
 /// Element nesting the recursive tree walks descend to. The HTML parser stops
 /// at 512 levels; scripts can nest deeper, and the box tree is walked
@@ -59,6 +68,21 @@ pub struct PositionedRun {
     pub run: Run,
 }
 
+/// What the renderer needs to paint the inline element a run belongs to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InlinePaint {
+    /// Background colour behind the run; `TRANSPARENT` paints none.
+    pub background: Color,
+    /// How wide that background is: the run, and the spaces of the same
+    /// inline element that follow it on its line.
+    pub bg_w: f32,
+    pub line_through: bool,
+    /// Baseline shift in device px, positive = raised (`vertical-align`).
+    pub shift: f32,
+    /// Font size of the inline box in device px: where the strike-through sits.
+    pub font_px: f32,
+}
+
 /// Inline content atom with resolved paint data.
 #[derive(Debug, Clone)]
 pub enum Run {
@@ -67,13 +91,24 @@ pub enum Run {
         color: Color,
         underline: bool,
         node_id: NodeId,
+        inline: InlinePaint,
     },
     Image {
         node_id: NodeId,
         src: String,
         w: f32,
         h: f32,
+        inline: InlinePaint,
     },
+}
+
+impl Run {
+    /// How the inline element the run belongs to is painted behind it.
+    pub fn inline(&self) -> &InlinePaint {
+        match self {
+            Run::Text { inline, .. } | Run::Image { inline, .. } => inline,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -89,15 +124,57 @@ pub struct LineBox {
 /// Inline atoms collected at build time; packed into lines at layout time.
 #[derive(Debug, Clone)]
 enum Atom {
-    Word(Rc<ShapedWord>, Color, bool, NodeId),
+    Word(WordAtom),
     Image {
         node_id: NodeId,
         src: String,
         w: f32,
         h: f32,
+        inline: InlinePaint,
+        /// From a `white-space: nowrap` element.
+        nowrap: bool,
+        /// How `vertical-align` places it, when not by a shift.
+        align: VAlign,
+        /// The inline element it belongs to: the one a space extends.
+        owner: NodeId,
     },
     Break,
-    Space(FontSpec),
+    /// `count` spaces of the inline element `owner`. Collapsible ones merge
+    /// with their neighbours and hang at the start of a line; preserved ones
+    /// (`pre-wrap`) always take their width.
+    Space {
+        spec: FontSpec,
+        count: u32,
+        preserved: bool,
+        owner: NodeId,
+        /// The element it belongs to is `white-space: nowrap`.
+        nowrap: bool,
+    },
+}
+
+/// A word, shaped and ready to place.
+#[derive(Debug, Clone)]
+struct WordAtom {
+    shaped: Rc<ShapedWord>,
+    color: Color,
+    underline: bool,
+    node_id: NodeId,
+    inline: InlinePaint,
+    /// From a `white-space: nowrap` element: it does not start a new line
+    /// after another atom of the same element.
+    nowrap: bool,
+    align: VAlign,
+    owner: NodeId,
+}
+
+/// How `vertical-align` places an inline box on its line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum VAlign {
+    /// On the baseline, raised or lowered by `InlinePaint::shift`.
+    Shifted,
+    Top,
+    Middle,
+    Bottom,
 }
 
 /// Flow item order inside a block container (anonymous-block model).
@@ -126,6 +203,14 @@ pub struct LayoutBox {
     pub all_lines: Vec<LineBox>,
     /// List marker text ("•" or "1."), if display:list-item.
     pub marker: Option<String>,
+    /// Where `overflow` cuts this box's content off: its padding box, in
+    /// document coordinates. `None` when nothing is clipped; an axis that
+    /// stays `visible` spans `CLIP_UNBOUNDED`.
+    pub clip: Option<Rect>,
+    /// Stacking level for painting: the computed `z-index` of a positioned
+    /// box or a flex item, else 0 (`auto`). Among a box's children, lower
+    /// paints first and negative paints below the box's own content.
+    pub z_index: i32,
     inline_segments: Vec<Vec<Atom>>,
     flow: Vec<Flow>,
 }
@@ -144,6 +229,8 @@ impl LayoutBox {
             children: Vec::new(),
             all_lines: Vec::new(),
             marker: None,
+            clip: None,
+            z_index: 0,
             inline_segments: Vec::new(),
             flow: Vec::new(),
         }
@@ -270,6 +357,95 @@ impl Ctx<'_> {
             return container_h.map(|h| self.resolve_len(l, parent_font, h));
         }
         Some(self.resolve_len(l, parent_font, container_w))
+    }
+
+    /// A length that may be a `calc()` sum, against the containing block's width.
+    fn resolve_used(&self, c: &CalcLength, parent_font: f32, container_w: f32) -> f32 {
+        match c.single_term() {
+            Some(l) => self.resolve_len(&l, parent_font, container_w),
+            None => {
+                c.resolve_in(&uf_css::ResolveCtx {
+                    parent_font,
+                    root_font: self.root_font,
+                    container_width: container_w / self.scale,
+                    viewport: self.viewport,
+                }) * self.scale
+            }
+        }
+    }
+
+    /// `resolve_used` for a height: a percentage is of the containing block's
+    /// height, and the value is `auto` (`None`) while that is indefinite.
+    fn resolve_used_v(
+        &self,
+        c: &CalcLength,
+        parent_font: f32,
+        container_w: f32,
+        container_h: Option<f32>,
+    ) -> Option<f32> {
+        match c.single_term() {
+            Some(l) => self.resolve_v(&l, parent_font, container_w, container_h),
+            // a sum without a percentage does not depend on the height
+            None if c.percent == 0.0 => Some(self.resolve_used(c, parent_font, container_w)),
+            None => container_h.map(|h| {
+                c.resolve_in(&uf_css::ResolveCtx {
+                    parent_font,
+                    root_font: self.root_font,
+                    container_width: h / self.scale,
+                    viewport: self.viewport,
+                }) * self.scale
+            }),
+        }
+    }
+
+    /// Horizontal padding + border of a style whose box is not laid out yet.
+    fn frame_width(&self, style: &ComputedStyle, container_w: f32) -> f32 {
+        let pad = style.used_padding();
+        (style.border_width.left + style.border_width.right) * self.scale
+            + self.resolve_used(&pad.left, style.font_size, container_w)
+            + self.resolve_used(&pad.right, style.font_size, container_w)
+    }
+
+    /// The content height of a box: what its content asks for, under its
+    /// declared `height`, then clamped to its `max-height` and `min-height`.
+    /// `declared` is that height as a content size: a floor for a box that
+    /// shows its overflow, and exact for one that cuts it off.
+    fn clamp_height(
+        &self,
+        b: &LayoutBox,
+        content_h: f32,
+        declared: Option<f32>,
+        containing_w: f32,
+        containing_h: Option<f32>,
+    ) -> f32 {
+        let font = b.style.font_size;
+        // a `border-box` height includes the padding and border
+        let frame = b.padding.top + b.padding.bottom + b.border.top + b.border.bottom;
+        let inner = |h: f32| {
+            if b.style.box_sizing == BoxSizing::BorderBox {
+                (h - frame).max(0.0)
+            } else {
+                h
+            }
+        };
+        let mut h = match declared {
+            // a box that cuts its content off does not grow to fit it
+            Some(h) if b.style.overflow_y.clips() => h,
+            Some(h) => content_h.max(h),
+            None => content_h,
+        }
+        .max(0.0);
+        if let Some(max) = b.style.used_max_height() {
+            if let Some(max) = self.resolve_used_v(&max, font, containing_w, containing_h) {
+                h = h.min(inner(max));
+            }
+        }
+        if let Some(min) = b.style.used_min_height() {
+            if let Some(min) = self.resolve_used_v(&min, font, containing_w, containing_h) {
+                h = h.max(inner(min));
+            }
+        }
+        h
     }
 
     /// Computed style of `node`: cascaded against the UA + author sheets the
@@ -437,17 +613,6 @@ fn build_tree(
 
     let tag = uf_dom::tag_name(node);
     let node_id = node.borrow().id;
-    let has_block_child = uf_dom::child_elements(node)
-        .iter()
-        .any(|c| ctx.style_for(c, Some(&style)).display == Display::Block);
-
-    // `a > div` and friends: inline element with block content behaves as block
-    let display = if style.display == Display::Inline && has_block_child {
-        Display::Block
-    } else {
-        style.display
-    };
-
     let mut lb = LayoutBox {
         node_id,
         tag,
@@ -459,8 +624,25 @@ fn build_tree(
         children: Vec::new(),
         all_lines: Vec::new(),
         marker: None,
+        clip: None,
+        z_index: 0,
         inline_segments: Vec::new(),
         flow: Vec::new(),
+    };
+    // `visibility: hidden`: the box keeps its own space, but nothing in it is
+    // laid out, as if it were `display: none`
+    if lb.style.visibility != Visibility::Visible {
+        return Some(lb);
+    }
+
+    // `a > div` and friends: inline element with block content behaves as block
+    let has_block_child = uf_dom::child_elements(node)
+        .iter()
+        .any(|c| ctx.style_for(c, Some(&lb.style)).display == Display::Block);
+    let display = if lb.style.display == Display::Inline && has_block_child {
+        Display::Block
+    } else {
+        lb.style.display
     };
 
     match display {
@@ -481,7 +663,15 @@ fn build_tree(
                 let kind = c.borrow().kind.clone();
                 match kind {
                     NodeKind::Text(_) => {
-                        append_atom(&mut cur, c, &box_style, ctx, false, depth);
+                        append_atom(
+                            &mut cur,
+                            c,
+                            &box_style,
+                            ctx,
+                            false,
+                            depth,
+                            InlineCtx::none(node_id),
+                        );
                     }
                     NodeKind::Comment(_) | NodeKind::Doctype(_) => {}
                     NodeKind::Element(_) => {
@@ -491,13 +681,29 @@ fn build_tree(
                             // an <img> item of its own, holding the image
                             Display::Inline if is_flex && uf_dom::tag_name(c) == "img" => {
                                 flush_segment(&mut lb, &mut cur);
-                                append_atom(&mut cur, c, &box_style, ctx, false, depth);
+                                append_atom(
+                                    &mut cur,
+                                    c,
+                                    &box_style,
+                                    ctx,
+                                    false,
+                                    depth,
+                                    InlineCtx::none(node_id),
+                                );
                                 flush_segment(&mut lb, &mut cur);
                             }
                             Display::Inline
                                 if !is_flex && !element_has_block_child(c, &box_style, ctx) =>
                             {
-                                append_atom(&mut cur, c, &box_style, ctx, false, depth);
+                                append_atom(
+                                    &mut cur,
+                                    c,
+                                    &box_style,
+                                    ctx,
+                                    false,
+                                    depth,
+                                    InlineCtx::none(node_id),
+                                );
                             }
                             _ => {
                                 flush_segment(&mut lb, &mut cur);
@@ -557,6 +763,8 @@ fn anon_block_style(parent: &ComputedStyle) -> ComputedStyle {
         font_family: parent.font_family,
         text_align: parent.text_align,
         underline: parent.underline,
+        line_through: parent.line_through,
+        visibility: parent.visibility,
         line_height: parent.line_height.clone(),
         text_transform: parent.text_transform,
         white_space: parent.white_space,
@@ -588,14 +796,99 @@ fn flush_segment(lb: &mut LayoutBox, cur: &mut Vec<Atom>) {
     }
 }
 
-// Push a space atom, collapsing consecutive spaces.
-fn push_space(atoms: &mut Vec<Atom>, spec: &FontSpec) {
-    if !matches!(atoms.last(), Some(Atom::Space(_))) {
-        atoms.push(Atom::Space(spec.clone()));
+/// What an inline element hands down to the content inside it.
+#[derive(Debug, Clone, Copy)]
+struct InlineCtx {
+    /// Background of the nearest inline ancestor that has one: a background
+    /// is not inherited, but it shows behind everything inside the element.
+    background: Color,
+    /// Baseline shift accumulated from the inline ancestors.
+    shift: f32,
+    /// The element the content belongs to: the one a following space extends.
+    owner: NodeId,
+    /// The element's content is `white-space: nowrap`.
+    nowrap: bool,
+    /// How the element's `vertical-align` places it on the line.
+    align: VAlign,
+}
+
+impl InlineCtx {
+    /// For content directly in a block container: nothing is painted behind it.
+    fn none(owner: NodeId) -> Self {
+        InlineCtx {
+            background: Color::TRANSPARENT,
+            shift: 0.0,
+            owner,
+            nowrap: false,
+            align: VAlign::Shifted,
+        }
+    }
+
+    /// For the content of the inline element `owner`, with `style`: it adds
+    /// its own background and its own `vertical-align`.
+    fn inside(self, style: &ComputedStyle, owner: NodeId, ctx: &mut Ctx) -> Self {
+        let (align, shift) = valign(style, ctx);
+        InlineCtx {
+            background: if style.background_color.a > 0 {
+                style.background_color
+            } else {
+                self.background
+            },
+            shift: self.shift + shift,
+            owner,
+            nowrap: style.white_space == WhiteSpace::NoWrap,
+            align,
+        }
+    }
+
+    /// The paint data of a run of this element (`bg_w` is set once placed).
+    fn paint(self, style: &ComputedStyle, ctx: &Ctx) -> InlinePaint {
+        InlinePaint {
+            background: self.background,
+            bg_w: 0.0,
+            line_through: style.line_through,
+            shift: self.shift,
+            font_px: style.font_size * ctx.scale,
+        }
     }
 }
 
-// Push `w`, shaped with `spec`, as a word atom.
+/// How `vertical-align` places `style`'s inline box: by a shift (returned in
+/// device px, positive = raised), or against the line box once it is complete.
+fn valign(style: &ComputedStyle, ctx: &mut Ctx) -> (VAlign, f32) {
+    let font = style.font_size * ctx.scale;
+    match style.vertical_align {
+        VerticalAlign::Super => (VAlign::Shifted, SUPER_EM * font),
+        VerticalAlign::Sub => (VAlign::Shifted, -SUB_EM * font),
+        VerticalAlign::Length(l) => {
+            // a percentage is of the line height
+            let spec = ctx.spec_for(style);
+            let line = ctx.text.shape_word("", &spec).line_height;
+            (VAlign::Shifted, ctx.resolve_len(&l, style.font_size, line))
+        }
+        VerticalAlign::Top | VerticalAlign::TextTop => (VAlign::Top, 0.0),
+        VerticalAlign::Middle => (VAlign::Middle, 0.0),
+        VerticalAlign::Bottom | VerticalAlign::TextBottom => (VAlign::Bottom, 0.0),
+        VerticalAlign::Baseline => (VAlign::Shifted, 0.0),
+    }
+}
+
+/// Push a collapsible space atom of the inline element `inline`, merging it
+/// with the one before it.
+fn push_space(atoms: &mut Vec<Atom>, spec: &FontSpec, inline: InlineCtx) {
+    if !matches!(atoms.last(), Some(Atom::Space { .. })) {
+        atoms.push(Atom::Space {
+            spec: spec.clone(),
+            count: 1,
+            preserved: false,
+            owner: inline.owner,
+            nowrap: inline.nowrap,
+        });
+    }
+}
+
+/// Push `w`, shaped with `spec`, as a word atom of the inline element
+/// `inline` describes.
 fn push_word(
     atoms: &mut Vec<Atom>,
     w: &str,
@@ -603,13 +896,34 @@ fn push_word(
     style: &ComputedStyle,
     node_id: NodeId,
     ctx: &mut Ctx,
+    inline: InlineCtx,
 ) {
-    atoms.push(Atom::Word(
-        ctx.text.shape_word(w, spec),
-        style.color,
-        style.underline,
+    atoms.push(Atom::Word(WordAtom {
+        shaped: ctx.text.shape_word(w, spec),
+        color: style.color,
+        underline: style.underline,
         node_id,
-    ));
+        inline: inline.paint(style, ctx),
+        nowrap: inline.nowrap,
+        align: inline.align,
+        owner: inline.owner,
+    }));
+}
+
+/// `text-transform` applies when a word is shaped.
+fn transform_word(style: &ComputedStyle, w: &str) -> String {
+    match style.text_transform {
+        uf_css::TextTransform::None => w.to_string(),
+        uf_css::TextTransform::Uppercase => w.to_uppercase(),
+        uf_css::TextTransform::Lowercase => w.to_lowercase(),
+        uf_css::TextTransform::Capitalize => {
+            let mut c = w.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                None => String::new(),
+            }
+        }
+    }
 }
 
 /// Whitespace-free tokens up to this length stay whole unless they contain
@@ -662,8 +976,27 @@ fn break_token<'t>(token: &'t str, f: &mut impl FnMut(&'t str)) {
     }
 }
 
-/// Append the words of a text run. `<pre>` keeps its line structure; other
-/// text wraps at whitespace and at the break opportunities inside a token.
+/// The lines a text is cut into by its newlines: all of it when `ws` does not
+/// break at newlines (a newline is then just more whitespace).
+fn lines_of(ws: WhiteSpace, text: &str) -> Vec<&str> {
+    if ws.preserves_newlines() {
+        text.split('\n').collect()
+    } else {
+        vec![text]
+    }
+}
+
+/// Break the line before the `i`-th stretch of a text run (`i` > 0).
+fn start_line(atoms: &mut Vec<Atom>, i: usize) {
+    if i > 0 {
+        atoms.push(Atom::Break);
+    }
+}
+
+/// Append the words of a text run, as its `white-space` says. `<pre>` keeps
+/// its line structure; `pre-wrap` keeps that and wraps too; `pre-line` breaks
+/// at its newlines; other text wraps at whitespace and at the break
+/// opportunities inside a token.
 fn append_words(
     atoms: &mut Vec<Atom>,
     text: &str,
@@ -671,52 +1004,102 @@ fn append_words(
     node_id: NodeId,
     ctx: &mut Ctx,
     in_pre: bool,
+    inline: InlineCtx,
 ) {
     let spec = ctx.spec_for(style);
-    let pre = in_pre || style.white_space == WhiteSpace::Pre;
-    if pre {
-        for (i, line) in text.split('\n').enumerate() {
-            if i > 0 {
-                atoms.push(Atom::Break);
-            }
-            if !line.is_empty() {
-                push_word(atoms, line, &spec, style, node_id, ctx);
-            }
-        }
-        return;
-    }
-    // space before the node if it starts with whitespace
-    if !atoms.is_empty() && text.starts_with(|c: char| c.is_ascii_whitespace()) {
-        push_space(atoms, &spec);
-    }
-    // words separated by single spaces
-    // text-transform applies at shaping time
-    let transform_word = |w: &str| -> String {
-        match style.text_transform {
-            uf_css::TextTransform::None => w.to_string(),
-            uf_css::TextTransform::Uppercase => w.to_uppercase(),
-            uf_css::TextTransform::Lowercase => w.to_lowercase(),
-            uf_css::TextTransform::Capitalize => {
-                let mut c = w.chars();
-                match c.next() {
-                    Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-                    None => String::new(),
+    let ws = if in_pre {
+        WhiteSpace::Pre
+    } else {
+        style.white_space
+    };
+    match ws {
+        WhiteSpace::Pre => {
+            for (i, line) in lines_of(ws, text).into_iter().enumerate() {
+                start_line(atoms, i);
+                if !line.is_empty() {
+                    push_word(atoms, line, &spec, style, node_id, ctx, inline);
                 }
             }
         }
-    };
+        WhiteSpace::PreWrap => {
+            for (i, line) in lines_of(ws, text).into_iter().enumerate() {
+                start_line(atoms, i);
+                preserved_line(atoms, line, &spec, style, node_id, ctx, inline);
+            }
+        }
+        _ => {
+            for (i, line) in lines_of(ws, text).into_iter().enumerate() {
+                start_line(atoms, i);
+                collapsed_line(atoms, line, &spec, style, node_id, ctx, inline);
+            }
+        }
+    }
+}
+
+/// A stretch of text whose spaces collapse: single spaces between the words,
+/// and a space where it meets its neighbours.
+fn collapsed_line(
+    atoms: &mut Vec<Atom>,
+    text: &str,
+    spec: &FontSpec,
+    style: &ComputedStyle,
+    node_id: NodeId,
+    ctx: &mut Ctx,
+    inline: InlineCtx,
+) {
+    // space before the node if it starts with whitespace
+    if !atoms.is_empty() && text.starts_with(|c: char| c.is_ascii_whitespace()) {
+        push_space(atoms, spec, inline);
+    }
+    // words separated by single spaces
     for (i, raw) in text.split_ascii_whitespace().enumerate() {
         if i > 0 {
-            push_space(atoms, &spec);
+            push_space(atoms, spec, inline);
         }
-        let transformed = transform_word(raw);
+        let transformed = transform_word(style, raw);
         break_token(&transformed, &mut |piece| {
-            push_word(atoms, piece, &spec, style, node_id, ctx);
+            push_word(atoms, piece, spec, style, node_id, ctx, inline);
         });
     }
     // trailing space flows into the next node
     if !atoms.is_empty() && text.ends_with(|c: char| c.is_ascii_whitespace()) {
-        push_space(atoms, &spec);
+        push_space(atoms, spec, inline);
+    }
+}
+
+/// A stretch of `pre-wrap` text: every run of spaces is kept as written, and
+/// the words wrap.
+fn preserved_line(
+    atoms: &mut Vec<Atom>,
+    text: &str,
+    spec: &FontSpec,
+    style: &ComputedStyle,
+    node_id: NodeId,
+    ctx: &mut Ctx,
+    inline: InlineCtx,
+) {
+    let is_space = |c: char| c.is_ascii_whitespace();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let space_end = rest.find(|c| !is_space(c)).unwrap_or(rest.len());
+        if space_end > 0 {
+            atoms.push(Atom::Space {
+                spec: spec.clone(),
+                count: rest[..space_end].chars().count() as u32,
+                preserved: true,
+                owner: inline.owner,
+                nowrap: inline.nowrap,
+            });
+            rest = &rest[space_end..];
+        }
+        let word_end = rest.find(is_space).unwrap_or(rest.len());
+        if word_end > 0 {
+            let transformed = transform_word(style, &rest[..word_end]);
+            break_token(&transformed, &mut |piece| {
+                push_word(atoms, piece, spec, style, node_id, ctx, inline);
+            });
+            rest = &rest[word_end..];
+        }
     }
 }
 
@@ -728,6 +1111,7 @@ fn append_image(
     style: &ComputedStyle,
     ctx: &mut Ctx,
     in_pre: bool,
+    inline: InlineCtx,
 ) {
     let src = uf_dom::attr(node, "src").unwrap_or_default();
     let node_id = node.borrow().id;
@@ -742,17 +1126,27 @@ fn append_image(
         .map(|v| v as f32 * scale)
         .unwrap_or(ih as f32 * scale);
     if ctx.image_dims.contains_key(&src) || w_attr.is_some() || h_attr.is_some() {
-        atoms.push(Atom::Image { node_id, src, w, h });
+        atoms.push(Atom::Image {
+            node_id,
+            src,
+            w,
+            h,
+            inline: inline.paint(style, ctx),
+            nowrap: inline.nowrap,
+            align: inline.align,
+            owner: inline.owner,
+        });
         return;
     }
     // nothing is known about its size: show the alternative text (the image
     // is still reported in `images` once layout is done, so it gets loaded)
     ctx.alt_images.push((node_id, src, None));
     let alt = uf_dom::attr(node, "alt").unwrap_or_default();
-    append_words(atoms, &alt, style, node_id, ctx, in_pre);
+    append_words(atoms, &alt, style, node_id, ctx, in_pre, inline);
 }
 
 /// Depth-first collection of inline atoms (words/images/breaks/spaces).
+/// `inline` describes the inline element the content belongs to.
 fn append_atom(
     atoms: &mut Vec<Atom>,
     node: &NodeRef,
@@ -760,6 +1154,7 @@ fn append_atom(
     ctx: &mut Ctx,
     in_pre: bool,
     depth: u32,
+    inline: InlineCtx,
 ) {
     if depth > MAX_TREE_DEPTH {
         return;
@@ -767,11 +1162,13 @@ fn append_atom(
     let kind = node.borrow().kind.clone();
     match &kind {
         NodeKind::Text(text) => {
-            append_words(atoms, text, style, node.borrow().id, ctx, in_pre);
+            append_words(atoms, text, style, node.borrow().id, ctx, in_pre, inline);
         }
         NodeKind::Element(_) => {
             let child_style = ctx.style_for(node, Some(style));
-            if child_style.display == Display::None {
+            // hidden content leaves no trace, like `display: none`
+            if child_style.display == Display::None || child_style.visibility != Visibility::Visible
+            {
                 return;
             }
             let tag = uf_dom::tag_name(node);
@@ -779,15 +1176,17 @@ fn append_atom(
                 atoms.push(Atom::Break);
                 return;
             }
+            // from here on the content is inside this element
+            let inside = inline.inside(&child_style, node.borrow().id, ctx);
             if tag == "img" {
-                append_image(atoms, node, &child_style, ctx, in_pre);
+                append_image(atoms, node, &child_style, ctx, in_pre, inside);
                 return;
             }
             let pre_child = in_pre || child_style.white_space == WhiteSpace::Pre;
             for c in node.borrow().children.iter() {
                 match &c.borrow().kind {
                     NodeKind::Comment(_) | NodeKind::Doctype(_) => {}
-                    _ => append_atom(atoms, c, &child_style, ctx, pre_child, depth + 1),
+                    _ => append_atom(atoms, c, &child_style, ctx, pre_child, depth + 1, inside),
                 }
             }
         }
@@ -810,13 +1209,14 @@ fn layout_box(
     y_top: &mut f32,
     ctx: &mut Ctx,
 ) {
-    // resolve spacing (percentages resolve against containing width)
-    let res = |l: &Length| ctx.resolve_len(l, b.style.font_size, containing_width);
+    let font = b.style.font_size;
+    // resolve spacing: percentages and `calc()` against the containing width
+    let pad = b.style.used_padding();
     b.padding = SidesF {
-        top: res(&b.style.padding.top),
-        right: res(&b.style.padding.right),
-        bottom: res(&b.style.padding.bottom),
-        left: res(&b.style.padding.left),
+        top: ctx.resolve_used(&pad.top, font, containing_width),
+        right: ctx.resolve_used(&pad.right, font, containing_width),
+        bottom: ctx.resolve_used(&pad.bottom, font, containing_width),
+        left: ctx.resolve_used(&pad.left, font, containing_width),
     };
     b.border = SidesF {
         top: b.style.border_width.top * ctx.scale,
@@ -824,41 +1224,61 @@ fn layout_box(
         bottom: b.style.border_width.bottom * ctx.scale,
         left: b.style.border_width.left * ctx.scale,
     };
-    let margin_res = |l: &Option<Length>| l.as_ref().map(&res);
-    let mt = margin_res(&b.style.margin.top).unwrap_or(0.0);
-    let mb = margin_res(&b.style.margin.bottom).unwrap_or(0.0);
-    let ml_resolved = margin_res(&b.style.margin.left);
-    let mr_resolved = margin_res(&b.style.margin.right);
+    let margin = b.style.used_margin();
+    let margin_res = |m: &Option<CalcLength>| {
+        m.as_ref()
+            .map(|c| ctx.resolve_used(c, font, containing_width))
+    };
+    let mt = margin_res(&margin.top).unwrap_or(0.0);
+    let mb = margin_res(&margin.bottom).unwrap_or(0.0);
+    let ml_resolved = margin_res(&margin.left);
+    let mr_resolved = margin_res(&margin.right);
+
+    // `box-sizing: border-box`: a declared size includes padding and border
+    let border_box = b.style.box_sizing == BoxSizing::BorderBox;
+    let frame_w = b.padding.left + b.padding.right + b.border.left + b.border.right;
+    let frame_h = b.padding.top + b.padding.bottom + b.border.top + b.border.bottom;
+    let content_of = |declared: f32, frame: f32| {
+        if border_box {
+            (declared - frame).max(0.0)
+        } else {
+            declared
+        }
+    };
 
     // `width: auto` = containing - margins - padding - border
     let mut width = used_width
-        .or_else(|| b.style.width.as_ref().map(res))
+        .or_else(|| {
+            b.style
+                .used_width()
+                .map(|c| content_of(ctx.resolve_used(&c, font, containing_width), frame_w))
+        })
         .unwrap_or(
-            containing_width
-                - ml_resolved.unwrap_or(0.0)
-                - mr_resolved.unwrap_or(0.0)
-                - b.padding.left
-                - b.padding.right
-                - b.border.left
-                - b.border.right,
+            containing_width - ml_resolved.unwrap_or(0.0) - mr_resolved.unwrap_or(0.0) - frame_w,
         );
     width = width.max(0.0);
 
     // clamp to min/max-width (max-width + auto margins centers too)
-    if let Some(mw) = &b.style.max_width {
-        width = width.min(ctx.resolve_len(mw, b.style.font_size, containing_width));
+    if let Some(mw) = b.style.used_max_width() {
+        width = width.min(content_of(
+            ctx.resolve_used(&mw, font, containing_width),
+            frame_w,
+        ));
     }
-    if let Some(mw) = &b.style.min_width {
-        width = width.max(ctx.resolve_len(mw, b.style.font_size, containing_width));
+    if let Some(mw) = b.style.used_min_width() {
+        width = width.max(content_of(
+            ctx.resolve_used(&mw, font, containing_width),
+            frame_w,
+        ));
     }
 
     // explicit height: percentages resolve against the containing block's
     // HEIGHT, and are `auto` while that height is indefinite
     let explicit_h = b
         .style
-        .height
-        .as_ref()
-        .and_then(|h| ctx.resolve_v(h, b.style.font_size, containing_width, containing_h));
+        .used_height()
+        .and_then(|h| ctx.resolve_used_v(&h, font, containing_width, containing_h))
+        .map(|h| content_of(h, frame_h));
 
     let mut ml = ml_resolved.unwrap_or(0.0);
     let mut mr = mr_resolved.unwrap_or(0.0);
@@ -884,22 +1304,23 @@ fn layout_box(
         *y_top + mt + b.border.top + b.padding.top,
     );
     if b.style.position == uf_css::Position::Relative {
-        let off = |l: &Length| ctx.resolve_len(l, b.style.font_size, containing_width);
+        let offsets = b.style.used_offsets();
         // top/bottom percentages resolve against the containing block's height
-        let off_v = |l: &Length| {
-            ctx.resolve_v(l, b.style.font_size, containing_width, containing_h)
+        let off_v = |c: &CalcLength| {
+            ctx.resolve_used_v(c, font, containing_width, containing_h)
                 .unwrap_or(0.0)
         };
-        if let Some(t) = b.style.offsets.top {
+        let off = |c: &CalcLength| ctx.resolve_used(c, font, containing_width);
+        if let Some(t) = offsets.top {
             by += off_v(&t);
         }
-        if let Some(bt) = b.style.offsets.bottom {
+        if let Some(bt) = offsets.bottom {
             by -= off_v(&bt);
         }
-        if let Some(lf) = b.style.offsets.left {
+        if let Some(lf) = offsets.left {
             bx += off(&lf);
         }
-        if let Some(rt) = b.style.offsets.right {
+        if let Some(rt) = offsets.right {
             bx -= off(&rt);
         }
     }
@@ -952,27 +1373,40 @@ fn layout_box(
             let mut widths = Vec::with_capacity(n);
             let mut fixed_total = 0.0f32;
             let mut auto_count = 0usize;
+            // the padding and border around the children's content: what the
+            // auto children add to theirs, and what every child adds
+            let (mut auto_frames, mut all_frames) = (0.0f32, 0.0f32);
             for c in &b.children {
-                match c.style.width.as_ref() {
+                let frame = ctx.frame_width(&c.style, width);
+                all_frames += frame;
+                match c.style.used_width() {
                     Some(l) => {
-                        let w = ctx.resolve_len(l, c.style.font_size, width);
+                        let w = ctx.resolve_used(&l, c.style.font_size, width);
+                        // a `border-box` width includes the child's padding and border
+                        let w = if c.style.box_sizing == BoxSizing::BorderBox {
+                            (w - frame).max(0.0)
+                        } else {
+                            w
+                        };
                         fixed_total += w;
                         widths.push(Some(w));
                     }
                     None => {
+                        auto_frames += frame;
                         widths.push(None);
                         auto_count += 1;
                     }
                 }
             }
             let auto_w = if auto_count > 0 {
-                (width - fixed_total - gaps_total).max(0.0) / auto_count as f32
+                (width - fixed_total - gaps_total - auto_frames).max(0.0) / auto_count as f32
             } else {
                 0.0
             };
             let total: f32 = widths.iter().map(|w| w.unwrap_or(auto_w)).sum::<f32>();
-            // what the main axis has left once EVERY child has its width
-            let leftover = (width - total - gaps_total).max(0.0);
+            // what the main axis has left once EVERY child has its width, and
+            // the padding and border around it
+            let leftover = (width - total - all_frames - gaps_total).max(0.0);
             let (start_x, spacing) = match b.style.justify_content {
                 JustifyContent::Center => (bx + leftover / 2.0, gap),
                 JustifyContent::FlexEnd => (bx + leftover, gap),
@@ -994,6 +1428,8 @@ fn layout_box(
                 let mut cy = by;
                 // its width is decided: a percentage must not resolve twice
                 layout_box(child, cw, explicit_h, Some(cw), x_cursor, &mut cy, ctx);
+                // a flex item stacks by its `z-index`, positioned or not
+                child.z_index = z_level(&child.style, true);
                 max_h = max_h.max(cy - by);
                 x_cursor += cw + spacing;
             }
@@ -1010,9 +1446,10 @@ fn layout_box(
                     + child.border.bottom
                     + child.padding.top
                     + child.padding.bottom;
-                child.rect.h = (max_h - extra).max(0.0);
+                child.rect.h =
+                    ctx.clamp_height(child, (max_h - extra).max(0.0), None, width, explicit_h);
             }
-            let inner_h = max_h.max(explicit_h.unwrap_or(0.0));
+            let inner_h = ctx.clamp_height(b, max_h, explicit_h, width, containing_h);
             b.rect.h = inner_h;
             *y_top += mt
                 + b.border.top
@@ -1026,6 +1463,8 @@ fn layout_box(
             let mut inner_y = by;
             for child in &mut b.children {
                 layout_box(child, width, explicit_h, None, bx, &mut inner_y, ctx);
+                // a flex item stacks by its `z-index`, positioned or not
+                child.z_index = z_level(&child.style, true);
                 inner_y += gap;
             }
             if n > 0 {
@@ -1047,7 +1486,7 @@ fn layout_box(
                     inner_y += dy;
                 }
             }
-            let inner_h = (inner_y - by).max(explicit_h.unwrap_or(0.0));
+            let inner_h = ctx.clamp_height(b, inner_y - by, explicit_h, width, containing_h);
             b.rect.h = inner_h;
             *y_top += mt
                 + b.border.top
@@ -1096,11 +1535,15 @@ fn layout_box(
         }
         b.children = children;
         b.all_lines = all_lines;
-        let inner_h = (inner_y - by).max(explicit_h.unwrap_or(0.0));
+        let inner_h = ctx.clamp_height(b, inner_y - by, explicit_h, width, containing_h);
         b.rect.h = inner_h;
         *y_top +=
             mt + b.border.top + b.padding.top + inner_h + b.padding.bottom + b.border.bottom + mb;
     }
+
+    // what painting needs to know about this box, once its size is final
+    b.z_index = z_level(&b.style, false);
+    b.clip = clip_rect(b);
 
     // out-of-flow children: absolute against this box, fixed against viewport
     let (cw, ch, cx, cy) = (b.rect.w, b.rect.h, b.rect.x, b.rect.y);
@@ -1185,6 +1628,131 @@ fn rect_union(a: Rect, b: Rect) -> Rect {
 
 // ---------------------------------------------------------------- line builder
 
+/// The line being packed.
+#[derive(Default)]
+struct Pending {
+    runs: Vec<PositionedRun>,
+    /// How each run sits on the line: by its shift, or against the finished line.
+    aligns: Vec<VAlign>,
+    cur_x: f32,
+    /// The tallest run box above the baseline: where the line's baseline is.
+    ascent: f32,
+    /// The lowest run bottom below the baseline.
+    descent: f32,
+    /// The tallest line height among the runs.
+    tallest: f32,
+    /// The run a following space extends: it and the space share an inline element.
+    last: Option<(usize, NodeId)>,
+    /// The atom before the cursor refused to wrap.
+    nowrap_tail: bool,
+    /// A preserved space hangs past the right edge: the next word starts a new line.
+    hung: bool,
+}
+
+impl Pending {
+    /// A space of `w` after the element `owner`'s last word extends that
+    /// word's background.
+    fn extend(&mut self, owner: NodeId, w: f32) {
+        if let Some((i, o)) = self.last {
+            if o == owner {
+                run_inline_mut(&mut self.runs[i]).bg_w += w;
+            }
+        }
+    }
+
+    /// Put the runs with `vertical-align: top`, `middle` or `bottom` where the
+    /// line the other runs make leaves them.
+    fn place_against_line(&mut self, x_height: f32) {
+        let (mut ascent, mut descent) = (0.0f32, 0.0f32);
+        for (run, align) in self.runs.iter().zip(&self.aligns) {
+            if *align == VAlign::Shifted {
+                let (up, down) = run_extent(run);
+                ascent = ascent.max(up);
+                descent = descent.max(down);
+            }
+        }
+        for (run, align) in self.runs.iter_mut().zip(&self.aligns) {
+            let (base, height) = run_box(run);
+            let shift = match align {
+                // the run's top at the line top, its bottom at the line bottom,
+                // or its middle half an x-height above the baseline
+                VAlign::Top => ascent - base,
+                VAlign::Bottom => height - base - descent,
+                VAlign::Middle => (height - 2.0 * base + x_height) / 2.0,
+                VAlign::Shifted => continue,
+            };
+            run_inline_mut(run).shift = shift;
+        }
+        self.ascent = 0.0;
+        self.descent = 0.0;
+        for run in &self.runs {
+            let (up, down) = run_extent(run);
+            self.ascent = self.ascent.max(up);
+            self.descent = self.descent.max(down);
+        }
+    }
+
+    /// End the line: align it and advance `y`. `None` when it holds nothing.
+    fn take_line(
+        &mut self,
+        y: &mut f32,
+        line_width: f32,
+        lh_min: f32,
+        x_height: f32,
+        align: TextAlign,
+    ) -> Option<LineBox> {
+        if self.runs.is_empty() {
+            return None;
+        }
+        if self.aligns.iter().any(|a| *a != VAlign::Shifted) {
+            self.place_against_line(x_height);
+        }
+        let shift = match align {
+            TextAlign::Left => 0.0,
+            TextAlign::Center => ((line_width - self.cur_x) / 2.0).max(0.0),
+            TextAlign::Right => (line_width - self.cur_x).max(0.0),
+        };
+        for run in &mut self.runs {
+            run.x += shift;
+        }
+        // every run box fits the line, and so does the author's line-height
+        let height = self.tallest.max(self.ascent + self.descent).max(lh_min);
+        let line = LineBox {
+            y: *y,
+            height,
+            baseline: self.ascent,
+            runs: std::mem::take(&mut self.runs),
+        };
+        *y += height;
+        *self = Pending::default();
+        Some(line)
+    }
+}
+
+/// A run's box before its baseline shift: the ascent above the baseline, and
+/// the height.
+fn run_box(run: &PositionedRun) -> (f32, f32) {
+    match &run.run {
+        Run::Text { shaped, .. } => (shaped.baseline_y, shaped.line_height),
+        Run::Image { h, .. } => (*h, *h),
+    }
+}
+
+/// How far a run reaches above and below the baseline, its shift applied.
+fn run_extent(run: &PositionedRun) -> (f32, f32) {
+    let (base, height) = run_box(run);
+    let shift = run.run.inline().shift;
+    ((base + shift).max(0.0), (height - base - shift).max(0.0))
+}
+
+fn run_inline_mut(run: &mut PositionedRun) -> &mut InlinePaint {
+    match &mut run.run {
+        Run::Text { inline, .. } | Run::Image { inline, .. } => inline,
+    }
+}
+
+/// Pack atoms into lines of `line_width` that start at `x_start`; returns the
+/// lines and their total height.
 fn build_lines(
     atoms: &[Atom],
     line_width: f32,
@@ -1198,54 +1766,28 @@ fn build_lines(
         uf_css::LineHeight::Number(n) => *n * style.font_size * ctx.scale,
         uf_css::LineHeight::Length(l) => ctx.resolve_len(l, style.font_size, line_width),
     };
-    // the block's own font: measures a blank line
+    // the block's own font: measures a blank line, and `vertical-align: middle`
     let spec = ctx.spec_for(style);
-    struct Pending {
-        runs: Vec<PositionedRun>,
-        cur_x: f32,
-        max_h: f32,
-        baseline: f32,
-    }
-    let mut pending = Pending {
-        runs: Vec::new(),
-        cur_x: 0.0,
-        max_h: 0.0,
-        baseline: 0.0,
-    };
+    let x_height = 0.5 * style.font_size * ctx.scale;
+    // a line only wraps when the block's text allows it
+    let wraps = style.white_space.wraps();
+    let mut pending = Pending::default();
     let mut lines: Vec<LineBox> = Vec::new();
     let mut y = 0.0f32;
-
-    macro_rules! flush {
-        () => {{
-            if !pending.runs.is_empty() {
-                let total_w = pending.cur_x;
-                let shift = match style.text_align {
-                    TextAlign::Left => 0.0,
-                    TextAlign::Center => ((line_width - total_w) / 2.0).max(0.0),
-                    TextAlign::Right => (line_width - total_w).max(0.0),
-                };
-                for r in &mut pending.runs {
-                    r.x += shift;
-                }
-                lines.push(LineBox {
-                    y,
-                    height: pending.max_h,
-                    baseline: pending.baseline,
-                    runs: std::mem::take(&mut pending.runs),
-                });
-                y += pending.max_h;
-                pending.cur_x = 0.0;
-                pending.max_h = 0.0;
-                pending.baseline = 0.0;
-            }
-        }};
-    }
-
     for atom in atoms {
         match atom {
             Atom::Break => {
                 let blank = pending.runs.is_empty();
-                flush!();
+                // the line ends whether or not it holds anything
+                flush_into(
+                    &mut pending,
+                    &mut lines,
+                    &mut y,
+                    line_width,
+                    lh_min,
+                    x_height,
+                    style.text_align,
+                );
                 if blank {
                     // a break on an empty line leaves a blank line behind
                     // (a<br><br>b, empty lines in <pre>)
@@ -1260,41 +1802,102 @@ fn build_lines(
                     y += h;
                 }
             }
-            Atom::Space(spec) => {
-                // a space at the start of a line (after a break or a wrap)
-                // hangs instead of indenting the line
-                if !pending.runs.is_empty() {
-                    let w = ctx.text.space_width(spec);
-                    pending.cur_x += w;
+            Atom::Space {
+                spec,
+                count,
+                preserved,
+                owner,
+                nowrap,
+            } => {
+                let w = ctx.text.space_width(spec) * *count as f32;
+                // a collapsible space at the start of a line (after a break or
+                // a wrap) hangs instead of indenting the line
+                if !*preserved && pending.runs.is_empty() {
+                    continue;
                 }
+                if *preserved {
+                    // a preserved space at the end of a full line hangs: its
+                    // background shows, but it is not measured
+                    let full = pending.cur_x > 0.0 && pending.cur_x + w > line_width;
+                    if pending.hung || full {
+                        if !pending.hung {
+                            pending.extend(*owner, w);
+                            pending.hung = true;
+                        }
+                        continue;
+                    }
+                }
+                pending.cur_x += w;
+                pending.extend(*owner, w);
+                pending.nowrap_tail = *nowrap;
             }
-            Atom::Word(shaped, color, underline, node_id) => {
-                let fits = pending.cur_x == 0.0 || pending.cur_x + shaped.width <= line_width;
-                if !fits {
-                    flush!();
+            Atom::Word(word) => {
+                // a `nowrap` word sticks to the atom before it from the same element
+                let stick = word.nowrap && pending.nowrap_tail;
+                let breaks = must_break(&pending, wraps, stick, word.shaped.width, line_width);
+                if breaks {
+                    flush_into(
+                        &mut pending,
+                        &mut lines,
+                        &mut y,
+                        line_width,
+                        lh_min,
+                        x_height,
+                        style.text_align,
+                    );
                 }
-                pending.max_h = pending.max_h.max(shaped.line_height).max(lh_min);
-                pending.baseline = pending.baseline.max(shaped.baseline_y);
+                let shift = word.inline.shift;
+                pending.ascent = pending.ascent.max(word.shaped.baseline_y + shift);
+                pending.descent = pending
+                    .descent
+                    .max(word.shaped.line_height - word.shaped.baseline_y - shift);
+                pending.tallest = pending.tallest.max(word.shaped.line_height).max(lh_min);
+                let mut inline = word.inline;
+                inline.bg_w = word.shaped.width;
                 pending.runs.push(PositionedRun {
                     x: x_start + pending.cur_x,
-                    width: shaped.width,
+                    width: word.shaped.width,
                     run: Run::Text {
-                        shaped: shaped.clone(),
-                        color: *color,
-                        underline: *underline,
-                        node_id: *node_id,
+                        shaped: word.shaped.clone(),
+                        color: word.color,
+                        underline: word.underline,
+                        node_id: word.node_id,
+                        inline,
                     },
                 });
-                pending.cur_x += shaped.width;
+                pending.aligns.push(word.align);
+                pending.last = Some((pending.runs.len() - 1, word.owner));
+                pending.nowrap_tail = word.nowrap;
+                pending.cur_x += word.shaped.width;
             }
-            Atom::Image { node_id, src, w, h } => {
+            Atom::Image {
+                node_id,
+                src,
+                w,
+                h,
+                inline,
+                nowrap,
+                align,
+                owner,
+            } => {
                 let img_h = (*h).max(16.0 * ctx.scale);
-                let fits = pending.cur_x == 0.0 || pending.cur_x + *w <= line_width;
-                if !fits {
-                    flush!();
+                let stick = *nowrap && pending.nowrap_tail;
+                if must_break(&pending, wraps, stick, *w, line_width) {
+                    flush_into(
+                        &mut pending,
+                        &mut lines,
+                        &mut y,
+                        line_width,
+                        lh_min,
+                        x_height,
+                        style.text_align,
+                    );
                 }
-                pending.max_h = pending.max_h.max(img_h);
-                pending.baseline = pending.baseline.max(img_h);
+                pending.ascent = pending.ascent.max(img_h + inline.shift);
+                pending.descent = pending.descent.max(-(inline.shift));
+                pending.tallest = pending.tallest.max(img_h);
+                let mut inline = *inline;
+                inline.bg_w = *w;
                 pending.runs.push(PositionedRun {
                     x: x_start + pending.cur_x,
                     width: *w,
@@ -1303,14 +1906,50 @@ fn build_lines(
                         src: src.clone(),
                         w: *w,
                         h: *h,
+                        inline,
                     },
                 });
+                pending.aligns.push(*align);
+                pending.last = Some((pending.runs.len() - 1, *owner));
+                pending.nowrap_tail = *nowrap;
                 pending.cur_x += *w;
             }
         }
     }
-    flush!();
+    flush_into(
+        &mut pending,
+        &mut lines,
+        &mut y,
+        line_width,
+        lh_min,
+        x_height,
+        style.text_align,
+    );
     (lines, y)
+}
+
+/// Whether the next atom, `width` wide, has to start a new line: the text
+/// wraps, the line has content it does not fit after, and the atom is not
+/// glued to what precedes it — or a preserved space is already hanging.
+fn must_break(pending: &Pending, wraps: bool, stick: bool, width: f32, line_width: f32) -> bool {
+    pending.hung || (wraps && !stick && pending.cur_x > 0.0 && pending.cur_x + width > line_width)
+}
+
+/// End the line in `pending`, and start the next one.
+fn flush_into(
+    pending: &mut Pending,
+    lines: &mut Vec<LineBox>,
+    y: &mut f32,
+    line_width: f32,
+    lh_min: f32,
+    x_height: f32,
+    align: TextAlign,
+) {
+    if let Some(line) = pending.take_line(y, line_width, lh_min, x_height, align) {
+        lines.push(line);
+    } else {
+        *pending = Pending::default();
+    }
 }
 
 // ---------------------------------------------------------------- tests
@@ -1961,14 +2600,54 @@ fn shift_box(b: &mut LayoutBox, dx: f32, dy: f32) {
     }
 }
 
+/// The stacking level of a box: its `z-index` when it is positioned, or a
+/// flex item (where `z-index` counts as well); else 0, however it is declared.
+fn z_level(style: &ComputedStyle, flex_item: bool) -> i32 {
+    let positioned = matches!(
+        style.position,
+        uf_css::Position::Relative | uf_css::Position::Absolute | uf_css::Position::Fixed
+    );
+    match style.z_index {
+        ZIndex::Integer(z) if positioned || flex_item => z,
+        _ => 0,
+    }
+}
+
+/// Where a box's `overflow` cuts its content off: its padding box. `None`
+/// when neither axis clips; an axis that stays `visible` is unbounded.
+fn clip_rect(b: &LayoutBox) -> Option<Rect> {
+    let (x_clips, y_clips) = (b.style.overflow_x.clips(), b.style.overflow_y.clips());
+    if !x_clips && !y_clips {
+        return None;
+    }
+    let unbounded = |at: f32| (at - CLIP_UNBOUNDED, 2.0 * CLIP_UNBOUNDED);
+    let (x, w) = if x_clips {
+        (
+            b.rect.x - b.padding.left,
+            b.rect.w + b.padding.left + b.padding.right,
+        )
+    } else {
+        unbounded(b.rect.x)
+    };
+    let (y, h) = if y_clips {
+        (
+            b.rect.y - b.padding.top,
+            b.rect.h + b.padding.top + b.padding.bottom,
+        )
+    } else {
+        unbounded(b.rect.y)
+    };
+    Some(Rect { x, y, w, h })
+}
+
 // Apply absolute/fixed offset properties, shifting the laid-out subtree.
 fn apply_offsets(child: &mut LayoutBox, cx: f32, cy: f32, cw: f32, ch: f32, ctx: &Ctx) {
-    let off = &child.style.offsets;
+    let off = &child.style.used_offsets();
     let f = child.style.font_size;
     // left/right percentages resolve against the containing block's width,
     // top/bottom against its height
-    let res = |l: &Length| ctx.resolve_len(l, f, cw);
-    let res_v = |l: &Length| ctx.resolve_v(l, f, cw, Some(ch)).unwrap_or(0.0);
+    let res = |c: &CalcLength| ctx.resolve_used(c, f, cw);
+    let res_v = |c: &CalcLength| ctx.resolve_used_v(c, f, cw, Some(ch)).unwrap_or(0.0);
     let bb = child.border_box();
     let mut dx = 0.0;
     let mut dy = 0.0;
@@ -2839,5 +3518,867 @@ mod depth_cap_tests {
             })
             .unwrap();
         assert!(handle.join().is_ok());
+    }
+}
+
+/// Geometry of the properties this engine gained: `box-sizing`, `calc()`,
+/// min/max-height, visibility, overflow, z-index, the `white-space` modes, and
+/// what inline runs carry for the renderer.
+#[cfg(test)]
+mod css_layout_tests {
+    use super::*;
+    use uf_css::{BoxSizing, GradientDirection, Visibility};
+    use uf_dom::{append_child, append_text, Node, NodeKind};
+
+    fn make_text() -> TextSystem {
+        TextSystem::new()
+    }
+
+    /// `html > body` with `children` in the body.
+    fn doc_with(children: &[&NodeRef]) -> NodeRef {
+        let doc = Node::new(NodeKind::Document);
+        let html = Node::element("html");
+        let body = Node::element("body");
+        append_child(&doc, html.clone());
+        append_child(&html, body.clone());
+        for c in children {
+            append_child(&body, NodeRef::clone(c));
+        }
+        doc
+    }
+
+    /// An element with a `style` attribute.
+    fn styled(tag: &str, style: &str) -> NodeRef {
+        let n = Node::element(tag);
+        if let NodeKind::Element(e) = &mut n.borrow_mut().kind {
+            e.set_attr("style", style);
+        }
+        n
+    }
+
+    /// An element with `attrs`.
+    fn el(tag: &str, attrs: &[(&str, &str)]) -> NodeRef {
+        let n = Node::element(tag);
+        if let NodeKind::Element(e) = &mut n.borrow_mut().kind {
+            for (k, v) in attrs {
+                e.set_attr(k, v);
+            }
+        }
+        n
+    }
+
+    /// An element holding `text`.
+    fn with_text(node: &NodeRef, text: &str) -> NodeRef {
+        append_text(node, text);
+        node.clone()
+    }
+
+    /// Lay the document out at `width` under one author sheet.
+    fn lay(doc: &NodeRef, width: f32, text: &mut TextSystem, css: &str) -> LayoutResult {
+        let sheet = Stylesheet::parse(css);
+        layout(doc, &[&sheet], width, 600.0, 1.0, text, &HashMap::new())
+    }
+
+    /// The box laid out for the element `node`.
+    fn box_of<'a>(r: &'a LayoutResult, node: &NodeRef) -> Option<&'a LayoutBox> {
+        let id = node.borrow().id;
+        let mut found = None;
+        r.root.as_ref()?.walk(&mut |b| {
+            if b.node_id == id {
+                found = Some(b);
+            }
+        });
+        found
+    }
+
+    /// The text runs of a box, line by line flattened: (x, width, paint data).
+    fn words(b: &LayoutBox) -> Vec<(f32, f32, InlinePaint)> {
+        b.all_lines
+            .iter()
+            .flat_map(|line| line.runs.iter())
+            .filter_map(|run| match &run.run {
+                Run::Text { .. } => Some((run.x, run.width, *run.run.inline())),
+                Run::Image { .. } => None,
+            })
+            .collect()
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.01
+    }
+
+    #[test]
+    fn border_box_sizes_include_padding_and_border() {
+        // <div style="box-sizing: border-box; width: 200px; height: 100px;
+        //              padding: 20px; border: 5px solid black">
+        let d = styled(
+            "div",
+            "box-sizing: border-box; width: 200px; height: 100px; padding: 20px; border: 5px solid black",
+        );
+        let r = lay(&doc_with(&[&d]), 800.0, &mut make_text(), "");
+        let d = box_of(&r, &d).unwrap();
+        assert_eq!(d.style.box_sizing, BoxSizing::BorderBox);
+        assert_eq!(d.rect.w, 200.0 - 40.0 - 10.0);
+        assert_eq!(d.rect.h, 100.0 - 40.0 - 10.0);
+        assert_eq!(d.border_box().w, 200.0);
+        assert_eq!(d.border_box().h, 100.0);
+
+        // the initial `content-box` adds the frame to the declared size instead
+        let d = styled(
+            "div",
+            "width: 200px; height: 100px; padding: 20px; border: 5px solid black",
+        );
+        let r = lay(&doc_with(&[&d]), 800.0, &mut make_text(), "");
+        let d = box_of(&r, &d).unwrap();
+        assert_eq!(d.rect.w, 200.0);
+        assert_eq!(d.border_box().w, 250.0);
+
+        // a frame wider than the size leaves no content, never a negative one
+        let d = styled("div", "box-sizing: border-box; width: 10px; padding: 20px");
+        let r = lay(&doc_with(&[&d]), 800.0, &mut make_text(), "");
+        assert_eq!(box_of(&r, &d).unwrap().rect.w, 0.0);
+
+        // min/max-width are border-box sizes too
+        let d = styled(
+            "div",
+            "box-sizing: border-box; max-width: 100px; padding: 10px",
+        );
+        let r = lay(&doc_with(&[&d]), 800.0, &mut make_text(), "");
+        assert_eq!(box_of(&r, &d).unwrap().rect.w, 80.0);
+
+        // a percentage, and centering by auto margins: the border box is centered
+        let d = styled(
+            "div",
+            "box-sizing: border-box; width: 50%; padding: 16px; margin: 0 auto",
+        );
+        let r = lay(&doc_with(&[&d]), 800.0, &mut make_text(), "");
+        let d = box_of(&r, &d).unwrap();
+        assert_eq!(d.rect.w, 392.0 - 32.0);
+        assert_eq!(d.border_box().w, 392.0);
+        assert_eq!(d.border_box().x, 8.0 + (784.0 - 392.0) / 2.0);
+    }
+
+    #[test]
+    fn calc_resolves_against_the_containing_block() {
+        // the body's content box is 784 wide
+        let d = styled(
+            "div",
+            "width: calc(100% - 40px); margin-left: calc(1em + 10px); \
+             padding-right: calc(50% - 300px); font-size: 20px",
+        );
+        let r = lay(&doc_with(&[&d]), 800.0, &mut make_text(), "");
+        let d = box_of(&r, &d).unwrap();
+        assert!(close(d.rect.w, 784.0 - 40.0));
+        assert!(close(d.margin.left, 20.0 + 10.0));
+        assert!(close(d.padding.right, 392.0 - 300.0));
+        assert!(close(d.rect.x, 8.0 + 30.0));
+
+        // heights: a percentage is of a definite containing height, and
+        // `auto` below an indefinite one
+        let inner = styled("div", "height: calc(50% - 20px)");
+        let outer = with_text(&styled("div", "height: 400px"), "");
+        append_child(&outer, inner.clone());
+        let r = lay(&doc_with(&[&outer]), 800.0, &mut make_text(), "");
+        assert_eq!(box_of(&r, &inner).unwrap().rect.h, 180.0);
+        let inner = with_text(&styled("div", "height: calc(50% - 20px)"), "x");
+        let outer = Node::element("div");
+        append_child(&outer, inner.clone());
+        let r = lay(&doc_with(&[&outer]), 800.0, &mut make_text(), "");
+        assert!(box_of(&r, &inner).unwrap().rect.h > 10.0); // its text's height
+                                                            // a sum without a percentage needs no containing height
+        let inner = styled("div", "height: calc(100px + 1em)");
+        let outer = Node::element("div");
+        append_child(&outer, inner.clone());
+        let r = lay(&doc_with(&[&outer]), 800.0, &mut make_text(), "");
+        assert_eq!(box_of(&r, &inner).unwrap().rect.h, 116.0);
+
+        // a relative offset by calc()
+        let rel = styled(
+            "div",
+            "position: relative; top: calc(50% - 10px); left: calc(1rem + 4px)",
+        );
+        let outer = styled("div", "height: 200px");
+        append_child(&outer, rel.clone());
+        let r = lay(&doc_with(&[&outer]), 800.0, &mut make_text(), "");
+        let rel = box_of(&r, &rel).unwrap();
+        assert!(close(rel.rect.y, 8.0 + 90.0));
+        assert!(close(rel.rect.x, 8.0 + 20.0));
+    }
+
+    #[test]
+    fn min_and_max_height_clamp_the_content_height() {
+        let mut text = make_text();
+        // a short box grows to `min-height`
+        let d = with_text(&styled("div", "min-height: 120px"), "x");
+        let r = lay(&doc_with(&[&d]), 800.0, &mut text, "");
+        assert_eq!(box_of(&r, &d).unwrap().rect.h, 120.0);
+
+        // a tall box stops at `max-height`; its content is laid out regardless
+        let d = with_text(
+            &styled("div", "max-height: 30px"),
+            "one two three four five six seven eight nine ten eleven twelve",
+        );
+        let r = lay(&doc_with(&[&d]), 200.0, &mut text, "");
+        let b = box_of(&r, &d).unwrap();
+        assert!(b.all_lines.len() > 1);
+        assert_eq!(b.rect.h, 30.0);
+        let last = b.all_lines.last().unwrap();
+        assert!(
+            last.y + last.height > b.rect.y + b.rect.h,
+            "the text overflows"
+        );
+
+        // `min-height` wins over `max-height`; `height` is a floor
+        for (style, want) in [
+            ("min-height: 80px; max-height: 40px", 80.0),
+            ("height: 50px; min-height: 80px", 80.0),
+            ("height: 50px; max-height: 30px", 30.0),
+            ("max-height: none", 0.0),
+        ] {
+            let d = styled("div", style);
+            let r = lay(&doc_with(&[&d]), 800.0, &mut text, "");
+            assert_eq!(box_of(&r, &d).unwrap().rect.h, want, "{style}");
+        }
+
+        // a percentage is of a definite containing height ...
+        let inner = styled("div", "min-height: 50%");
+        let outer = styled("div", "height: 400px");
+        append_child(&outer, inner.clone());
+        let r = lay(&doc_with(&[&outer]), 800.0, &mut text, "");
+        assert_eq!(box_of(&r, &inner).unwrap().rect.h, 200.0);
+        // ... where `max-height` only ever makes a box shorter
+        let inner = styled("div", "height: 300px; max-height: 25%");
+        let outer = styled("div", "height: 400px");
+        append_child(&outer, inner.clone());
+        let r = lay(&doc_with(&[&outer]), 800.0, &mut text, "");
+        assert_eq!(box_of(&r, &inner).unwrap().rect.h, 100.0);
+        // ... and ignored below an indefinite one
+        let inner = styled("div", "height: 300px; max-height: 50%");
+        let outer = Node::element("div");
+        append_child(&outer, inner.clone());
+        let r = lay(&doc_with(&[&outer]), 800.0, &mut text, "");
+        assert_eq!(box_of(&r, &inner).unwrap().rect.h, 300.0);
+
+        // the next box moves down by the clamped height
+        let tall = with_text(&styled("div", "min-height: 90px"), "x");
+        let after = with_text(&styled("p", ""), "after");
+        let r = lay(&doc_with(&[&tall, &after]), 800.0, &mut text, "");
+        let (tall, after) = (box_of(&r, &tall).unwrap(), box_of(&r, &after).unwrap());
+        assert!(close(after.rect.y - after.margin.top, tall.rect.y + 90.0));
+    }
+
+    #[test]
+    fn visibility_hidden_keeps_the_box_but_not_its_content() {
+        let mut text = make_text();
+        // <div style="visibility: hidden; width: 100px; height: 50px">text<p>child</p></div>
+        let hidden = with_text(
+            &styled("div", "visibility: hidden; width: 100px; height: 50px"),
+            "text",
+        );
+        append_child(&hidden, with_text(&Node::element("p"), "child"));
+        let after = with_text(&styled("p", ""), "after");
+        let r = lay(&doc_with(&[&hidden, &after]), 800.0, &mut text, "");
+        let b = box_of(&r, &hidden).unwrap();
+        assert_eq!(b.style.visibility, Visibility::Hidden);
+        assert!(b.all_lines.is_empty(), "no text is laid out in it");
+        assert!(b.children.is_empty(), "nor is any child box");
+        assert_eq!((b.rect.w, b.rect.h), (100.0, 50.0));
+        // ... and the box keeps its space
+        let after = box_of(&r, &after).unwrap();
+        assert!(close(after.rect.y - after.margin.top, b.rect.y + 50.0));
+
+        // without a size it is an empty box, padding and all
+        let hidden = with_text(&styled("div", "visibility: hidden; padding: 6px"), "text");
+        let r = lay(&doc_with(&[&hidden]), 800.0, &mut text, "");
+        let b = box_of(&r, &hidden).unwrap();
+        assert_eq!(b.rect.h, 0.0);
+        assert_eq!(b.border_box().h, 12.0);
+        // `collapse` hides the same way
+        let hidden = with_text(&styled("div", "visibility: collapse"), "text");
+        let r = lay(&doc_with(&[&hidden]), 800.0, &mut text, "");
+        assert!(box_of(&r, &hidden).unwrap().all_lines.is_empty());
+
+        // an inline element leaves no words, and the text closes over them
+        let p = Node::element("p");
+        append_text(&p, "aa ");
+        append_child(
+            &p,
+            with_text(&styled("span", "visibility: hidden"), "hidden"),
+        );
+        append_text(&p, " bb");
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let words = words(box_of(&r, &p).unwrap());
+        assert_eq!(words.len(), 2, "only `aa` and `bb`");
+        let spec = FontSpec {
+            size_px: 16.0,
+            weight: 400,
+            italic: false,
+            family: uf_text::FamilyKind::Sans,
+        };
+        let space = text.space_width(&spec);
+        assert!(close(words[1].0 - words[0].0 - words[0].1, space));
+    }
+
+    #[test]
+    fn overflow_records_the_padding_box_clip() {
+        let mut text = make_text();
+        // nothing clips by default
+        let d = with_text(&styled("div", ""), "x");
+        let r = lay(&doc_with(&[&d]), 800.0, &mut text, "");
+        assert!(box_of(&r, &d).unwrap().clip.is_none());
+
+        let d = styled(
+            "div",
+            "overflow: hidden; width: 200px; height: 100px; padding: 10px; border: 4px solid black",
+        );
+        let r = lay(&doc_with(&[&d]), 800.0, &mut text, "");
+        let b = box_of(&r, &d).unwrap();
+        let clip = b.clip.unwrap();
+        assert!((close(clip.x, b.rect.x - 10.0)) && close(clip.w, b.rect.w + 20.0));
+        assert!((close(clip.y, b.rect.y - 10.0)) && close(clip.h, b.rect.h + 20.0));
+        // the padding box, not the border box
+        assert!(clip.w < b.border_box().w && clip.h < b.border_box().h);
+
+        // `clip` cuts one axis off and leaves the other unbounded
+        let d = styled("div", "overflow-x: clip");
+        let r = lay(&doc_with(&[&d]), 800.0, &mut text, "");
+        let clip = box_of(&r, &d).unwrap().clip.unwrap();
+        assert!(close(clip.x, 8.0) && close(clip.w, 784.0));
+        assert_eq!((clip.y, clip.h), (-CLIP_UNBOUNDED, 2.0 * CLIP_UNBOUNDED));
+
+        // every clipping keyword records one
+        for v in ["hidden", "auto", "scroll", "clip"] {
+            let d = styled("div", &format!("overflow: {v}"));
+            let r = lay(&doc_with(&[&d]), 800.0, &mut text, "");
+            assert!(box_of(&r, &d).unwrap().clip.is_some(), "{v}");
+        }
+
+        // the box is not resized: its content still overflows
+        let d = with_text(
+            &styled("div", "overflow: hidden; height: 20px"),
+            "one two three four five six seven",
+        );
+        let r = lay(&doc_with(&[&d]), 120.0, &mut text, "");
+        let b = box_of(&r, &d).unwrap();
+        assert_eq!(b.rect.h, 20.0);
+        let last = b.all_lines.last().unwrap();
+        assert!(last.y + last.height > b.rect.y + 20.0);
+        // a box that shows its overflow still grows to fit it, as before
+        let d = with_text(
+            &styled("div", "height: 20px"),
+            "one two three four five six seven",
+        );
+        let r = lay(&doc_with(&[&d]), 120.0, &mut text, "");
+        assert!(box_of(&r, &d).unwrap().rect.h > 20.0);
+
+        // nested boxes each carry their own
+        let inner = styled("div", "overflow: hidden; height: 10px");
+        let outer = styled("div", "overflow: auto");
+        append_child(&outer, inner.clone());
+        let r = lay(&doc_with(&[&outer]), 800.0, &mut text, "");
+        assert!(box_of(&r, &inner).unwrap().clip.is_some());
+    }
+
+    #[test]
+    fn z_index_is_recorded_for_positioned_boxes() {
+        let mut text = make_text();
+        for (style, want) in [
+            ("position: absolute; z-index: 10", 10),
+            ("position: relative; z-index: -1", -1),
+            // not positioned: tree order, whatever `z-index` says
+            ("z-index: 5", 0),
+            ("position: absolute; z-index: 2.6", 3),
+        ] {
+            let d = styled("div", style);
+            let r = lay(&doc_with(&[&d]), 800.0, &mut text, "");
+            assert_eq!(box_of(&r, &d).unwrap().z_index, want, "{style}");
+        }
+        // a fixed box is laid out apart, with its level
+        let d = styled("div", "position: fixed; z-index: 7");
+        let r = lay(&doc_with(&[&d]), 800.0, &mut text, "");
+        assert_eq!(r.fixed[0].z_index, 7);
+        // a flex item stacks by its `z-index` too
+        let flex = styled("div", "display: flex");
+        for style in ["z-index: 3", "z-index: -2", ""] {
+            append_child(&flex, styled("div", style));
+        }
+        let r = lay(&doc_with(&[&flex]), 800.0, &mut text, "");
+        let levels: Vec<i32> = box_of(&r, &flex)
+            .unwrap()
+            .children
+            .iter()
+            .map(|c| c.z_index)
+            .collect();
+        assert_eq!(levels, [3, -2, 0]);
+    }
+
+    fn font_16() -> FontSpec {
+        FontSpec {
+            size_px: 16.0,
+            weight: 400,
+            italic: false,
+            family: uf_text::FamilyKind::Sans,
+        }
+    }
+
+    /// True if `runs` holds `n` runs side by side with nothing between them.
+    fn glued(runs: &[PositionedRun], n: usize) -> bool {
+        runs.windows(n)
+            .any(|w| w.windows(2).all(|p| close(p[1].x, p[0].x + p[0].width)))
+    }
+
+    #[test]
+    fn nowrap_never_wraps() {
+        let mut text = make_text();
+        let long = "the quick brown fox jumps over the lazy dog again and again and again";
+        // the text wraps by default ...
+        let p = with_text(&Node::element("p"), long);
+        let r = lay(&doc_with(&[&p]), 200.0, &mut text, "");
+        assert!(box_of(&r, &p).unwrap().all_lines.len() > 1);
+        // ... and stays on one line under `nowrap`, past the edge of its box
+        let p = with_text(&styled("p", "white-space: nowrap"), long);
+        let r = lay(&doc_with(&[&p]), 200.0, &mut text, "");
+        let b = box_of(&r, &p).unwrap();
+        assert_eq!(b.all_lines.len(), 1);
+        let last = b.all_lines[0].runs.last().unwrap();
+        assert!(last.x + last.width > b.rect.x + b.rect.w);
+        // an explicit break still breaks
+        let p = styled("p", "white-space: nowrap");
+        append_text(&p, "aaa");
+        append_child(&p, Node::element("br"));
+        append_text(&p, "bbb");
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        assert_eq!(box_of(&r, &p).unwrap().all_lines.len(), 2);
+        // it is inherited
+        let d = styled("div", "white-space: nowrap");
+        append_child(&d, with_text(&Node::element("p"), long));
+        let r = lay(&doc_with(&[&d]), 200.0, &mut text, "");
+        let lines = &r.root.as_ref().unwrap().children[0].children[0].children[0].all_lines;
+        assert_eq!(lines.len(), 1);
+        // a `nowrap` span in wrapping text stays whole while the rest wraps:
+        // the pieces of a long URL sit side by side on one line
+        let url = "https://example.com/a/b/c";
+        let paragraph = |span_style: &str| {
+            let p = Node::element("p");
+            append_text(&p, "one two three four ");
+            append_child(&p, with_text(&styled("span", span_style), url));
+            append_text(&p, " eight nine ten eleven twelve");
+            p
+        };
+        let p = paragraph("");
+        let r = lay(&doc_with(&[&p]), 150.0, &mut text, "");
+        let b = box_of(&r, &p).unwrap();
+        assert!(b.all_lines.len() > 1);
+        assert!(
+            !b.all_lines.iter().any(|l| glued(&l.runs, 7)),
+            "a plain long token breaks at its slashes"
+        );
+        let p = paragraph("white-space: nowrap");
+        let r = lay(&doc_with(&[&p]), 150.0, &mut text, "");
+        let b = box_of(&r, &p).unwrap();
+        assert!(b.all_lines.len() > 1, "the paragraph still wraps");
+        let line = b
+            .all_lines
+            .iter()
+            .find(|l| glued(&l.runs, 7))
+            .expect("the URL on one line");
+        let last = line.runs.last().unwrap();
+        assert!(last.x + last.width > b.rect.x + b.rect.w);
+    }
+
+    #[test]
+    fn pre_wrap_keeps_spaces_and_newlines_and_wraps() {
+        let mut text = make_text();
+        let space = text.space_width(&font_16());
+        let p = with_text(&styled("p", "white-space: pre-wrap"), "a  b\n c");
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let b = box_of(&r, &p).unwrap();
+        let lines = &b.all_lines;
+        assert_eq!(lines.len(), 2, "the newline breaks");
+        let (a, second) = (&lines[0].runs[0], &lines[0].runs[1]);
+        assert!(
+            close(second.x - a.x - a.width, 2.0 * space),
+            "both spaces are kept"
+        );
+        // the new line starts with the space that precedes `c`
+        assert!(close(lines[1].runs[0].x, b.rect.x + space));
+        // by default the same text is `a b c` on one line, one space apart
+        let p = with_text(&Node::element("p"), "a  b\n c");
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let b = box_of(&r, &p).unwrap();
+        assert_eq!(b.all_lines.len(), 1);
+        let (a, second, c) = (
+            &b.all_lines[0].runs[0],
+            &b.all_lines[0].runs[1],
+            &b.all_lines[0].runs[2],
+        );
+        assert!(close(second.x - a.x - a.width, space));
+        assert!(close(c.x - second.x - second.width, space));
+        // and `pre-wrap` wraps too
+        let p = with_text(
+            &styled("p", "white-space: pre-wrap"),
+            "one  two  three  four  five  six  seven  eight  nine  ten",
+        );
+        let r = lay(&doc_with(&[&p]), 160.0, &mut text, "");
+        assert!(box_of(&r, &p).unwrap().all_lines.len() > 1);
+    }
+
+    #[test]
+    fn pre_line_keeps_newlines_and_collapses_spaces() {
+        let mut text = make_text();
+        let space = text.space_width(&font_16());
+        let p = with_text(&styled("p", "white-space: pre-line"), "a  b\n\n c");
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let b = box_of(&r, &p).unwrap();
+        let lines = &b.all_lines;
+        // `a b`, a blank line, `c`
+        assert_eq!(lines.len(), 3);
+        assert!(lines[1].runs.is_empty());
+        let (a, second) = (&lines[0].runs[0], &lines[0].runs[1]);
+        assert!(
+            close(second.x - a.x - a.width, space),
+            "the spaces collapse"
+        );
+        assert!(
+            close(lines[2].runs[0].x, b.rect.x),
+            "no indent from the space"
+        );
+        // it wraps
+        let p = with_text(
+            &styled("p", "white-space: pre-line"),
+            "one two three four five six seven eight nine ten eleven twelve",
+        );
+        let r = lay(&doc_with(&[&p]), 160.0, &mut text, "");
+        assert!(box_of(&r, &p).unwrap().all_lines.len() > 1);
+    }
+
+    #[test]
+    fn inline_runs_carry_their_elements_paint_data() {
+        let mut text = make_text();
+        let yellow = Color::rgb(255, 255, 0);
+        // <p>aa <span style="background: yellow; text-decoration: line-through">bb cc</span> dd</p>
+        let span = with_text(
+            &styled("span", "background: yellow; text-decoration: line-through"),
+            "bb cc",
+        );
+        let p = Node::element("p");
+        append_text(&p, "aa ");
+        append_child(&p, span);
+        append_text(&p, " dd");
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let ws = words(box_of(&r, &p).unwrap());
+        assert_eq!(ws.len(), 4);
+        let plain = (Color::TRANSPARENT, false);
+        assert_eq!((ws[0].2.background, ws[0].2.line_through), plain);
+        assert_eq!((ws[3].2.background, ws[3].2.line_through), plain);
+        for w in &ws[1..3] {
+            assert_eq!((w.2.background, w.2.line_through), (yellow, true));
+            assert!(close(w.2.font_px, 16.0));
+        }
+        // the background covers the span's own spaces, and only those
+        let space = text.space_width(&font_16());
+        assert!(
+            close(ws[1].2.bg_w, ws[1].1 + space),
+            "{} vs {}",
+            ws[1].2.bg_w,
+            ws[1].1 + space
+        );
+        // ... and the span's background stops with the span: the space after
+        // `cc` is the <p>'s, and nothing follows `dd`
+        for i in [2, 3] {
+            assert!(close(ws[i].2.bg_w, ws[i].1), "word {i}");
+        }
+        // (the <p>'s own space after `aa` extends that word, which paints nothing)
+        assert!(close(ws[0].2.bg_w, ws[0].1 + space));
+        // a nested inline element shows the outer background
+        let outer = styled("span", "background: yellow");
+        append_child(&outer, with_text(&Node::element("b"), "x"));
+        let p = append_inline(&Node::element("p"), &[&outer]);
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        assert_eq!(words(box_of(&r, &p).unwrap())[0].2.background, yellow);
+        // a block's own background is not repeated behind its words
+        let d = with_text(&styled("div", "background: pink"), "x");
+        let r = lay(&doc_with(&[&d]), 800.0, &mut text, "");
+        assert_eq!(
+            words(box_of(&r, &d).unwrap())[0].2.background,
+            Color::TRANSPARENT
+        );
+        // the words of a link are underlined, and its image carries the paint data
+        let a = el("a", &[("href", "https://e.test/")]);
+        append_text(&a, "link");
+        let p = append_inline(&Node::element("p"), &[&a]);
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let run = &box_of(&r, &p).unwrap().all_lines[0].runs[0];
+        assert!(matches!(
+            &run.run,
+            Run::Text {
+                underline: true,
+                ..
+            }
+        ));
+    }
+
+    /// A `p` holding the inline elements `inner`, and nothing else.
+    fn append_inline(p: &NodeRef, inner: &[&NodeRef]) -> NodeRef {
+        for node in inner {
+            append_child(p, (*node).clone());
+        }
+        p.clone()
+    }
+
+    #[test]
+    fn inline_background_covers_every_line() {
+        let mut text = make_text();
+        let yellow = Color::rgb(255, 255, 0);
+        // <p style="width: 120px">xx <span style="background: yellow">aa bb cc dd ee</span> yy</p>
+        let span = with_text(&styled("span", "background: yellow"), "aa bb cc dd ee");
+        let p = styled("p", "width: 120px");
+        append_text(&p, "xx ");
+        append_child(&p, span);
+        append_text(&p, " yy");
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let b = box_of(&r, &p).unwrap();
+        assert!(b.all_lines.len() > 1, "the span wraps");
+        let painted = |line: &LineBox| {
+            line.runs
+                .iter()
+                .filter(|run| run.run.inline().background == yellow)
+                .count()
+        };
+        let on_first = painted(&b.all_lines[0]);
+        let on_last = painted(b.all_lines.last().unwrap());
+        assert!(
+            on_first > 0 && on_last > 0,
+            "{on_first} and {on_last} yellow runs"
+        );
+        assert_eq!(
+            b.all_lines.iter().map(painted).sum::<usize>(),
+            5,
+            "each word once"
+        );
+    }
+
+    #[test]
+    fn vertical_align_moves_runs_off_the_baseline() {
+        let mut text = make_text();
+        let plain = with_text(&Node::element("p"), "xy");
+        let r = lay(&doc_with(&[&plain]), 800.0, &mut text, "");
+        let flat = box_of(&r, &plain).unwrap().all_lines[0].clone();
+
+        // <p>x<sup>2</sup>y</p>: raised, in a smaller font, and the line grows
+        // above the baseline to hold it
+        let sup = with_text(&Node::element("sup"), "2");
+        let p = Node::element("p");
+        append_text(&p, "x");
+        append_child(&p, sup);
+        append_text(&p, "y");
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let b = box_of(&r, &p).unwrap();
+        let ws = words(b);
+        assert!(close(ws[1].2.shift, 0.34 * ws[1].2.font_px));
+        assert!(ws[1].2.font_px < 16.0, "`font-size: smaller`");
+        assert_eq!((ws[0].2.shift, ws[2].2.shift), (0.0, 0.0));
+        assert!(b.all_lines[0].baseline > flat.baseline);
+        assert!(b.all_lines[0].height > flat.height);
+
+        // <sub> is lowered: the line grows below an unmoved baseline
+        let sub = with_text(&Node::element("sub"), "2");
+        let p = Node::element("p");
+        append_text(&p, "x");
+        append_child(&p, sub);
+        append_text(&p, "y");
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let b = box_of(&r, &p).unwrap();
+        assert!(words(b)[1].2.shift < 0.0);
+        assert!(close(b.all_lines[0].baseline, flat.baseline));
+        assert!(b.all_lines[0].height > flat.height);
+
+        // explicit lengths, and a percentage of the line height
+        for (value, want) in [("5px", 5.0), ("-3px", -3.0), ("50%", 0.5 * flat.height)] {
+            let span = with_text(&styled("span", &format!("vertical-align: {value}")), "2");
+            let p = Node::element("p");
+            append_text(&p, "x");
+            append_child(&p, span);
+            append_text(&p, "y");
+            let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+            let shift = words(box_of(&r, &p).unwrap())[1].2.shift;
+            assert!(close(shift, want), "{value}: {shift}");
+        }
+        // nested raises add up
+        let inner = with_text(&styled("span", "vertical-align: super"), "y");
+        let outer = styled("span", "vertical-align: super");
+        append_child(&outer, inner);
+        let p = append_inline(&Node::element("p"), &[&outer]);
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let raised = words(box_of(&r, &p).unwrap())[0].2.shift;
+        assert!(close(raised, 2.0 * 0.34 * 16.0), "{raised}");
+    }
+
+    #[test]
+    fn vertical_align_places_an_image_against_the_line() {
+        let mut text = make_text();
+        // a line of text with an image 20x8 in the middle of it
+        let line_with = |align: &str| {
+            let img = el(
+                "img",
+                &[
+                    ("src", "pic.png"),
+                    ("width", "20"),
+                    ("height", "8"),
+                    ("style", &format!("vertical-align: {align}")),
+                ],
+            );
+            let p = Node::element("p");
+            append_text(&p, "x ");
+            append_child(&p, img);
+            append_text(&p, " y");
+            p
+        };
+        // Where the image sits: (its top, its bottom, the line's baseline and
+        // height), all from the top of the line.
+        let mut image_box = |p: &NodeRef| {
+            let r = lay(&doc_with(&[p]), 800.0, &mut text, "");
+            let line = &box_of(&r, p).unwrap().all_lines[0];
+            let shift = line.runs[1].run.inline().shift;
+            let top = line.baseline - (8.0 + shift);
+            (top, top + 8.0, line.baseline, line.height)
+        };
+        // a line of the same text without the image
+        let (_, _, baseline, height) = image_box(&with_text(&Node::element("p"), "x y"));
+        assert!(close(height, 21.6), "{height}");
+
+        // on the baseline: the image's bottom is the baseline, however the
+        // image is placed by default
+        let (top, bottom, _, _) = image_box(&line_with("baseline"));
+        assert!(close(bottom, baseline) && close(top, baseline - 8.0));
+        // `top`: the top of the line
+        let (top, bottom, _, _) = image_box(&line_with("top"));
+        assert!(close(top, 0.0) && close(bottom, 8.0), "{top}..{bottom}");
+        // `bottom`: the bottom of the line the text alone would make
+        let (top, bottom, _, _) = image_box(&line_with("bottom"));
+        assert!(
+            close(bottom, height) && close(top, height - 8.0),
+            "{top}..{bottom}"
+        );
+        // `middle`: its centre half an x-height (8px) above the baseline
+        let (top, bottom, mid_baseline, _) = image_box(&line_with("middle"));
+        assert!(close(top + 4.0, mid_baseline - 4.0), "{top}..{bottom}");
+        // none of them changes the line's own baseline or height
+        for align in ["top", "bottom", "middle"] {
+            let (_, _, b, h) = image_box(&line_with(align));
+            assert!(
+                close(b, baseline) && close(h, height),
+                "{align}: {b} in {h}"
+            );
+        }
+    }
+
+    #[test]
+    fn gradients_reach_the_box() {
+        let mut text = make_text();
+        let d = styled(
+            "div",
+            "background: linear-gradient(to right, red 10%, blue)",
+        );
+        let r = lay(&doc_with(&[&d]), 800.0, &mut text, "");
+        let style = &box_of(&r, &d).unwrap().style;
+        let g = style.background_gradient.as_ref().unwrap();
+        assert_eq!(g.direction, GradientDirection::Angle(90.0));
+        assert_eq!(g.stops.len(), 2);
+        assert_eq!(style.background_color, Color::TRANSPARENT);
+        assert!(style.background_image.is_none());
+        // from a variable, and with a stop that follows the box's own colour
+        let css = ":root { --bg: linear-gradient(currentColor, blue); } \
+                   div { color: rgb(0, 128, 0); background: var(--bg); }";
+        let d = Node::element("div");
+        let r = lay(&doc_with(&[&d]), 800.0, &mut text, css);
+        let style = &box_of(&r, &d).unwrap().style;
+        assert_eq!(
+            style.background_gradient.as_ref().unwrap().stops[0].color,
+            style.color
+        );
+        // an image is still an image
+        let d = styled("div", "background: red url(a.png)");
+        let r = lay(&doc_with(&[&d]), 800.0, &mut text, "");
+        let style = &box_of(&r, &d).unwrap().style;
+        assert_eq!(style.background_image.as_deref(), Some("a.png"));
+        assert!(style.background_gradient.is_none());
+    }
+
+    #[test]
+    fn custom_properties_and_selectors_drive_layout() {
+        let mut text = make_text();
+        let css = ":root { --wide: 300px; --gap: 100px; } \
+                   div { width: var(--wide); } \
+                   li + li { min-height: 77px; } \
+                   li:first-child { margin-top: var(--gap); } \
+                   [data-x] { width: 123px; }";
+        let d = Node::element("div");
+        let items: Vec<NodeRef> = (0..3)
+            .map(|_| with_text(&Node::element("li"), "x"))
+            .collect();
+        let ul = Node::element("ul");
+        for item in &items {
+            append_child(&ul, item.clone());
+        }
+        let x = el("div", &[("data-x", "")]);
+        let r = lay(&doc_with(&[&d, &ul, &x]), 800.0, &mut text, css);
+        assert!(
+            close(box_of(&r, &d).unwrap().rect.w, 300.0),
+            "var() in a rule"
+        );
+        let natural = box_of(&r, &items[0]).unwrap().rect.h;
+        assert!(natural < 77.0, "one line of text: {natural}");
+        for (i, item) in items.iter().enumerate() {
+            let b = box_of(&r, item).unwrap();
+            assert_eq!(b.rect.h, if i == 0 { natural } else { 77.0 }, "li {i}");
+            assert_eq!(b.margin.top, if i == 0 { 100.0 } else { 0.0 }, "li {i}");
+        }
+        assert!(close(box_of(&r, &x).unwrap().rect.w, 123.0), "[data-x]");
+    }
+
+    #[test]
+    fn ua_sup_mark_s_and_th_reach_layout() {
+        let mut text = make_text();
+        let yellow = Color::rgb(255, 255, 0);
+        // <p>aa <mark>bb</mark> <s>cc</s> <sup>dd</sup></p>
+        let p = Node::element("p");
+        append_text(&p, "aa ");
+        append_child(&p, with_text(&Node::element("mark"), "bb"));
+        append_text(&p, " ");
+        append_child(&p, with_text(&Node::element("s"), "cc"));
+        append_text(&p, " ");
+        append_child(&p, with_text(&Node::element("sup"), "dd"));
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let runs: Vec<&PositionedRun> = box_of(&r, &p)
+            .unwrap()
+            .all_lines
+            .iter()
+            .flat_map(|line| line.runs.iter())
+            .collect();
+        let paint = |i: usize| *runs[i].run.inline();
+        let color = |i: usize| match &runs[i].run {
+            Run::Text { color, .. } => *color,
+            _ => panic!("expected text"),
+        };
+        assert_eq!(paint(1).background, yellow, "<mark> is highlighted");
+        assert_eq!(color(1), Color::BLACK, "... in black");
+        assert_eq!(
+            (paint(2).background, paint(2).line_through),
+            (Color::TRANSPARENT, true)
+        );
+        assert!(paint(3).shift > 0.0 && paint(3).font_px < 16.0, "<sup>");
+        assert_eq!(
+            (paint(0).background, paint(0).line_through, paint(0).shift),
+            (Color::TRANSPARENT, false, 0.0)
+        );
+        // <th> is centred
+        let th = with_text(&Node::element("th"), "head");
+        let table = Node::element("table");
+        let tr = Node::element("tr");
+        append_child(&tr, th.clone());
+        append_child(&table, tr);
+        let r = lay(&doc_with(&[&table]), 800.0, &mut text, "");
+        assert_eq!(box_of(&r, &th).unwrap().style.text_align, TextAlign::Center);
     }
 }

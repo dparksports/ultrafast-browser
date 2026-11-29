@@ -30,6 +30,9 @@ u, ins { text-decoration: underline; }
 s, strike, del { text-decoration: line-through; }
 small { font-size: 0.8em; }
 big { font-size: 1.2em; }
+sup { font-size: smaller; vertical-align: super; }
+sub { font-size: smaller; vertical-align: sub; }
+mark { background: yellow; color: black; }
 
 a { color: rgb(0, 0, 238); text-decoration: underline; }
 
@@ -54,7 +57,7 @@ br { display: inline; }
 table, thead, tbody, tfoot { display: block; }
 tr { display: flex; }
 td, th { display: block; padding: 2px 8px; }
-th { font-weight: bold; }
+th { font-weight: bold; text-align: center; }
 caption { display: block; text-align: center; }
 
 form, fieldset, legend { display: block; }
