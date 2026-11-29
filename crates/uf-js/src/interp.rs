@@ -2,6 +2,17 @@
 //! builtin methods (String/Array), with receivers captured at property-get
 //! time. DOM bindings are injected by the host as native functions.
 //!
+//! What parses but does not run yet. Each of these is a runtime error naming
+//! the feature, raised when the code is reached, never a parse error:
+//! regular expression literals (no RegExp engine); tagged templates (the
+//! template object would need an array with a `raw` property); getters and
+//! setters, in object literals and in classes; classes with `extends`,
+//! `super`, fields, private names or static blocks; generators and async
+//! generators; `for await`; `with` statements; ES modules (`import`,
+//! `export`, `import()`, `import.meta`); BigInt literals; awaiting a Promise.
+//! An `async` function without an awaited Promise runs synchronously, as do
+//! `await` of, and `??`-style defaults for, values that are already settled.
+//!
 //! Nothing here recurses in proportion to what a script builds: shared
 //! cells free their contents through an iterative teardown (see
 //! `teardown`), string conversion stops at a nesting limit, and strings
@@ -14,7 +25,10 @@ use std::fmt::Write as _;
 use std::ops::Deref;
 use std::rc::Rc;
 
-use crate::parser::{Expr, ForInit, FuncDef, Prop, Stmt, VarKind};
+use crate::parser::{
+    Arg, ArrayElem, AssignOp, ChainStep, ClassDef, ClassMember, Expr, FnKind, ForInit, ForTarget,
+    FuncDef, OptChain, PatElem, Pattern, Prop, PropDef, PropKey, Stmt, VarKind,
+};
 use uf_dom::NodeRef;
 
 // ---------------------------------------------------------------- values
@@ -530,12 +544,43 @@ pub fn fmt_num(n: f64) -> String {
 
 // ---------------------------------------------------------------- interp
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// How a statement ended: normally, or with an abrupt completion that
+/// propagates to the enclosing function (`return`), loop or labelled
+/// statement (`break`, `continue`: of the statement its label names).
+#[derive(Debug, Clone, PartialEq)]
 enum Flow {
     Normal,
     Return,
-    Break,
-    Continue,
+    Break(Option<String>),
+    Continue(Option<String>),
+}
+
+/// What a loop does with the way its body ended.
+enum Step {
+    /// Run the next iteration.
+    Next,
+    /// End the loop.
+    End,
+    /// The completion is not the loop's own: it propagates.
+    Out(Value, Flow),
+}
+
+/// Whether a `break`/`continue` is for the loop itself: unlabelled, or
+/// labelled with one of the labels on the loop.
+fn own_label(label: &Option<String>, labels: &[String]) -> bool {
+    match label {
+        None => true,
+        Some(l) => labels.contains(l),
+    }
+}
+
+fn step_of((v, f): (Value, Flow), labels: &[String]) -> Step {
+    match &f {
+        Flow::Normal => Step::Next,
+        Flow::Break(l) if own_label(l, labels) => Step::End,
+        Flow::Continue(l) if own_label(l, labels) => Step::Next,
+        _ => Step::Out(v, f),
+    }
 }
 
 /// Recursion budget shared by JS calls, nested statements and nested
@@ -763,8 +808,10 @@ impl Interp {
         match stmt {
             Stmt::ClassDecl(def) => {
                 // declare the class value (constructor + methods attached at construction)
-                let v = self.eval(&Expr::Class(def.clone()), env)?;
-                env.declare(&def.name, v);
+                let v = self.make_class(def, env)?;
+                if let Some(name) = &def.name {
+                    env.declare(name, v);
+                }
                 Ok((Value::Undefined, Flow::Normal))
             }
             Stmt::Empty => Ok((Value::Undefined, Flow::Normal)),
@@ -773,13 +820,13 @@ impl Interp {
                 Ok((v, Flow::Normal))
             }
             Stmt::Var(decls, kind) => {
-                for (binding, init) in decls {
-                    let v = match init {
+                for d in decls {
+                    let v = match &d.init {
                         Some(e) => self.eval(e, env)?,
                         None => Value::Undefined,
                     };
                     // var hoists to function scope; let/const are block-scoped
-                    self.bind(binding.clone(), v, *kind, env)?;
+                    self.bind(&d.pattern, v, *kind, env)?;
                 }
                 Ok((Value::Undefined, Flow::Normal))
             }
@@ -796,30 +843,28 @@ impl Interp {
                     Ok((Value::Undefined, Flow::Normal))
                 }
             }
-            Stmt::While { c, body } => {
+            Stmt::While { c, body, labels } => {
                 loop {
                     // every iteration is budgeted, whatever the body is
                     self.burn()?;
                     if !self.eval(c, env)?.truthy() {
                         break;
                     }
-                    let (v, f) = self.exec_stmt(body, env)?;
-                    match f {
-                        Flow::Break => break,
-                        Flow::Return => return Ok((v, Flow::Return)),
-                        _ => {}
+                    match step_of(self.exec_stmt(body, env)?, labels) {
+                        Step::Next => {}
+                        Step::End => break,
+                        Step::Out(v, f) => return Ok((v, f)),
                     }
                 }
                 Ok((Value::Undefined, Flow::Normal))
             }
-            Stmt::DoWhile { c, body } => {
+            Stmt::DoWhile { c, body, labels } => {
                 loop {
                     self.burn()?;
-                    let (v, f) = self.exec_stmt(body, env)?;
-                    match f {
-                        Flow::Break => break,
-                        Flow::Return => return Ok((v, Flow::Return)),
-                        _ => {}
+                    match step_of(self.exec_stmt(body, env)?, labels) {
+                        Step::Next => {}
+                        Step::End => break,
+                        Step::Out(v, f) => return Ok((v, f)),
                     }
                     if !self.eval(c, env)?.truthy() {
                         break;
@@ -850,46 +895,62 @@ impl Interp {
                 let mut last = Value::Undefined;
                 for case in &cases[start..] {
                     let (v, f) = self.exec_block(&case.body, &senv)?;
-                    if matches!(f, Flow::Return | Flow::Continue) {
+                    // only an unlabelled `break` ends the switch itself
+                    if f != Flow::Normal && f != Flow::Break(None) {
                         return Ok((v, f));
                     }
                     if !matches!(v, Value::Undefined) {
                         last = v;
                     }
-                    // `break` ends the switch itself
-                    if f == Flow::Break {
+                    if f == Flow::Break(None) {
                         break;
                     }
                 }
                 Ok((last, Flow::Normal))
             }
-            Stmt::ForOf {
-                decl,
-                iterable,
+            Stmt::ForIn {
+                target,
+                obj,
                 body,
+                labels,
             } => {
-                let it_val = self.eval(iterable, env)?;
-                let items: Vec<Value> = match &it_val {
-                    Value::Array(a) => a.borrow().clone(),
-                    Value::Str(s) => s.chars().map(|c| Value::Str(c.into())).collect(),
-                    other => {
-                        return Err(format!("{} is not iterable", self.describe(other)));
-                    }
-                };
-                for item in items {
+                let o = self.eval(obj, env)?;
+                for key in for_in_keys(&o) {
                     self.burn()?;
                     let loop_env = Env::new(Some(env.clone()));
-                    if let Some((kind, name)) = decl {
-                        match kind {
-                            VarKind::Var => loop_env.declare_var(name, item.clone()),
-                            _ => loop_env.declare(name, item.clone()),
-                        }
+                    self.bind_for_target(target, Value::Str(key), env, &loop_env)?;
+                    match step_of(self.exec_stmt(body, &loop_env)?, labels) {
+                        Step::Next => {}
+                        Step::End => break,
+                        Step::Out(v, f) => return Ok((v, f)),
                     }
-                    let (v, f) = self.exec_stmt(body, &loop_env)?;
-                    match f {
-                        Flow::Break => break,
-                        Flow::Return => return Ok((v, Flow::Return)),
-                        _ => {}
+                }
+                Ok((Value::Undefined, Flow::Normal))
+            }
+            Stmt::ForOf {
+                target,
+                iter,
+                body,
+                is_await,
+                labels,
+            } => {
+                if *is_await {
+                    return Err("`for await` is not supported yet".into());
+                }
+                let it_val = self.eval(iter, env)?;
+                let mut items = self.make_iter(&it_val)?;
+                loop {
+                    self.burn()?;
+                    // an exhausted iterable ends the loop
+                    let Some(item) = items.next(self)? else {
+                        break;
+                    };
+                    let loop_env = Env::new(Some(env.clone()));
+                    self.bind_for_target(target, item, env, &loop_env)?;
+                    match step_of(self.exec_stmt(body, &loop_env)?, labels) {
+                        Step::Next => {}
+                        Step::End => break,
+                        Step::Out(v, f) => return Ok((v, f)),
                     }
                 }
                 Ok((Value::Undefined, Flow::Normal))
@@ -899,16 +960,17 @@ impl Interp {
                 cond,
                 update,
                 body,
+                labels,
             } => {
                 let loop_env = Env::new(Some(env.clone()));
                 match init {
                     Some(ForInit::Var(decls, kind)) => {
-                        for (binding, e) in decls {
-                            let v = match e {
+                        for d in decls {
+                            let v = match &d.init {
                                 Some(e) => self.eval(e, &loop_env)?,
                                 None => Value::Undefined,
                             };
-                            self.bind(binding.clone(), v, *kind, &loop_env)?;
+                            self.bind(&d.pattern, v, *kind, &loop_env)?;
                         }
                     }
                     Some(ForInit::Expr(e)) => {
@@ -925,11 +987,10 @@ impl Interp {
                     if !go_on {
                         break;
                     }
-                    let (v, f) = self.exec_stmt(body, &loop_env)?;
-                    match f {
-                        Flow::Break => break,
-                        Flow::Return => return Ok((v, Flow::Return)),
-                        _ => {}
+                    match step_of(self.exec_stmt(body, &loop_env)?, labels) {
+                        Step::Next => {}
+                        Step::End => break,
+                        Step::Out(v, f) => return Ok((v, f)),
                     }
                     if let Some(u) = update {
                         self.eval(u, &loop_env)?;
@@ -948,8 +1009,8 @@ impl Interp {
                 let block_env = Env::new(Some(env.clone()));
                 self.exec_block(stmts, &block_env)
             }
-            Stmt::Break => Ok((Value::Undefined, Flow::Break)),
-            Stmt::Continue => Ok((Value::Undefined, Flow::Continue)),
+            Stmt::Break(label) => Ok((Value::Undefined, Flow::Break(label.clone()))),
+            Stmt::Continue(label) => Ok((Value::Undefined, Flow::Continue(label.clone()))),
             Stmt::Throw(e) => {
                 let v = self.eval(e, env)?;
                 Err(self.to_string(&v)?)
@@ -966,8 +1027,9 @@ impl Interp {
                     Err(msg) => match catch {
                         Some(catch_stmts) => {
                             let cenv = Env::new(Some(env.clone()));
+                            // the thrown value is bound to the catch clause's pattern
                             if let Some(cp) = param {
-                                cenv.declare(cp, Value::Str(msg));
+                                self.bind(cp, Value::Str(msg), VarKind::Let, &cenv)?;
                             }
                             self.exec_block(catch_stmts, &cenv)
                         }
@@ -985,6 +1047,20 @@ impl Interp {
                 }
                 outcome
             }
+            Stmt::Labeled { label, body } => {
+                let (v, f) = self.exec_stmt(body, env)?;
+                // `break label` ends here; anything else goes on outward
+                Ok(match f {
+                    Flow::Break(Some(l)) if *l == *label => (v, Flow::Normal),
+                    other => (v, other),
+                })
+            }
+            // parses, and is reported when it runs: see the module notes
+            Stmt::With { .. } => Err("`with` statements are not supported yet".into()),
+            Stmt::Using { .. } => Err("`using` declarations are not supported yet".into()),
+            Stmt::Import(_) | Stmt::Export(_) => Err("ES modules are not supported yet".into()),
+            // nothing to debug with
+            Stmt::Debugger => Ok((Value::Undefined, Flow::Normal)),
         }
     }
 
@@ -998,6 +1074,7 @@ impl Interp {
     fn eval_inner(&mut self, e: &Expr, env: &Rc<Env>) -> Result<Value, String> {
         match e {
             Expr::Num(v) => Ok(Value::Num(*v)),
+            Expr::BigInt(_) => Err("BigInt literals are not supported yet".into()),
             Expr::Str(s) => {
                 if s.len() > self.max_string_len {
                     return Err(INVALID_STRING_LENGTH.into());
@@ -1006,41 +1083,37 @@ impl Interp {
             }
             Expr::Bool(b) => Ok(Value::Bool(*b)),
             Expr::Null => Ok(Value::Null),
-            Expr::Undefined => Ok(Value::Undefined),
+            // functions declare `this` where they are called; an arrow's
+            // lookup finds the one of the function it is in
+            Expr::This => Ok(env.lookup("this").unwrap_or(Value::Undefined)),
+            Expr::NewTarget => Ok(env.lookup("new.target").unwrap_or(Value::Undefined)),
             Expr::Ident(name) => Ok(env.lookup(name).unwrap_or(Value::Undefined)),
-            Expr::Class(def) => Ok(Value::Class(Class::new(ClassVal {
-                name: def.name.clone(),
-                ctor: def.ctor.clone(),
-                methods: def.methods.clone(),
-                statics: def.statics.clone(),
-                env: env.clone(),
-            }))),
+            Expr::Paren(e) => self.eval(e, env),
+            Expr::Class(def) => self.make_class(def, env),
             Expr::Func(def) => Ok(Value::Function(Function::new(Closure {
                 def: def.clone(),
                 env: env.clone(),
                 this: None,
             }))),
-            Expr::Object(props) => {
-                let obj = Object::default();
-                for (k, v) in props {
-                    let val = self.eval(v, env)?;
-                    obj.borrow_mut().set(k, val);
-                }
-                Ok(Value::Object(obj))
-            }
+            Expr::Object(props) => self.object_literal(props, env),
             Expr::Array(items) => {
                 let mut vals = Vec::with_capacity(items.len());
                 for item in items {
-                    vals.push(self.eval(item, env)?);
+                    match item {
+                        // a hole
+                        None => vals.push(Value::Undefined),
+                        Some(ArrayElem::Expr(e)) => vals.push(self.eval(e, env)?),
+                        Some(ArrayElem::Spread(e)) => {
+                            let v = self.eval(e, env)?;
+                            self.spread_into(&v, &mut vals)?;
+                        }
+                    }
                 }
                 Ok(Value::Array(Array::new(vals)))
             }
             Expr::New { callee, args } => {
-                let mut vals = Vec::with_capacity(args.len());
-                for a in args {
-                    vals.push(self.eval(a, env)?);
-                }
                 let f = self.eval(callee, env)?;
+                let vals = self.eval_args(args, env)?;
                 self.construct(&f, vals)
             }
             Expr::Cond { c, t, f } => {
@@ -1057,7 +1130,10 @@ impl Interp {
                     ("&&", false) => Ok(lv),
                     ("||", true) => Ok(lv),
                     ("||", false) => self.eval(r, env),
-                    _ => unreachable!(),
+                    // `??`: the right side only for null and undefined
+                    ("??", _) if matches!(lv, Value::Undefined | Value::Null) => self.eval(r, env),
+                    ("??", _) => Ok(lv),
+                    _ => Err(format!("unknown operator {op}")),
                 }
             }
             Expr::Unary { op, e } => {
@@ -1070,6 +1146,7 @@ impl Interp {
                     "!" => Ok(Value::Bool(!v.truthy())),
                     "-" => Ok(Value::Num(-v.num())),
                     "+" => Ok(Value::Num(v.num())),
+                    "~" => Ok(Value::Num(f64::from(!to_int32(v.num())))),
                     "void" => Ok(Value::Undefined),
                     "typeof" => {
                         let is_undef_ident = if let Expr::Ident(n) = &**e {
@@ -1083,12 +1160,20 @@ impl Interp {
                             v.type_name().to_string()
                         }))
                     }
-                    // single-threaded engine: every awaited value is already
-                    // settled, so await just unwraps to the value
-                    "await" => Ok(v),
                     _ => Err(format!("unknown operator {op}")),
                 }
             }
+            // awaited values must already be settled: the engine has no
+            // event loop, so it cannot wait for a Promise
+            Expr::Await(e) => {
+                let v = self.eval(e, env)?;
+                if matches!(&v, Value::Object(o) if matches!(o.borrow().get("then"), Value::Function(_) | Value::Native(_)))
+                {
+                    return Err("awaiting a Promise is not supported yet".into());
+                }
+                Ok(v)
+            }
+            Expr::Yield { .. } => Err("generators are not supported yet".into()),
             Expr::Update { op, post, target } => {
                 let old = self.eval(target, env)?.num();
                 let new = if *op == "++" { old + 1.0 } else { old - 1.0 };
@@ -1104,49 +1189,47 @@ impl Interp {
                 let rv = self.eval(r, env)?;
                 self.binary(op, lv, rv)
             }
-            Expr::Assign { target, op, value } => {
-                let rhs = self.eval(value, env)?;
-                let final_v = if *op == "=" {
-                    rhs
-                } else {
-                    let cur = self.eval(target, env)?;
-                    self.binary(&op[0..1], cur, rhs)?
-                };
-                self.assign_to(target, final_v.clone(), env)?;
-                Ok(final_v)
+            Expr::Assign { target, op, value } => self.eval_assign(target, *op, value, env),
+            // a destructuring assignment evaluates to the value assigned
+            Expr::Destructure { pattern, value } => {
+                let v = self.eval(value, env)?;
+                self.destructure(pattern, v.clone(), env, &mut |it, name, v| {
+                    assign_name(it, name, v, env)
+                })?;
+                Ok(v)
+            }
+            // the comma operator: each operand, the value of the last
+            Expr::Seq(items) => {
+                let mut last = Value::Undefined;
+                for item in items {
+                    last = self.eval(item, env)?;
+                }
+                Ok(last)
             }
             Expr::Member { obj, prop } => {
                 let ov = self.eval(obj, env)?;
-                let key = match prop {
-                    Prop::Ident(name) => name.clone(),
-                    Prop::Computed(ix) => {
-                        let v = self.eval(ix, env)?;
-                        self.to_string(&v)?
-                    }
-                };
+                let key = self.prop_key(prop, env)?;
                 self.get_member(&ov, &key)
             }
-            Expr::Call { callee, args } => {
-                let mut vals = Vec::with_capacity(args.len());
-                for a in args {
-                    vals.push(self.eval(a, env)?);
+            Expr::OptChain(oc) => self.eval_chain(oc, env),
+            Expr::Template(t) => {
+                let mut out = String::new();
+                for (i, q) in t.quasis.iter().enumerate() {
+                    self.push_str(&mut out, &q.cooked)?;
+                    if let Some(e) = t.exprs.get(i) {
+                        let v = self.eval(e, env)?;
+                        let s = self.text_of(&v)?;
+                        self.push_str(&mut out, &s)?;
+                    }
                 }
-                // method call: evaluate the receiver once, bind `this`
-                if let Expr::Member { obj, prop } = &**callee {
-                    let ov = self.eval(obj, env)?;
-                    let key = match prop {
-                        Prop::Ident(name) => name.clone(),
-                        Prop::Computed(ix) => {
-                            let v = self.eval(ix, env)?;
-                            self.to_string(&v)?
-                        }
-                    };
-                    let f = self.get_member(&ov, &key)?;
-                    return self.call_value(&f, vals, Some(ov));
-                }
-                let f = self.eval(callee, env)?;
-                self.call_value(&f, vals, None)
+                Ok(Value::Str(out))
             }
+            Expr::Call { callee, args } => self.eval_call(callee, args, env),
+            // these parse, and are reported when they run: see the module notes
+            Expr::Super => Err("`super` is not supported yet".into()),
+            Expr::Import(_) | Expr::ImportMeta => Err("ES modules are not supported yet".into()),
+            Expr::TaggedTemplate(_) => Err("tagged templates are not supported yet".into()),
+            Expr::Regex(_) => Err("regular expressions are not supported yet".into()),
         }
     }
 
@@ -1164,6 +1247,21 @@ impl Interp {
             "*" => Value::Num(lv.num() * rv.num()),
             "/" => Value::Num(lv.num() / rv.num()),
             "%" => Value::Num(lv.num() % rv.num()),
+            "**" => Value::Num(js_pow(lv.num(), rv.num())),
+            // the bitwise and shift operators work on 32-bit integers
+            "&" | "|" | "^" | "<<" | ">>" | ">>>" => {
+                let (a, b) = (to_int32(lv.num()), to_uint32(rv.num()));
+                let n: f64 = match op {
+                    "&" => f64::from(a & b as i32),
+                    "|" => f64::from(a | b as i32),
+                    "^" => f64::from(a ^ b as i32),
+                    "<<" => f64::from(a.wrapping_shl(b)),
+                    ">>" => f64::from(a.wrapping_shr(b)),
+                    // the result is unsigned
+                    _ => f64::from((a as u32).wrapping_shr(b)),
+                };
+                Value::Num(n)
+            }
             "<" | ">" | "<=" | ">=" => {
                 let cmp = match (&lv, &rv) {
                     // compared in place: no copy of either string
@@ -1234,13 +1332,7 @@ impl Interp {
     fn eval_delete(&mut self, e: &Expr, env: &Rc<Env>) -> Result<Value, String> {
         if let Expr::Member { obj, prop } = e {
             let ov = self.eval(obj, env)?;
-            let key = match prop {
-                Prop::Ident(name) => name.clone(),
-                Prop::Computed(ix) => {
-                    let v = self.eval(ix, env)?;
-                    self.to_string(&v)?
-                }
-            };
+            let key = self.prop_key(prop, env)?;
             match &ov {
                 Value::Object(o) => {
                     o.borrow_mut().remove(&key);
@@ -1271,13 +1363,7 @@ impl Interp {
             }
             Expr::Member { obj, prop } => {
                 let ov = self.eval(obj, env)?;
-                let key = match prop {
-                    Prop::Ident(name) => name.clone(),
-                    Prop::Computed(ix) => {
-                        let v = self.eval(ix, env)?;
-                        self.to_string(&v)?
-                    }
-                };
+                let key = self.prop_key(prop, env)?;
                 self.set_member(&ov, &key, value)
             }
             _ => Err("invalid assignment target".into()),
@@ -1442,6 +1528,11 @@ impl Interp {
             }
             Value::Str(s) => {
                 let recv = s.clone();
+                // an index reads the character at that position
+                if let Ok(i) = key.parse::<usize>() {
+                    let ch = s.chars().nth(i).map(|c| Value::Str(c.to_string()));
+                    return Ok(ch.unwrap_or(Value::Undefined));
+                }
                 match key {
                     "length" => Ok(Value::Num(s.chars().count() as f64)),
                     "toUpperCase" => Ok(native("toUpperCase", move |it, _a| {
@@ -1585,6 +1676,15 @@ impl Interp {
         match f {
             Value::Native(n) => (n.f)(self, args),
             Value::Function(cl) => {
+                // a generator's body runs only as it is iterated
+                if cl.def.is_generator {
+                    return Err(if cl.def.is_async {
+                        "async generators are not supported yet"
+                    } else {
+                        "generators are not supported yet"
+                    }
+                    .into());
+                }
                 self.enter()?;
                 let r = self.call_closure(cl, args, this);
                 self.depth -= 1;
@@ -1607,14 +1707,28 @@ impl Interp {
     /// Bind arguments and default values to a closure's parameters.
     fn bind_params(&mut self, cl: &Closure, args: &[Value], env: &Rc<Env>) -> Result<(), String> {
         for (i, p) in cl.def.params.iter().enumerate() {
-            let v = match args.get(i) {
-                Some(v) => v.clone(),
-                None => match &p.default {
-                    Some(d) => self.eval(d, env)?,
-                    None => Value::Undefined,
-                },
+            if p.rest {
+                // the remaining arguments, as an array
+                let rest: Vec<Value> = args.iter().skip(i).cloned().collect();
+                self.bind(
+                    &p.pattern,
+                    Value::Array(Array::new(rest)),
+                    VarKind::Var,
+                    env,
+                )?;
+                break;
+            }
+            // a missing argument, or an undefined one, takes the default value
+            let given = match args.get(i) {
+                Some(v) if !matches!(v, Value::Undefined) => Some(v.clone()),
+                _ => None,
             };
-            env.declare(&p.name, v);
+            let v = match (given, &p.default) {
+                (Some(v), _) => v,
+                (None, Some(d)) => self.eval(d, env)?,
+                (None, None) => Value::Undefined,
+            };
+            self.bind(&p.pattern, v, VarKind::Var, env)?;
         }
         Ok(())
     }
@@ -1629,9 +1743,11 @@ impl Interp {
     ) -> Result<Value, String> {
         let env = Env::new_function(Some(cl.env.clone()));
         self.bind_params(cl, &args, &env)?;
-        // call-site receiver wins over creation-time binding
-        if let Some(t) = &this {
-            env.declare("this", t.clone());
+        if cl.def.kind != FnKind::Arrow {
+            // call-site receiver, or none; an arrow looks `this` up in the
+            // function it is in instead
+            env.declare("this", this.unwrap_or(Value::Undefined));
+            env.declare("new.target", Value::Undefined);
         }
         match self.exec_block(&cl.def.body, &env)? {
             (v, Flow::Return) => Ok(v),
@@ -1710,8 +1826,8 @@ where
 }
 
 impl Interp {
-    /// `new F(args)`: fresh object as `this`; constructor returning an object
-    /// wins, otherwise the fresh object comes back.
+    /// `new F(args)`: fresh object as `this`; a constructor returning an
+    /// object wins, otherwise the fresh object comes back.
     pub fn construct(&mut self, f: &Value, args: Vec<Value>) -> Result<Value, String> {
         match f {
             Value::Class(cv) => {
@@ -1726,20 +1842,37 @@ impl Interp {
                     obj.borrow_mut().set(mname, clos);
                 }
                 obj.borrow_mut().ctor = Some(f.clone());
-                // run the constructor with this = fresh
+                let fresh = Value::Object(obj);
+                // run the constructor with this = fresh, new.target = the class
                 if let Some(ctor) = &cv.ctor {
-                    let clos = Value::Function(Function::new(Closure {
+                    if ctor.is_generator {
+                        return Err("generators are not supported yet".into());
+                    }
+                    let cl = Rc::new(Closure {
                         def: Rc::new(ctor.clone()),
                         env: cv.env.clone(),
                         this: None,
-                    }));
-                    self.call_value(&clos, args, Some(Value::Object(obj.clone())))?;
+                    });
+                    self.enter()?;
+                    let r = self.construct_closure(&cl, args, fresh.clone(), f.clone());
+                    self.depth -= 1;
+                    r?;
                 }
-                Ok(Value::Object(obj))
+                Ok(fresh)
             }
             Value::Function(cl) => {
+                // methods and arrows cannot be constructed
+                if cl.def.kind != FnKind::Function {
+                    return Err(format!("{} is not a constructor", self.describe(f)));
+                }
+                if cl.def.is_generator {
+                    return Err("generators are not supported yet".into());
+                }
                 self.enter()?;
-                let r = self.construct_closure(cl, args);
+                let obj = Object::default();
+                obj.borrow_mut().ctor = Some(f.clone());
+                let fresh = Value::Object(obj);
+                let r = self.construct_closure(cl, args, fresh.clone(), f.clone());
                 self.depth -= 1;
                 r
             }
@@ -1749,58 +1882,619 @@ impl Interp {
         }
     }
 
-    /// Plain-function constructor body; the caller owns the depth counter.
-    fn construct_closure(&mut self, cl: &Rc<Closure>, args: Vec<Value>) -> Result<Value, String> {
-        let obj = Object::default();
-        obj.borrow_mut().ctor = Some(Value::Function(Rc::clone(cl).into()));
-        let fresh = Value::Object(obj);
+    /// A function's body run as a constructor's: `this` is `fresh`, and
+    /// `new.target` is `new_target`. The caller owns the depth counter.
+    fn construct_closure(
+        &mut self,
+        cl: &Rc<Closure>,
+        args: Vec<Value>,
+        fresh: Value,
+        new_target: Value,
+    ) -> Result<Value, String> {
         let env = Env::new_function(Some(cl.env.clone()));
         self.bind_params(cl, &args, &env)?;
         env.declare("this", fresh.clone());
+        env.declare("new.target", new_target);
         let result = self.exec_block(&cl.def.body, &env)?;
         Ok(match result {
-            (v @ (Value::Object(_) | Value::DomNode(_)), Flow::Return) => v,
+            // a constructor returning an object (of any kind) yields that object
+            (
+                v @ (Value::Object(_)
+                | Value::Array(_)
+                | Value::Function(_)
+                | Value::Class(_)
+                | Value::DomNode(_)),
+                Flow::Return,
+            ) => v,
             _ => fresh,
         })
     }
 }
 
+/// What becomes of an identifier's part of a destructured value: declaring
+/// the identifier, or assigning to it.
+type Bind<'a> = &'a mut dyn FnMut(&mut Interp, &str, Value) -> Result<(), String>;
+
 impl Interp {
-    /// Bind a (possibly destructuring) pattern to a value.
+    /// Bind a (possibly destructuring) pattern to a value, declaring its
+    /// identifiers as `kind` declares them.
     pub fn bind(
         &mut self,
-        binding: crate::parser::Binding,
+        pattern: &Pattern,
         v: Value,
-        kind: crate::parser::VarKind,
+        kind: VarKind,
         env: &Rc<Env>,
     ) -> Result<(), String> {
-        use crate::parser::Binding as B;
-        let declare = |name: &str, val: Value, env: &Rc<Env>, kind: VarKind| match kind {
-            VarKind::Var => env.declare_var(name, val),
-            _ => env.declare(name, val),
+        self.destructure(pattern, v, env, &mut |_, name, v| match kind {
+            VarKind::Var => {
+                env.declare_var(name, v);
+                Ok(())
+            }
+            _ => {
+                env.declare(name, v);
+                Ok(())
+            }
+        })
+    }
+
+    /// Give each leaf of `pattern` its part of `value`.
+    fn destructure(
+        &mut self,
+        pattern: &Pattern,
+        value: Value,
+        env: &Rc<Env>,
+        bind: Bind<'_>,
+    ) -> Result<(), String> {
+        self.enter()?;
+        let r = self.destructure_inner(pattern, value, env, bind);
+        self.depth -= 1;
+        r
+    }
+
+    fn destructure_inner(
+        &mut self,
+        pattern: &Pattern,
+        value: Value,
+        env: &Rc<Env>,
+        bind: Bind<'_>,
+    ) -> Result<(), String> {
+        match pattern {
+            Pattern::Ident(name) => bind(self, name, value),
+            // an assignment to a member expression
+            Pattern::Member { obj, prop } => {
+                let ov = self.eval(obj, env)?;
+                let key = self.prop_key(prop, env)?;
+                self.set_member(&ov, &key, value)
+            }
+            Pattern::Object { props, rest } => {
+                let mut used: Vec<String> = Vec::new();
+                for (key, elem) in props {
+                    let k = self.key_string(key, env)?;
+                    used.push(k.clone());
+                    let part = self.get_member(&value, &k)?;
+                    let v = self.with_default(elem, part, env)?;
+                    self.destructure(&elem.target, v, env, &mut *bind)?;
+                }
+                if let Some(rest) = rest {
+                    // what was not destructured
+                    let left = Object::default();
+                    for (k, v) in own_props(&value) {
+                        if !used.contains(&k) {
+                            left.borrow_mut().set(&k, v);
+                        }
+                    }
+                    self.destructure(&rest.target, Value::Object(left), env, &mut *bind)?;
+                }
+                Ok(())
+            }
+            Pattern::Array { elems, rest } => {
+                let mut items = self.make_iter(&value)?;
+                let mut exhausted = false;
+                for elem in elems {
+                    // once the iterable runs out, the elements still due are undefined
+                    let item = if exhausted {
+                        None
+                    } else {
+                        match items.next(self)? {
+                            Some(v) => Some(v),
+                            None => {
+                                exhausted = true;
+                                None
+                            }
+                        }
+                    };
+                    if let Some(elem) = elem {
+                        let v = self.with_default(elem, item.unwrap_or(Value::Undefined), env)?;
+                        self.destructure(&elem.target, v, env, &mut *bind)?;
+                    }
+                }
+                if let Some(rest) = rest {
+                    // the items not destructured
+                    let mut left = Vec::new();
+                    if !exhausted {
+                        while let Some(v) = items.next(self)? {
+                            self.burn()?;
+                            left.push(v);
+                        }
+                    }
+                    self.destructure(
+                        &rest.target,
+                        Value::Array(Array::new(left)),
+                        env,
+                        &mut *bind,
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// A pattern element's value: the default value when the value is undefined.
+    fn with_default(&mut self, elem: &PatElem, v: Value, env: &Rc<Env>) -> Result<Value, String> {
+        match (&elem.default, v) {
+            (Some(d), Value::Undefined) => self.eval(d, env),
+            (_, v) => Ok(v),
+        }
+    }
+
+    /// Give the loop variable of a `for-in`/`for-of` its value.
+    fn bind_for_target(
+        &mut self,
+        target: &ForTarget,
+        value: Value,
+        env: &Rc<Env>,
+        loop_env: &Rc<Env>,
+    ) -> Result<(), String> {
+        match target {
+            ForTarget::Decl(pattern, kind) => {
+                self.destructure(pattern, value, loop_env, &mut |_, name, v| {
+                    match kind {
+                        VarKind::Var => loop_env.declare_var(name, v),
+                        _ => loop_env.declare(name, v),
+                    }
+                    Ok(())
+                })
+            }
+            ForTarget::Pattern(pattern) => {
+                self.destructure(pattern, value, env, &mut |it, name, v| {
+                    assign_name(it, name, v, env)
+                })
+            }
+            ForTarget::Expr(e) => self.assign_to(e, value, env),
+        }
+    }
+
+    /// An assignment. The target's reference is evaluated once, before the
+    /// value.
+    fn eval_assign(
+        &mut self,
+        target: &Expr,
+        op: AssignOp,
+        value: &Expr,
+        env: &Rc<Env>,
+    ) -> Result<Value, String> {
+        // where a member target is written
+        let member = match target {
+            Expr::Member { .. } => Some(self.member_ref(target, env)?),
+            _ => None,
         };
-        match binding {
-            B::Ident(name) => {
-                declare(&name, v, env, kind);
-                Ok(())
+        let assign = |it: &mut Interp, v: Value| match &member {
+            Some((obj, key)) => it.set_member(obj, key, v),
+            None => it.assign_to(target, v, env),
+        };
+        match op {
+            AssignOp::Set => {
+                let rhs = self.eval(value, env)?;
+                assign(self, rhs.clone())?;
+                Ok(rhs)
             }
-            B::Object(pairs) => {
-                for (prop, local) in pairs {
-                    let item = self.get_member(&v, &prop)?;
-                    declare(&local, item, env, kind);
-                }
-                Ok(())
+            AssignOp::Binary(bin) => {
+                // the old value is read once the right side is evaluated
+                let rhs = self.eval(value, env)?;
+                let cur = self.read_target(&member, target, env)?;
+                let v = self.binary(bin, cur, rhs)?;
+                assign(self, v.clone())?;
+                Ok(v)
             }
-            B::Array(names) => {
-                let arr = match &v {
-                    Value::Array(a) => a.borrow().clone(),
-                    _ => return Err("array destructuring requires an array".into()),
+            AssignOp::Logical(logic) => {
+                // the right side is evaluated, and assigned, only when the
+                // operator does not short-circuit
+                let cur = self.read_target(&member, target, env)?;
+                let short = match logic {
+                    "&&" => !cur.truthy(),
+                    "||" => cur.truthy(),
+                    // `??=`
+                    _ => !matches!(cur, Value::Undefined | Value::Null),
                 };
-                for (i, n) in names.into_iter().enumerate() {
-                    let item = arr.get(i).cloned().unwrap_or(Value::Undefined);
-                    declare(&n, item, env, kind);
+                if short {
+                    return Ok(cur);
                 }
-                Ok(())
+                let rhs = self.eval(value, env)?;
+                assign(self, rhs.clone())?;
+                Ok(rhs)
+            }
+        }
+    }
+
+    /// The value at an assignment target; `member` is where its reference resolved to.
+    fn read_target(
+        &mut self,
+        member: &Option<(Value, String)>,
+        target: &Expr,
+        env: &Rc<Env>,
+    ) -> Result<Value, String> {
+        match member {
+            Some((obj, key)) => self.get_member(obj, key),
+            None => self.eval(target, env),
+        }
+    }
+
+    /// Where a member assignment writes: its object and key.
+    fn member_ref(&mut self, target: &Expr, env: &Rc<Env>) -> Result<(Value, String), String> {
+        let Expr::Member { obj, prop } = target else {
+            unreachable!("a member target")
+        };
+        let obj = self.eval(obj, env)?;
+        let key = self.prop_key(prop, env)?;
+        Ok((obj, key))
+    }
+
+    /// A call. The receiver of a method call becomes `this`.
+    fn eval_call(&mut self, callee: &Expr, args: &[Arg], env: &Rc<Env>) -> Result<Value, String> {
+        if let Expr::Member { obj, prop } = callee {
+            let ov = self.eval(obj, env)?;
+            let key = self.prop_key(prop, env)?;
+            let vals = self.eval_args(args, env)?;
+            let f = self.get_member(&ov, &key)?;
+            return self.call_value(&f, vals, Some(ov));
+        }
+        let f = self.eval(callee, env)?;
+        let vals = self.eval_args(args, env)?;
+        self.call_value(&f, vals, None)
+    }
+
+    /// The values of arguments, with `...` spreading what it names.
+    fn eval_args(&mut self, args: &[Arg], env: &Rc<Env>) -> Result<Vec<Value>, String> {
+        let mut vals = Vec::with_capacity(args.len());
+        for a in args {
+            match a {
+                Arg::Expr(e) => vals.push(self.eval(e, env)?),
+                Arg::Spread(e) => {
+                    let v = self.eval(e, env)?;
+                    self.spread_into(&v, &mut vals)?;
+                }
+            }
+        }
+        Ok(vals)
+    }
+
+    /// An optional chain: `undefined` once its base, or a step of it, is
+    /// null or undefined.
+    fn eval_chain(&mut self, oc: &OptChain, env: &Rc<Env>) -> Result<Value, String> {
+        // a function is called with `this` = what it was read from
+        let (mut v, mut this) = match &*oc.base {
+            Expr::Member { obj, prop } => {
+                let ov = self.eval(obj, env)?;
+                let key = self.prop_key(prop, env)?;
+                let f = self.get_member(&ov, &key)?;
+                (f, Some(ov))
+            }
+            base => (self.eval(base, env)?, None),
+        };
+        if matches!(v, Value::Undefined | Value::Null) {
+            return Ok(Value::Undefined);
+        }
+        for st in &oc.steps {
+            match st {
+                ChainStep::Member(prop) => {
+                    let key = self.prop_key(prop, env)?;
+                    let next = self.get_member(&v, &key)?;
+                    this = Some(v);
+                    v = next;
+                }
+                ChainStep::Call(args) => {
+                    let vals = self.eval_args(args, env)?;
+                    v = self.call_value(&v, vals, this.take())?;
+                }
+                ChainStep::Template(_) => {
+                    return Err("tagged templates are not supported yet".into())
+                }
+            }
+        }
+        Ok(v)
+    }
+
+    /// An object literal.
+    fn object_literal(&mut self, props: &[PropDef], env: &Rc<Env>) -> Result<Value, String> {
+        let obj = Object::default();
+        for p in props {
+            match p {
+                PropDef::KeyValue { key, value } => {
+                    let k = self.key_string(key, env)?;
+                    let v = self.eval(value, env)?;
+                    obj.borrow_mut().set(&k, v);
+                }
+                PropDef::Shorthand { name, .. } => {
+                    let v = env.lookup(name).unwrap_or(Value::Undefined);
+                    obj.borrow_mut().set(name, v);
+                }
+                PropDef::Method { key, def } => {
+                    let k = self.key_string(key, env)?;
+                    let f = Value::Function(Function::new(Closure {
+                        def: def.clone(),
+                        env: env.clone(),
+                        this: None,
+                    }));
+                    obj.borrow_mut().set(&k, f);
+                }
+                PropDef::Spread(e) => {
+                    let v = self.eval(e, env)?;
+                    for (k, v) in own_props(&v) {
+                        obj.borrow_mut().set(&k, v);
+                    }
+                }
+                PropDef::Get { .. } | PropDef::Set { .. } => {
+                    return Err(
+                        "getters and setters in object literals are not supported yet".into(),
+                    );
+                }
+            }
+        }
+        Ok(Value::Object(obj))
+    }
+
+    /// The string a property key names; a computed key is evaluated.
+    fn key_string(&mut self, key: &PropKey, env: &Rc<Env>) -> Result<String, String> {
+        match key {
+            PropKey::Name(name) => Ok(name.clone()),
+            PropKey::Computed(e) => {
+                let v = self.eval(e, env)?;
+                self.to_string(&v)
+            }
+            PropKey::Private(_) => Err("private class members are not supported yet".into()),
+        }
+    }
+
+    /// The string a member access reads.
+    fn prop_key(&mut self, prop: &Prop, env: &Rc<Env>) -> Result<String, String> {
+        match prop {
+            Prop::Ident(name) => Ok(name.clone()),
+            Prop::Computed(e) => {
+                let v = self.eval(e, env)?;
+                self.to_string(&v)
+            }
+            Prop::Private(_) => Err("private class members are not supported yet".into()),
+        }
+    }
+
+    /// The items of `v`, in order, appended to `out`: what `...v` spreads.
+    fn spread_into(&mut self, v: &Value, out: &mut Vec<Value>) -> Result<(), String> {
+        let mut items = self.make_iter(v)?;
+        while let Some(item) = items.next(self)? {
+            self.burn()?;
+            out.push(item);
+        }
+        Ok(())
+    }
+
+    /// An iterator over `v`: an array, a string, an array-like object (one
+    /// with a `length`), or an object with a `next` method (the engine has
+    /// no symbols, so `Symbol.iterator` cannot tell an iterator apart).
+    fn make_iter(&mut self, v: &Value) -> Result<Items, String> {
+        match v {
+            Value::Array(a) => Ok(Items::Array(a.borrow().clone().into_iter())),
+            Value::Str(s) => Ok(Items::Chars(s.chars().collect::<Vec<_>>().into_iter())),
+            Value::Object(o) => {
+                // an array-like: its `length` properties `0..length`
+                let length = o.borrow().get("length");
+                if !matches!(length, Value::Undefined) {
+                    let n = length.num();
+                    let len = if n.is_nan() || n <= 0.0 {
+                        0
+                    } else {
+                        n as usize
+                    };
+                    return Ok(Items::ArrayLike {
+                        obj: o.clone(),
+                        len,
+                        next: 0,
+                    });
+                }
+                let next = o.borrow().get("next");
+                if matches!(next, Value::Function(_) | Value::Native(_)) {
+                    return Ok(Items::Iterator {
+                        obj: v.clone(),
+                        next,
+                        done: false,
+                    });
+                }
+                Err(format!("{} is not iterable", self.describe(v)))
+            }
+            _ => Err(format!("{} is not iterable", self.describe(v))),
+        }
+    }
+
+    /// The class value of a class definition: its constructor, methods and
+    /// static methods. The rest of the class grammar parses, and is reported here.
+    fn make_class(&mut self, def: &ClassDef, env: &Rc<Env>) -> Result<Value, String> {
+        if def.heritage.is_some() {
+            return Err("classes with `extends` are not supported yet".into());
+        }
+        let mut ctor = None;
+        let mut methods = Vec::new();
+        let mut statics = Vec::new();
+        for m in &def.members {
+            match m {
+                ClassMember::Method {
+                    key,
+                    def: f,
+                    is_static,
+                } => {
+                    // a computed key is evaluated as the class is defined
+                    let name = self.key_string(key, env)?;
+                    let f = f.as_ref().clone();
+                    if *is_static {
+                        statics.push((name, f));
+                    } else if f.kind == FnKind::Constructor {
+                        ctor = Some(f);
+                    } else {
+                        methods.push((name, f));
+                    }
+                }
+                ClassMember::Get { .. } | ClassMember::Set { .. } => {
+                    return Err("getters and setters in classes are not supported yet".into());
+                }
+                ClassMember::Field { .. } => {
+                    return Err("class fields are not supported yet".into())
+                }
+                ClassMember::StaticBlock(_) => {
+                    return Err("class static blocks are not supported yet".into());
+                }
+            }
+        }
+        Ok(Value::Class(Class::new(ClassVal {
+            name: def.name.clone().unwrap_or_default(),
+            ctor,
+            methods,
+            statics,
+            env: env.clone(),
+        })))
+    }
+}
+
+/// Assign to the variable `name`, declaring it globally when nothing declares it.
+fn assign_name(it: &mut Interp, name: &str, v: Value, env: &Rc<Env>) -> Result<(), String> {
+    if !env.assign(name, v.clone()) {
+        // implicit global
+        it.global.declare(name, v);
+    }
+    Ok(())
+}
+
+/// The own enumerable string-keyed properties of a value: what an object's
+/// rest property copies, and what spreading an object copies. (The engine's
+/// objects have no prototypes and nothing non-enumerable.)
+fn own_props(v: &Value) -> Vec<(String, Value)> {
+    match v {
+        Value::Object(o) => {
+            let o = o.borrow();
+            o.keys().map(|k| (k.clone(), o.get(k))).collect()
+        }
+        Value::Array(a) => a
+            .borrow()
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, v)| (i.to_string(), v))
+            .collect(),
+        Value::Str(s) => s
+            .chars()
+            .enumerate()
+            .map(|(i, c)| (i.to_string(), Value::Str(c.to_string())))
+            .collect(),
+        // primitives have no such properties, and neither do null and undefined
+        _ => Vec::new(),
+    }
+}
+
+/// The keys `for-in` visits: an object's own enumerable string keys.
+fn for_in_keys(v: &Value) -> Vec<String> {
+    match v {
+        Value::Object(o) => o.borrow().keys().cloned().collect(),
+        Value::Array(a) => (0..a.borrow().len()).map(|i| i.to_string()).collect(),
+        Value::Str(s) => (0..s.chars().count()).map(|i| i.to_string()).collect(),
+        Value::Class(c) => c.statics.iter().map(|(n, _)| n.clone()).collect(),
+        // of null and undefined there is nothing to enumerate
+        _ => Vec::new(),
+    }
+}
+
+/// ToInt32: the low 32 bits of a number's integer part, as a signed integer.
+fn to_int32(x: f64) -> i32 {
+    if !x.is_finite() || x == 0.0 {
+        return 0;
+    }
+    let m = x.trunc().rem_euclid(4294967296.0);
+    if m >= 2147483648.0 {
+        (m - 4294967296.0) as i32
+    } else {
+        m as i32
+    }
+}
+
+/// ToUint32: the low 32 bits of a number's integer part.
+fn to_uint32(x: f64) -> u32 {
+    if !x.is_finite() || x == 0.0 {
+        0
+    } else {
+        x.trunc().rem_euclid(4294967296.0) as u32
+    }
+}
+
+/// Number::exponentiate: `powf`, except that `NaN ** x` is NaN (for x ≠ 0),
+/// and so is `(-1) ** ±Infinity`.
+pub(crate) fn js_pow(a: f64, b: f64) -> f64 {
+    if b.is_nan() || (a.is_nan() && b != 0.0) || (a == -1.0 && b.is_infinite()) {
+        return f64::NAN;
+    }
+    a.powf(b)
+}
+
+/// The items of an iterable, one at a time.
+enum Items {
+    Array(std::vec::IntoIter<Value>),
+    Chars(std::vec::IntoIter<char>),
+    /// an array-like object: its `length` properties `0..length`
+    ArrayLike {
+        obj: Object,
+        len: usize,
+        next: usize,
+    },
+    /// an object with a `next` method
+    Iterator {
+        obj: Value,
+        next: Value,
+        done: bool,
+    },
+}
+
+impl Items {
+    /// The next item, or None once the iterable is exhausted. `it` runs the
+    /// code an iterator object executes.
+    fn next(&mut self, it: &mut Interp) -> Result<Option<Value>, String> {
+        match self {
+            Items::Array(items) => Ok(items.next()),
+            Items::Chars(chars) => Ok(chars.next().map(|c| Value::Str(c.to_string()))),
+            Items::ArrayLike { obj, len, next } => {
+                if *next >= *len {
+                    return Ok(None);
+                }
+                let v = it.get_member(&Value::Object(obj.clone()), &next.to_string())?;
+                *next += 1;
+                Ok(Some(v))
+            }
+            Items::Iterator { obj, next, done } => {
+                if *done {
+                    return Ok(None);
+                }
+                it.burn()?;
+                let r = it.call_value(next, Vec::new(), Some(obj.clone()))?;
+                let Value::Object(r) = r else {
+                    return Err(format!(
+                        "Iterator result {} is not an object",
+                        it.describe(&r)
+                    ));
+                };
+                let (finished, v) = {
+                    let r = r.borrow();
+                    (r.get("done").truthy(), r.get("value"))
+                };
+                // a finished iterator ends the loop, whatever value it carries
+                if finished {
+                    *done = true;
+                    return Ok(None);
+                }
+                Ok(Some(v))
             }
         }
     }

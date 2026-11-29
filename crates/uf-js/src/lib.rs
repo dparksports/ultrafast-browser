@@ -1,6 +1,11 @@
-//! Hand-rolled ES5-ish JavaScript interpreter: lexer, recursive-descent
-//! parser, tree-walking evaluator with closures, objects, arrays, try/catch.
-//! DOM bindings are injected by the host via `Interp::set_dom_hooks`.
+//! Hand-rolled JavaScript interpreter for the ES2020 grammar: lexer,
+//! recursive-descent parser, tree-walking evaluator with closures, objects,
+//! arrays, try/catch. DOM bindings are injected by the host via
+//! `Interp::set_dom_hooks`.
+//!
+//! The parser reads the whole grammar. What the evaluator cannot run yet is
+//! listed in `interp`'s module notes: each of it parses, and is a runtime
+//! error naming the feature instead.
 
 pub mod interp;
 pub mod lexer;
@@ -10,8 +15,8 @@ pub use interp::{
     fmt_num, strict_eq, Array, Class, Closure, DomMemberFn, DomSetMemberFn, Function, Interp,
     NativeFn, NativeVal, Obj, Object, Value, INVALID_STRING_LENGTH, MAX_STRING_LEN,
 };
-pub use lexer::Tok;
-pub use parser::{parse, Expr, FuncDef, Prop, Stmt};
+pub use lexer::{Tok, Token};
+pub use parser::{parse, parse_module, Expr, FuncDef, Prop, Stmt};
 
 use interp::push_str_limited;
 use std::rc::Rc;
@@ -81,10 +86,10 @@ pub fn install_builtins(it: &mut Interp) {
         "pow",
         Value::Native(Rc::new(NativeVal {
             name: "pow".into(),
-            f: Rc::new(|_it, args| {
+            f: Rc::new(move |_it, args| {
                 let a = args.first().map(|v| v.num()).unwrap_or(f64::NAN);
                 let b = args.get(1).map(|v| v.num()).unwrap_or(f64::NAN);
-                Ok(Value::Num(a.powf(b)))
+                Ok(Value::Num(interp::js_pow(a, b)))
             }),
         })),
     );
@@ -209,6 +214,8 @@ pub fn install_builtins(it: &mut Interp) {
 
     g.declare("NaN", Value::Num(f64::NAN));
     g.declare("Infinity", Value::Num(f64::INFINITY));
+    // `undefined` is an ordinary global property, not a keyword
+    g.declare("undefined", Value::Undefined);
 
     // JSON
     let json = Object::default();
@@ -1220,24 +1227,63 @@ mod harden_tests {
         );
     }
 
+    // 9b: what used to be rejected at parse time. Reserved words still are;
+    //     `import`/`export` and `debugger` now parse and are reported (or
+    //     run) when they are reached.
     #[test]
-    fn unsupported_reserved_words_are_clear_errors() {
+    fn reserved_words_stay_errors_where_no_grammar_has_them() {
         for kw in ["with", "debugger", "enum", "export", "import", "super"] {
-            let want = Some(format!("{kw} is not supported"));
-            assert_eq!(parse_err(&format!("var x = {kw};")), want.clone(), "{kw}");
-            assert_eq!(parse_err(kw), want.clone(), "{kw}");
+            // no operand may be a reserved word
+            let err = parse_err(&format!("var x = {kw};")).unwrap_or_default();
+            assert!(
+                err.starts_with("line 1, col 9: unexpected"),
+                "{kw} as an operand: {err}"
+            );
+            // `with`/`export`/`import`/`super` alone are incomplete
+            if !matches!(kw, "debugger") {
+                assert!(parse_err(kw).is_some(), "{kw} alone");
+            }
         }
+        // `debugger` is a statement
+        assert!(parse("debugger;").is_ok());
+        assert!(parse("debugger").is_ok());
+    }
+
+    #[test]
+    fn unsupported_constructs_are_runtime_errors_not_parse_errors() {
+        // ES modules parse at the top level of a script; running them says so
+        assert!(parse("import x from 'y';").is_ok());
         assert_eq!(
-            parse_err("import x from 'y';"),
-            Some("import is not supported".into())
+            run("import x from 'y';"),
+            Err("ES modules are not supported yet".into())
         );
         assert_eq!(
-            parse_err("for (var k in o) {}"),
-            Some("for…in is not supported".into())
+            run("import { a as b } from 'm';"),
+            Err("ES modules are not supported yet".into())
         );
         assert_eq!(
-            parse_err("for (k in o) {}"),
-            Some("for…in is not supported".into())
+            run("export const x = 1;"),
+            Err("ES modules are not supported yet".into())
+        );
+        // ...but not inside a block
+        assert!(parse("{ import x from 'y'; }").is_err());
+        // `with` parses (it is strict-mode-only that is an error) and is
+        // reported when it runs
+        assert!(parse("with (o) { x; }").is_ok());
+        assert_eq!(
+            run("with (o) { x; }"),
+            Err("`with` statements are not supported yet".into())
+        );
+        // a regex literal is reported when evaluated
+        assert!(parse("var r = /ab+c/gi;").is_ok());
+        assert_eq!(
+            run("var r = /ab+c/gi;"),
+            Err("regular expressions are not supported yet".into())
+        );
+        // for-in parses and runs
+        assert_eq!(
+            str_of("var o = {a: 1, b: 2}; var s = ''; for (var k in o) { s += k; } s"),
+            "ab"
         );
     }
 
@@ -1849,9 +1895,13 @@ mod fuzz {
             "fuzz: {parsed} of 20000 noise strings parsed; \
              {reached} of 3000 scripts executed, {ran} without error; {elapsed:?}"
         );
-        // the corpus must really exercise the engine
-        assert!(parsed > 1000, "only {parsed} noise strings parsed");
-        assert!(reached > 2000, "only {reached} scripts executed");
+        // the corpus must really exercise the engine. (Measured: 990, 1896,
+        // 650. The floors used to be 1000 and 2000, for a parser that never
+        // reported a missing semicolon: random fragments then fell into
+        // consecutive statements. Automatic semicolon insertion makes `x y`
+        // on one line a SyntaxError, as in a real engine, so less noise parses.)
+        assert!(parsed > 800, "only {parsed} noise strings parsed");
+        assert!(reached > 1600, "only {reached} scripts executed");
         assert!(ran > 500, "only {ran} scripts ran without error");
         // well under a second here; generous for slower machines
         assert!(
@@ -2162,5 +2212,830 @@ mod deep_structure_tests {
             assert_eq!(r, Ok(Value::Num(0.0)));
             drop(it);
         });
+    }
+}
+
+/// The ES2020 grammar: what parses, what runs, and what is a precise
+/// runtime error rather than a parse error.
+#[cfg(test)]
+mod es2020_tests {
+    use super::*;
+    use crate::parser::parse_module;
+
+    /// The error `src` fails to parse with (None when it parses).
+    fn parse_err(src: &str) -> Option<String> {
+        parse(src).err()
+    }
+
+    #[test]
+    fn parse_errors_carry_a_position() {
+        assert_eq!(
+            parse("var a = 1;\n  var b = ;").unwrap_err(),
+            "line 2, col 11: unexpected ';'"
+        );
+        assert_eq!(
+            parse("var a = (1 + 2;\n").unwrap_err(),
+            "line 1, col 15: expected ')', found ';'"
+        );
+        assert_eq!(
+            parse("var s = 'abc").unwrap_err(),
+            "line 1, col 9: unterminated string literal"
+        );
+        // a raw line feed ends the string, as an unterminated one
+        assert_eq!(
+            parse("var s = 'abc\n';").unwrap_err(),
+            "line 1, col 9: unterminated string literal"
+        );
+        assert_eq!(
+            parse("/* never closed").unwrap_err(),
+            "line 1, col 1: unterminated comment"
+        );
+        assert_eq!(
+            parse("var \u{1F600} = 1;").unwrap_err(),
+            "line 1, col 5: unexpected character '\u{1F600}'"
+        );
+        // tokens know their line and column, and whether a line break precedes
+        let toks = crate::lexer::lex("a\r\n  b\n// c\nd").unwrap();
+        let at: Vec<(u32, u32, bool)> = toks.iter().map(|t| (t.line, t.col, t.nl_before)).collect();
+        assert_eq!(
+            at,
+            vec![(1, 1, false), (2, 3, true), (4, 1, true), (4, 2, false)]
+        );
+    }
+
+    #[test]
+    fn automatic_semicolons_and_their_restrictions() {
+        // a line break, `}` or the end of the input ends a statement
+        assert!(parse("a = 1\nb = 2\n").is_ok());
+        assert!(parse_err("a = 1 b = 2").is_some());
+        assert_eq!(num("var a = 1\na"), 1.0);
+        // `(` and `[` on the next line continue the expression
+        assert_eq!(
+            num("var a = function (x) { return x + 1 }; var b = 5;\na\n(b)"),
+            6.0
+        );
+        assert_eq!(num("var a = [7];\na\n[0]"), 7.0);
+        // no line break between `return` and its value
+        assert_eq!(
+            str_of("function f() { return\n1; } typeof f()"),
+            "undefined"
+        );
+        // ...nor between `throw` and its operand: that is a SyntaxError
+        assert!(parse_err("function f() {\n throw\n new Error('x');\n}").is_some());
+        // no line break between `break`/`continue` and a label: with one, the
+        // statement ends there, and the label is an ordinary identifier
+        assert_eq!(
+            str_of("function f() { while (true) { break\nundefinedLabel; } return 'ok'; } f()"),
+            "ok"
+        );
+        assert_eq!(
+            num("function f() { var n = 0; while (n < 2) { n++; continue\nundefinedLabel; } return n; } f()"),
+            2.0
+        );
+        // ...nor before a postfix operator
+        assert!(parse_err("x\n++").is_some());
+        assert_eq!(num("var i = 0; do i++; while (i < 3)\ni"), 3.0);
+    }
+
+    #[test]
+    fn regex_or_division() {
+        // after an operand, `/` divides
+        assert_eq!(num("var x = 9, y = 3; x / y / y"), 1.0);
+        assert_eq!(num("var b = 2, c = 3; (b) / c"), 2.0 / 3.0);
+        assert_eq!(num("var a = [8]; a[0] / 2"), 4.0);
+        assert_eq!(num("var x = 4; x /= 2; x"), 2.0);
+        assert_eq!(str_of("var o = this; o === o ? 'ok' : 'no'"), "ok");
+        // after `if (...)`, a keyword, an operator or `(`, it starts a regex
+        assert!(parse(r"var re = /ab+c/gi; var r2 = /[\\/]/; var r3 = /a\/b/;").is_ok());
+        assert!(parse("if (a) /x/.test(b);").is_ok());
+        assert!(parse("var r = typeof /x/; return /y/.test(s);").is_ok());
+        assert!(parse("var n = /x/ / 2;").is_ok());
+        // `?.3` is a conditional with the number `.3`
+        assert_eq!(num("var a = 1; a?.3:2"), 0.3);
+        assert_eq!(num("var a = 0; a?.3:2"), 2.0);
+        // right after `await` (an operator wherever it is most used), a regex
+        assert!(parse("async function f() { return /a/.test('a'); }").is_ok());
+        // the `${` of a template opens an expression
+        assert!(parse(r"var p = `${/a/.source}`;").is_ok());
+        // a regex evaluates to a precise runtime error, not a parse error
+        assert_eq!(
+            run("var r = /a/;"),
+            Err("regular expressions are not supported yet".into())
+        );
+    }
+
+    #[test]
+    fn numeric_literals() {
+        assert_eq!(
+            num("0x1F + 0Xf + 0o17 + 0O2 + 0b101 + 0B11"),
+            31.0 + 15.0 + 15.0 + 2.0 + 5.0 + 3.0
+        );
+        assert_eq!(num("1_000_000"), 1_000_000.0);
+        assert_eq!(num("1_000.5 + 1_0e1_0"), 1_000.5 + 10.0e10);
+        assert_eq!(
+            num(".5 + 5. + 1e2 + 1E+2 + .5e1"),
+            0.5 + 5.0 + 100.0 + 100.0 + 5.0
+        );
+        assert_eq!(num("0777"), 511.0);
+        assert_eq!(num("08 + 09"), 17.0);
+        assert_eq!(num("0xFFFFFFFFFFFFFFFF"), 18446744073709551616.0);
+        assert_eq!(num("1e400"), f64::INFINITY);
+        // legacy octal is a SyntaxError in strict mode
+        assert!(parse_err("'use strict'; 0777").is_some());
+        assert!(parse_err("'use strict'; '\\07'").is_some());
+        for bad in ["1__0", "1_", "0x_1", "0x", "1e", "1_.0", "3in x", "0x1.5"] {
+            assert!(parse_err(bad).is_some(), "{bad:?}");
+        }
+        // a BigInt literal parses, and is reported when it runs
+        assert_eq!(
+            run("1n"),
+            Err("BigInt literals are not supported yet".into())
+        );
+    }
+
+    #[test]
+    fn string_escapes_and_templates() {
+        assert_eq!(
+            str_of(r"'\x41\u0042\u{43}\u{1F600}'")
+                .chars()
+                .take(3)
+                .collect::<String>(),
+            "ABC"
+        );
+        assert_eq!(str_of(r"'\q\8\9'"), "q89");
+        assert_eq!(str_of("'a\\\nb'"), "ab");
+        assert_eq!(str_of("var s = 'a\\\r\nb'; s"), "ab");
+        assert_eq!(str_of(r"'\0' === '\u0000' ? 'y' : 'n'"), "y");
+        for bad in [r"'\x4'", r"'\u{110000}'", r"'\u12'"] {
+            assert!(parse_err(bad).is_some(), "{bad:?}");
+        }
+        // templates: substitutions, nesting, braces inside their strings
+        assert_eq!(str_of(r"`a\u0041${1 + 1}b`"), "aA2b");
+        assert_eq!(str_of("var n = 2; `a${`b${n}c`}d`"), "ab2cd");
+        assert_eq!(str_of("`${ {a: '}'} .a }`"), "}");
+        assert_eq!(str_of("`${`x`}`"), "x");
+        assert_eq!(num("var s = `a\r\nb`; s.length"), 3.0);
+        assert_eq!(
+            str_of("var s = `a\r\nb`; s === 'a\\nb' ? 'lf' : 'no'"),
+            "lf"
+        );
+        assert_eq!(str_of("`${a = {}}`"), "[object Object]");
+        // an invalid escape leaves a template fit for a tag only
+        assert!(parse_err(r"`\u{}`").is_some());
+        assert!(parse_err(r"`\1`").is_some());
+        assert!(parse("tag`\\unicode`").is_ok());
+    }
+
+    #[test]
+    fn contextual_keywords() {
+        // only reserved words are reserved
+        let words = [
+            "async", "let", "yield", "await", "static", "of", "get", "set", "from", "as",
+        ];
+        let decls: Vec<String> = words.iter().map(|w| format!("{w} = 1")).collect();
+        let (decls, sum) = (decls.join(", "), words.join(" + "));
+        assert_eq!(num(&format!("var {decls}; {sum}")), 10.0);
+        assert_eq!(num("(async => async)(5)"), 5.0);
+        assert_eq!(num("let = 5; let"), 5.0);
+        assert!(parse("let x = 1; let [y] = [2]; let {z} = {z: 3};").is_ok());
+        // as property names and method names
+        assert_eq!(
+            str_of("var o = { get() { return 'g'; }, set() { return 's'; }, async() { return 'a'; }, if() { return 'i'; }, true: 1, null: 2 }; o.get() + o.set() + o.async() + o.if() + o.true + o.null"),
+            "gsai12"
+        );
+        // an accessor is reported when the object is built
+        assert_eq!(
+            run("var o = { get x() { return 1; } };"),
+            Err("getters and setters in object literals are not supported yet".into())
+        );
+        // `yield` is reserved in strict mode only
+        assert_eq!(num("var yield = 2; yield * 3"), 6.0);
+        assert!(parse_err("'use strict'; var yield;").is_some());
+        // `async function` needs no line break in between
+        assert!(parse("var async = 1;\nasync\nfunction f() {}").is_ok());
+    }
+
+    #[test]
+    fn precedence_and_associativity() {
+        assert_eq!(num("2 ** 3 ** 2"), 512.0);
+        assert_eq!(num("2 ** 3 * 2"), 16.0);
+        assert_eq!(num("2 ** -2"), 0.25);
+        assert!(parse_err("-2 ** 2").is_some());
+        assert!(parse_err("a++ ** 2").is_some());
+        assert!(parse_err("typeof a ** 2").is_some());
+        assert_eq!(num("-(2 ** 2)"), -4.0);
+        assert_eq!(num("1 << 2 + 1"), 8.0);
+        assert_eq!(num("1 + 2 << 1"), 6.0);
+        assert_eq!(num("7 & 3 ^ 1 | 8"), 10.0);
+        assert_eq!(num("1 ? 2 : 0 ? 3 : 4"), 2.0);
+        assert_eq!(num("0 ? 2 : 0 ? 3 : 4"), 4.0);
+        assert_eq!(num("var a, b; a = b = 5; a + b"), 10.0);
+        assert_eq!(num("(1, 2, 3)"), 3.0);
+        assert_eq!(num("var i, j; for (i = 0, j = 5; i < j; i++, j--); i"), 3.0);
+        // `in` binds like a relational operator
+        assert_eq!(num("var o = {1: 1}; (1 in o) === true ? 3 : 4"), 3.0);
+    }
+
+    #[test]
+    fn bitwise_shift_and_power_operators() {
+        assert_eq!(num("5 & 3"), 1.0);
+        assert_eq!(num("5 | 3"), 7.0);
+        assert_eq!(num("5 ^ 3"), 6.0);
+        assert_eq!(num("~5"), -6.0);
+        assert_eq!(num("-1 >>> 0"), 4294967295.0);
+        assert_eq!(num("-1 >> 0"), -1.0);
+        assert_eq!(num("1 << 31"), -2147483648.0);
+        assert_eq!(num("2147483648 << 1"), 0.0);
+        assert_eq!(num("1 << 33"), 2.0);
+        assert_eq!(num("4294967296.9 | 0"), 0.0);
+        assert_eq!(num("NaN | 0"), 0.0);
+        assert_eq!(num("Infinity | 0"), 0.0);
+        assert_eq!(num("'6' & 3"), 2.0);
+        assert_eq!(num("2 ** 10"), 1024.0);
+        assert!(num("1 ** NaN").is_nan());
+        assert!(num("(-1) ** Infinity").is_nan());
+        assert_eq!(num("NaN ** 0"), 1.0);
+        // compound assignment
+        assert_eq!(num("var x = 2; x **= 3; x"), 8.0);
+        assert_eq!(num("var x = 5; x <<= 1; x |= 8; x ^= 2; x >>>= 1; x"), 4.0);
+        assert_eq!(num("var x = -1; x >>>= 0; x"), 4294967295.0);
+        assert_eq!(num("var x = 0; x ||= 7; x"), 7.0);
+        assert_eq!(num("var y = 1; y &&= 5; y"), 5.0);
+        assert_eq!(num("var z = null; z ??= 3; z"), 3.0);
+        // the target of a compound assignment is evaluated once
+        assert_eq!(
+            num("var c = 0; function f() { c++; return {v: 1}; } f().v += 1; c"),
+            1.0
+        );
+    }
+
+    #[test]
+    fn nullish_coalescing() {
+        assert_eq!(num("null ?? 5"), 5.0);
+        assert_eq!(num("undefined ?? 5"), 5.0);
+        assert_eq!(str_of("'' + (false ?? 5) + (0 ?? 5) + ('' ?? 5)"), "false0");
+        // the right side runs only when needed
+        assert_eq!(num("var n = 0; null ?? n++; n"), 1.0);
+        // `||` binds tighter than `??`
+        assert_eq!(num("null ?? (0 || 5)"), 5.0);
+        assert_eq!(num("(null ?? 0) || 5"), 5.0);
+        // mixing them without parentheses is a SyntaxError
+        for bad in [
+            "null ?? 0 || 5",
+            "0 || 1 ?? 2",
+            "a && b ?? c",
+            "a ?? b && c",
+        ] {
+            assert!(parse_err(bad).is_some(), "{bad}");
+        }
+        assert!(parse("(a || b) ?? c").is_ok());
+        assert!(parse("a || (b ?? c)").is_ok());
+        assert!(parse("a || b ? c ?? d : e").is_ok());
+        assert!(parse("[a ?? b, c || d]").is_ok());
+    }
+
+    #[test]
+    fn optional_chaining() {
+        assert_eq!(
+            str_of("var o = {a: {b: () => 'ab', c: 5}}; o.a?.b() + o.a?.c + o.x?.y + null?.z + (o.a?.['c'] ?? 0)"),
+            "ab5undefinedundefined5"
+        );
+        // the rest of a chain is skipped, calls included
+        assert_eq!(num("var n = 0; var o = null; o?.m(++n); n"), 0.0);
+        assert_eq!(num("var n = 0; var o = {x: null}; o.x?.m(++n); n"), 0.0);
+        // `this` is what the function was read from
+        assert_eq!(
+            str_of("var o = {x: 7, m() { return this.x; }}; o?.m() + ''"),
+            "7"
+        );
+        assert_eq!(
+            str_of("var o = {a: {x: 8, m() { return this.x; }}}; o.a?.m() + ''"),
+            "8"
+        );
+        // parentheses end the chain
+        assert_eq!(
+            run("var o = null; (o?.a).b"),
+            Err("Cannot read properties of undefined (reading 'b')".into())
+        );
+        // an optional chain is not an assignment target
+        for bad in ["o?.a = 1", "o?.a++", "new o?.a()", "for (o?.x of y) ;"] {
+            assert!(parse_err(bad).is_some(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn object_literals() {
+        let v = run("var a = 1, b = 2; var k = 'c'; var o = { a, b, [k]: 3, 'd': 4, 5: 6, 0x10: 16, m() { return this.a + 10; }, async am() { return 20; }, ['computed']: 30, ...{ a: 100, e: 5 } }; '' + o.a + o.b + o.c + o.d + o[5] + o[16] + o.m() + o.am() + o.computed + o.e").unwrap();
+        assert_eq!(v, Value::Str("10023461611020305".into()));
+        // object spread copies own enumerable properties, and skips what has none
+        assert_eq!(num("({...null, ...undefined, ...5, a: 1}).a"), 1.0);
+        assert_eq!(str_of("var o = {...[7, 8], ...'ab'}; o[0] + o[1]"), "ab");
+        // a getter or setter is reported when the object is built
+        assert_eq!(
+            run("var o = { set x(v) {} };"),
+            Err("getters and setters in object literals are not supported yet".into())
+        );
+        assert!(parse(
+            "var o = { get, set: 1, async: 2, async *m() {}, *g() {}, 's'() {}, 1.5e3: 3 };"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn spread_and_rest() {
+        // holes and spreads in an array literal
+        assert_eq!(
+            num("var a = [1, , 3, ...[4, 5], ...'ab']; a.length + a[3] + (a[1] === undefined ? 100 : 0)"),
+            111.0
+        );
+        // spreads in a call: an array, a string, an array-like, an iterator
+        assert_eq!(
+            num("function f(a, b, c) { return a + b + c; } var args = [1, 2]; f(...args, 3)"),
+            6.0
+        );
+        assert_eq!(
+            num("function f(a, b) { return a * 10 + b; } f(...{length: 2, 0: 7, 1: 8})"),
+            78.0
+        );
+        assert_eq!(
+            str_of("var s = ''; function f() { for (var i = 0; i < arguments_length; i++) {} return 'x'; } var it = { i: 0, next() { return { done: this.i > 2, value: this.i++ }; } }; [...it].join('')"),
+            "012"
+        );
+        assert_eq!(run("[...5]"), Err("5 is not iterable".into()));
+        assert_eq!(
+            run("[...{}]"),
+            Err("[object Object] is not iterable".into())
+        );
+        // the arguments are evaluated before the call: spreading `{}` fails first
+        assert_eq!(
+            run("var o = {}; f(...o)"),
+            Err("[object Object] is not iterable".into())
+        );
+        // rest parameters
+        assert_eq!(
+            num("function f(a, ...rest) { return rest.length; } f(1, 2, 3)"),
+            2.0
+        );
+        assert_eq!(num("function f(...rest) { return rest.length; } f()"), 0.0);
+        assert_eq!(
+            num("function h(...{length}) { return length; } h(1, 2, 3)"),
+            3.0
+        );
+        assert_eq!(
+            num("var g = (a = 2, ...r) => a + r.length; g(undefined, 7, 8)"),
+            4.0
+        );
+        assert!(parse("function f(a, ...rest,) {}").is_ok());
+        assert!(parse_err("function f(a, ...rest, b) {}").is_some());
+    }
+
+    #[test]
+    fn parameters_with_patterns_and_defaults() {
+        assert_eq!(
+            num("function f([a, b = 5], {c, d: {e}} = {}) { return a + b + c + (e || 0); } f([1], {c: 2, d: {e: 3}})"),
+            11.0
+        );
+        assert_eq!(num("function f([a, b = 5]) { return a + b; } f([1])"), 6.0);
+        // a default replaces an undefined argument, not a missing one only
+        assert_eq!(num("function f(a = 5) { return a; } f(undefined)"), 5.0);
+        assert_eq!(
+            str_of("function f(a = 5) { return '' + a; } f(null)"),
+            "null"
+        );
+        // duplicate names: allowed for a simple sloppy list only
+        assert!(parse("function f(a, a) {}").is_ok());
+        assert!(parse_err("'use strict'; function f(a, a) {}").is_some());
+        assert!(parse_err("function f(a, a = 1) {}").is_some());
+        assert!(parse_err("(a, a) => a").is_some());
+        assert!(parse_err("function f(a = 1) { 'use strict'; }").is_some());
+        assert!(parse("function f(a,) {}").is_ok());
+        // a later parameter may default to an earlier one
+        assert_eq!(num("function f(a, b = a * 2) { return b; } f(3)"), 6.0);
+    }
+
+    #[test]
+    fn destructuring() {
+        assert_eq!(
+            num("var {a, b: {c}, d = 5, ...rest} = {a: 1, b: {c: 2}, x: 9}; a + c + d + rest.x"),
+            17.0
+        );
+        assert_eq!(
+            num("var [x, , y = 3, ...zs] = [1, 2]; x + y + zs.length"),
+            4.0
+        );
+        assert_eq!(num("var [...[p, q]] = [7, 8]; p + q"), 15.0);
+        assert_eq!(
+            str_of("var {0: first, length} = 'abc'; first + length"),
+            "a3"
+        );
+        // a default replaces undefined only
+        assert_eq!(str_of("var [a = 1] = [null]; '' + a"), "null");
+        // destructuring assignments, to variables and to members
+        assert_eq!(num("var o = {p: 0}; ({a: o.p} = {a: 7}); o.p"), 7.0);
+        assert_eq!(num("var a, b; [a, b] = [b, a] = [1, 2]; a * 10 + b"), 12.0);
+        assert_eq!(
+            num("var a, b, r = ({a, b} = {a: 1, b: 2}); a + b + r.a"),
+            4.0
+        );
+        assert_eq!(num("var o = {}; [o.x] = [({y} = {y: 3})]; o.x.y"), 3.0);
+        // in for-in and for-of heads
+        assert_eq!(
+            num("var x = 0; for (var [k, v] of [['k', 5]]) { x = v; } x"),
+            5.0
+        );
+        assert_eq!(
+            num("var s = 0; for (const {v} of [{v: 4}, {v: 6}]) s += v; s"),
+            10.0
+        );
+        // the iteration runs out: the rest is empty, defaults apply
+        assert_eq!(num("var [a = 1, b = 2, ...r] = []; a + b + r.length"), 3.0);
+        // a pattern may not be parenthesized, nor contain anything but targets
+        for bad in [
+            "({a}) = x",
+            "[a.b + 1] = x",
+            "[...a, b] = x",
+            "[...a = 1] = x",
+            "({a: 1}) = x",
+        ] {
+            assert!(parse_err(bad).is_some(), "{bad}");
+        }
+        assert_eq!(run("var [a] = null;"), Err("null is not iterable".into()));
+        assert_eq!(
+            run("var {a} = 5; '' + a"),
+            Ok(Value::Str("undefined".into()))
+        );
+    }
+
+    #[test]
+    fn for_in_loops() {
+        assert_eq!(
+            str_of("var r = ''; for (var k in {a: 1, b: 2}) r += k; r"),
+            "ab"
+        );
+        assert_eq!(str_of("var i = 0; for (i in {a: 1}) ; i"), "a");
+        assert_eq!(
+            num("var s = 0; for (const k in [4, 5]) s += k === '1' ? 1 : 0; s"),
+            1.0
+        );
+        assert_eq!(
+            num("var n = 0; for (var k in null) n++; for (var k in 5) n++; n"),
+            0.0
+        );
+        assert_eq!(
+            str_of("var r = ''; var o = {}; for (o.k in {x: 1}) r += o.k; r"),
+            "x"
+        );
+        // `for-in` is reported when it runs (it runs)
+        assert_eq!(str_of("var o = {a: 1}; var r = ''; try { for (var k in o) { r += k; } } catch (e) { r += 'c'; } r"), "a");
+        // the four heads
+        assert!(parse("for (;;) ; for (var i = 0; i < 1; i++) ; for (i; ; ) ; for (const x = 1, y = 2; ; ) break;").is_ok());
+        assert!(parse_err("for (const x; ; ) ;").is_some());
+        assert!(parse_err("for (var x = 1 in o) ;").is_some());
+        assert!(parse_err("for (let x = 1 of y) ;").is_some());
+        // `in` is not an operator in the head's first part, but is one again
+        // in what the grammar marks [+In]
+        assert!(parse_err("for (var a = 'x' in {}; false; ) ;").is_some());
+        assert!(parse("for (var a = ('x' in {}); false; ) ;").is_ok());
+        assert!(parse("for (var a = ['x' in {}]; false; ) ;").is_ok());
+        assert!(parse("for (var a = {v: 'x' in {}}; false; ) ;").is_ok());
+        assert!(parse("for (f('x' in {}); false; ) ;").is_ok());
+        assert!(parse("for (var a = b ? 'x' in {} : 0; false; ) ;").is_ok());
+        assert!(parse("for (var a = function () { return 'x' in {}; }; false; ) ;").is_ok());
+        assert!(parse("for (var a = `${'x' in {}}`; false; ) ;").is_ok());
+        assert!(parse("for await (const x of [1]) ;").is_ok());
+        assert_eq!(
+            run("for await (const x of [1]) ;"),
+            Err("`for await` is not supported yet".into())
+        );
+    }
+
+    #[test]
+    fn labelled_statements() {
+        assert_eq!(
+            str_of("var r = ''; outer: for (var i = 0; i < 3; i++) { for (var j = 0; j < 3; j++) { if (j === 1) continue outer; if (i === 2) break outer; r += '' + i + j; } } r"),
+            "0010"
+        );
+        assert_eq!(
+            num("var n = 0; a: b: for (;;) { n++; if (n === 1) continue a; if (n === 2) continue b; break a; } n"),
+            3.0
+        );
+        assert_eq!(str_of("var r = ''; blk: { r += 'x'; break blk; } r"), "x");
+        assert_eq!(
+            num("var n = 0; l: do { n++; if (n < 2) continue l; } while (false); n"),
+            1.0
+        );
+        assert_eq!(str_of("var o = {a: {b: 1}}; var r = ''; for (var k in o) { for (var j in o[k]) { r = j; break; } break; } r"), "b");
+        for bad in [
+            "function f() { continue nowhere; }",
+            "function f() { continue; }",
+            "function f() { break; }",
+            "a: a: 1;",
+            "a: for (;;) {} break a;",
+            "a: { continue a; }",
+        ] {
+            assert!(parse_err(bad).is_some(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn new_and_new_target() {
+        // a constructor returning something else yields the object it built
+        assert_eq!(
+            str_of("function F() { this.t = new.target === F; } new F().t + ''"),
+            "true"
+        );
+        assert_eq!(
+            str_of("(function () { return typeof new.target; })()"),
+            "undefined"
+        );
+        assert_eq!(
+            str_of("class A { constructor() { this.t = new.target === A; } m() { return (() => new.target) === A; } } var a = new A(); '' + a.t + a.m()"),
+            "truefalse"
+        );
+        assert!(parse_err("new.target").is_some());
+        assert_eq!(str_of("new (function () { return {v: 9}; })().v + ''"), "9");
+        assert_eq!(num("function A(x) { this.x = x; } new A(1).x"), 1.0);
+        assert_eq!(
+            num("function F() { return function G(x) { this.x = x; }; } new new F()(5).x"),
+            5.0
+        );
+        // methods and arrows are not constructors (the callee is evaluated first)
+        assert_eq!(
+            run("new ({ m() {} }).m()"),
+            Err("[object Object] is not a constructor".into())
+        );
+        assert!(parse("var C = class Name {}; var D = class {};").is_ok());
+    }
+
+    #[test]
+    fn classes_parse_completely() {
+        assert!(parse("class A extends (B || C) { static #p = 1; #m() {} get #q() {} set #q(v) {} async *am() {} static async m() {} ['x' + 1]() {} constructor() { super.x; } }").is_ok());
+        assert!(parse("(class { m() { return super.toString(); } })").is_ok());
+        assert!(parse("class A { get\nx() {} }").is_ok());
+        // a line break after `get` makes it a field name
+        assert!(parse("class A { get /*\n*/ x = 1; }").is_ok());
+        for bad in [
+            "class A { constructor() {} constructor() {} }",
+            "class A { static prototype() {} }",
+            "class A { #x; #x() {} }",
+            "class A { get constructor() {} }",
+            "class A { *constructor() {} }",
+            "class A { set x(a, b) {} }",
+            "class A { get x(a) {} }",
+            "class",
+            "class A { constructor() { super(); } m() { super(); } }",
+        ] {
+            assert!(parse_err(bad).is_some(), "{bad}");
+        }
+        // a computed method name is evaluated as the class is defined
+        assert_eq!(
+            num("var k = 'm'; class A { [k]() { return 7; } static ['s']() { return 8; } } new A().m() + A.s()"),
+            15.0
+        );
+        assert!(parse("class A { ['constructor']() {} }").is_ok());
+        // `await` and `yield` in computed names mean what they mean around the class
+        assert!(parse("async function f() { var C = class { [await x]() {} }; }").is_ok());
+        assert!(parse("function* g() { var C = class { [yield x]() {} }; }").is_ok());
+        // what the evaluator cannot hold yet is reported when the class is defined
+        assert_eq!(
+            run("class A extends Object {}"),
+            Err("classes with `extends` are not supported yet".into())
+        );
+        assert_eq!(
+            run("class A { x = 1; }"),
+            Err("class fields are not supported yet".into())
+        );
+        assert_eq!(
+            run("class A { static { 1; } }"),
+            Err("class static blocks are not supported yet".into())
+        );
+        assert_eq!(
+            run("class A { #x() {} }"),
+            Err("private class members are not supported yet".into())
+        );
+        assert_eq!(
+            run("class A { get x() { return 1; } }"),
+            Err("getters and setters in classes are not supported yet".into())
+        );
+    }
+
+    #[test]
+    fn generators_async_await() {
+        assert!(
+            parse("function* g() { var x = yield; var y = yield 1 + 2; var z = yield* h(); }")
+                .is_ok()
+        );
+        assert!(parse("function* g() { yield\n1; }").is_ok());
+        assert!(parse("function* g(yield) {}").is_err());
+        assert!(parse("function* g() { (function yield() {}); }").is_ok());
+        assert!(parse("({ *m() {}, async *n() {} }); class A { *m() {} async *n() {} }").is_ok());
+        // generators are reported when called
+        assert_eq!(
+            run("function* g() { yield 1; } g()"),
+            Err("generators are not supported yet".into())
+        );
+        assert_eq!(
+            run("async function* g() { yield 1; } g()"),
+            Err("async generators are not supported yet".into())
+        );
+        assert_eq!(
+            run("new (function* g() {})()"),
+            Err("generators are not supported yet".into())
+        );
+        // await: an operator in async code and at the top level of a module
+        assert!(parse("async function f() { var x = await p; }").is_ok());
+        assert!(parse("async () => await p, async function g() { await p; }").is_ok());
+        assert!(parse_err("async function f(await) {}").is_some());
+        assert!(parse_module("const a = await f();").is_ok());
+        assert!(parse_module("var await = 1;").is_err());
+        assert!(parse("var await = 1;").is_ok());
+        // async functions run synchronously; a settled value is awaited as itself
+        assert_eq!(num("async function f() { return 41; } f() + 1"), 42.0);
+        assert_eq!(num("async function f() { return await 41; } f() + 1"), 42.0);
+        // a Promise cannot be awaited
+        assert_eq!(
+            run("async function f() { return await {then() {}}; } f()"),
+            Err("awaiting a Promise is not supported yet".into())
+        );
+    }
+
+    #[test]
+    fn modules_parse_in_both_goals() {
+        let module = "import a, { b as c, } from 'm'; import * as ns from 'n'; import 's';\
+            export default function () {} export default class {}\
+            export const x = 1; export { x as y }; export * from 'z'; export * as w from 'z';\
+            export var v = 2; export function f() {} export class K {}";
+        assert!(parse_module(module).is_ok());
+        assert!(parse_module("import a from './x.json' with { type: 'json' };").is_ok());
+        assert!(
+            parse_module("import('./x.json', with { type: 'json' }); import.meta.url;").is_ok()
+        );
+        // at the top level of a script, import and export parse too, so that
+        // the evaluator can report the limitation
+        assert!(parse("import x from 'y';").is_ok());
+        assert!(parse("export default 1;").is_ok());
+        assert!(parse("import('./m');").is_ok());
+        assert!(parse_err("import.meta").is_some());
+        assert!(parse_err("{ import x from 'y'; }").is_some());
+        assert!(parse_err("{ export {}; }").is_some());
+        assert!(parse_err("import").is_some());
+        assert!(parse_err("export").is_some());
+        assert!(parse_err("var x = import;").is_some());
+        assert_eq!(
+            run("import x from 'y';"),
+            Err("ES modules are not supported yet".into())
+        );
+        assert_eq!(
+            run("export {}"),
+            Err("ES modules are not supported yet".into())
+        );
+        assert_eq!(
+            run("import('./m')"),
+            Err("ES modules are not supported yet".into())
+        );
+        // `using` declarations parse wherever they are, and are reported when they run
+        assert!(parse("{ using x = f(), y = g(); }").is_ok());
+        assert!(parse_module("await using x = f();").is_ok());
+        assert!(parse("var using = 1; using\nx = 1;").is_ok());
+        assert_eq!(
+            run("{ using x = f(); }"),
+            Err("`using` declarations are not supported yet".into())
+        );
+    }
+
+    #[test]
+    fn strict_mode_early_errors() {
+        for bad in [
+            "'use strict'; var eval;",
+            "'use strict'; var arguments;",
+            "'use strict'; with (o) ;",
+            "'use strict'; delete x;",
+            "'use strict'; arguments = 1;",
+            "'use strict'; var let;",
+            "'use strict'; let: 1;",
+            "function f() { 'use strict'; var implements; }",
+            "function f() { 'use strict'; 'octal' === '\\01'; }",
+            "function f() { 'a'; 'use strict'; var package; }",
+        ] {
+            assert!(parse_err(bad).is_some(), "{bad}");
+        }
+        // the same, outside strict mode or through parentheses
+        assert!(parse("var eval; var arguments; with (o) ; delete x; var let;").is_ok());
+        assert!(parse("'use strict'; delete (x);").is_ok());
+        assert!(parse("'use strict'; var o = {}; delete o.x;").is_ok());
+        assert!(parse("function f() { 'not a directive'; var package; }").is_ok());
+        // a class body is strict mode code
+        assert!(parse_err("class A { m() { delete x; } }").is_some());
+    }
+
+    #[test]
+    fn other_statements() {
+        // a catch clause may bind a pattern (a thrown value is a string here)
+        assert_eq!(
+            str_of("try { throw 'abc'; } catch ({length, 0: first}) { first + length; }"),
+            "a3"
+        );
+        assert_eq!(num("var r = 0; switch (2) { case 1: let a = 1; r += a; case 2: let b = 2; r += b; default: r += 100; } r"), 102.0);
+        // `debugger` does nothing; `with` is reported when it runs
+        assert_eq!(num("var x = 1; debugger; x"), 1.0);
+        assert_eq!(
+            run("with (o) { x; }"),
+            Err("`with` statements are not supported yet".into())
+        );
+        // tagged templates
+        assert!(parse("tag`a${b}c`; obj.t`\\unicode`; a?.t`x`;").is_ok());
+        assert_eq!(
+            run("tag`x`"),
+            Err("tagged templates are not supported yet".into())
+        );
+        // `this`: an arrow takes the one of the function it is in, a plain call has none
+        assert_eq!(
+            str_of("var o = { v: 2, m() { return (() => this.v)(); } }; o.m() + ''"),
+            "2"
+        );
+        assert_eq!(
+            str_of(
+                "var o = { v: 2, m() { return (function () { return typeof this; })(); } }; o.m()"
+            ),
+            "undefined"
+        );
+        // hashbang and HTML comments
+        assert_eq!(
+            num("#!/usr/bin/env node\nvar x = 1; <!-- a comment\nx"),
+            1.0
+        );
+        assert_eq!(num("var x = 1;\n--> a comment at line start\nx"), 1.0);
+        assert_eq!(num("var a = 1, b = a-->0; b ? 1 : 0"), 1.0);
+    }
+
+    #[test]
+    fn redeclaration_early_errors() {
+        // a lexically declared name may not be declared twice in one list
+        for bad in [
+            "let x; let x;",
+            "let x; var x;",
+            "{ var x; } let x;",
+            "{ let f; var f }",
+            "{ const f = 1; var f }",
+            "{ class C {} var C }",
+            "function f(a) { let a; }",
+            "function f() { { var x; } let x; }",
+            "switch (1) { case 1: let a; case 2: const a = 1; }",
+            "try {} catch (e) { let e; }",
+            "for (let x; false;) { var x; }",
+            "for (let x, x;;) ;",
+            "for (const x of []) { var x; }",
+            "for (const let of []) ;",
+        ] {
+            assert!(parse_err(bad).is_some(), "{bad}");
+        }
+        // ...while `var` may be redeclared, a block may shadow, a lexical
+        // declaration in a loop body may shadow the head, and Annex B lets a
+        // function in a block share its name
+        for ok in [
+            "var x; var x;",
+            "var x; { let x; }",
+            "let x; { var x; }",
+            "for (let x; false;) { let x; }",
+            "for (var x; false;) { var x; }",
+            "for (let e = 0, s = 1; e < s; e++) { const s = 2; }",
+            "{ function f() {} function f() {} }",
+            "{ function f() {} var f; }",
+            "try {} catch (e) { var e; }",
+            "let f = 1; if (true) function f() {}",
+        ] {
+            assert!(parse(ok).is_ok(), "{ok}");
+        }
+        // strict mode has none of Annex B
+        for bad in [
+            "'use strict'; { function f() {} function f() {} }",
+            "'use strict'; { function f() {} var f; }",
+            "'use strict'; try {} catch (e) { var e; }",
+            "'use strict'; if (x) function f() {}",
+            "'use strict'; while (x) function f() {}",
+            "'use strict'; for (;;) function f() {}",
+            "'use strict'; l: function f() {}",
+        ] {
+            assert!(parse_err(bad).is_some(), "{bad}");
+        }
+        assert!(parse("if (x) function f() {} else function g() {}").is_ok());
+        assert!(parse("if (x) { function f() {} }").is_ok());
+    }
+
+    #[test]
+    fn class_early_errors() {
+        for bad in [
+            "class A { m() { delete this.#x; } }",
+            "class A { m() { delete o.#x; } }",
+            "class A { x = arguments; }",
+            "class A { static { arguments; } }",
+            "class let {}",
+            "function f() { class eval {} }",
+        ] {
+            assert!(parse_err(bad).is_some(), "{bad}");
+        }
+        // an arrow in a field initializer has its own `arguments`
+        let ok = "class A { #x; m() { delete this.x; } x = () => arguments; }";
+        assert!(parse(ok).is_ok(), "{:?}", parse(ok).err());
     }
 }

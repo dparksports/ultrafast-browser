@@ -1,17 +1,31 @@
 //! test262 conformance run. The suite is not vendored and is NOT part of the
-//! default test run: it takes a quarter of an hour in a debug build. Opt in
-//! by pointing `TEST262_PATH` at a test262 checkout, preferably with
-//! `cargo test --release -p uf-js --test test262 -- --nocapture`.
+//! default test run: opt in by pointing `TEST262_PATH` at a test262 checkout,
+//! preferably with `cargo test --release -p uf-js --test test262 -- --nocapture`.
+//!
+//! * By default the tests are executed. That takes a quarter of an hour in a
+//!   debug build.
+//! * With `TEST262_MODE=parse` only the parse ratchet runs: every test
+//!   source that does not expect a syntax error must parse (`module` tests
+//!   as modules). It takes well under a minute in a release build.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Instant;
 
-use uf_js::{install_builtins, parse, Interp, Stmt};
+use uf_js::{install_builtins, parse, parse_module, Interp, Stmt};
 
-/// Pass-count floor: the suite may only improve. Measured on the fixed
-/// engine (9103 of 102529 variants), rounded down to a multiple of 500.
+/// Pass-count floor for the execution run: the suite may only improve.
+/// Measured on the fixed engine (9103 of 102529 variants), rounded down to a
+/// multiple of 500.
 const BASELINE: usize = 9000;
+
+/// Parse-count floor for `TEST262_MODE=parse`: the number of sources that
+/// parse may only improve. Measured at 48839 of 49132, minus 1%, rounded
+/// down to a multiple of 100. (What does not parse yet: post-ES2020
+/// proposals the suite tracks, such as `import.source`, decorators and
+/// `#field in obj`, and combining marks in identifiers.)
+const PARSE_BASELINE: usize = 48300;
 
 /// Statements and loop iterations one test may execute.
 const FUEL: u64 = 20_000_000;
@@ -21,25 +35,18 @@ type Outcome = Result<(), String>;
 
 #[test]
 fn test262() {
-    let Some(root) = std::env::var_os("TEST262_PATH").map(PathBuf::from) else {
+    let Some(root) = checkout("test262") else {
         println!("test262: skipped (set TEST262_PATH to a test262 checkout to run it)");
         return;
     };
-    if !root.is_dir() {
-        println!("test262: skipped ({} not found)", root.display());
+    if parse_mode() {
+        println!("test262: skipped (TEST262_MODE=parse runs test262_parse instead)");
         return;
     }
     let verbose = std::env::var_os("TEST262_VERBOSE").is_some();
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     // the evaluator recurses: it needs a much larger stack than default
-    let handle = std::thread::Builder::new()
-        .name("test262".into())
-        .stack_size(64 * 1024 * 1024)
-        .spawn(move || run_suite(&root, verbose))
-        .unwrap();
-    let report = handle
-        .join()
-        .unwrap_or_else(|e| std::panic::resume_unwind(e));
+    let report = on_big_stack(move || run_suite(&root, verbose));
 
     let pct = 100.0 * report.passed as f64 / report.total.max(1) as f64;
     println!(
@@ -56,27 +63,7 @@ fn test262() {
         println!("{n:>7}  {msg}");
     }
     if verbose {
-        // <workspace>/target/test262-failures.txt, wherever the test is run from
-        let target = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .map(|workspace| workspace.join("target"))
-            .filter(|t| t.is_dir())
-            .unwrap_or_else(|| PathBuf::from("target"));
-        let out = target.join("test262-failures.txt");
-        if let Some(dir) = out.parent().map(Path::to_path_buf) {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let list = report
-            .failures
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("\n");
-        match std::fs::write(&out, list) {
-            Ok(()) => println!("test262: failing tests listed in {}", out.display()),
-            Err(e) => println!("test262: could not write {}: {e}", out.display()),
-        }
+        write_failures("test262-failures.txt", &report);
     }
     assert!(
         report.passed >= BASELINE,
@@ -86,18 +73,123 @@ fn test262() {
     );
 }
 
+/// The parse ratchet: what the parser accepts may only grow.
+#[test]
+fn test262_parse() {
+    let Some(root) = checkout("test262 parse") else {
+        println!(
+            "test262 parse: skipped (set TEST262_PATH to a test262 checkout \
+             and TEST262_MODE=parse to run it)"
+        );
+        return;
+    };
+    if !parse_mode() {
+        println!("test262 parse: skipped (set TEST262_MODE=parse to run it)");
+        return;
+    }
+    let verbose = std::env::var_os("TEST262_VERBOSE").is_some();
+    let started = Instant::now();
+    let report = on_big_stack(move || run_parse_suite(&root));
+
+    let pct = 100.0 * report.passed as f64 / report.total.max(1) as f64;
+    println!(
+        "test262 parse: {} of {} sources ({pct:.2}%)",
+        report.passed, report.total
+    );
+    println!(
+        "test262 parse: {} failed, {:?}",
+        report.total - report.passed,
+        started.elapsed()
+    );
+    println!("test262 parse: most common parse errors:");
+    for (msg, n) in report.top_messages(30) {
+        println!("{n:>7}  {msg}");
+    }
+    if verbose {
+        write_failures("test262-parse-failures.txt", &report);
+    }
+    assert!(
+        report.passed >= PARSE_BASELINE,
+        "test262 parse: {} of {}, baseline is {PARSE_BASELINE}",
+        report.passed,
+        report.total
+    );
+}
+
+/// The test262 checkout `TEST262_PATH` names, when there is one.
+fn checkout(who: &str) -> Option<PathBuf> {
+    let root = std::env::var_os("TEST262_PATH").map(PathBuf::from)?;
+    if root.is_dir() {
+        Some(root)
+    } else {
+        println!("{who}: skipped ({} not found)", root.display());
+        None
+    }
+}
+
+fn parse_mode() -> bool {
+    std::env::var_os("TEST262_MODE").is_some_and(|m| m == "parse")
+}
+
+/// Run `f` on a thread with room for the evaluator's and the parser's
+/// frames: a debug build needs tens of MB of native stack at their nesting
+/// and recursion limits.
+fn on_big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .name("test262".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+/// List the failing tests in `<workspace>/target/<name>`, when it can be written.
+fn write_failures(name: &str, report: &Report) {
+    // <workspace>/target, wherever the test is run from
+    let target = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map(|workspace| workspace.join("target"))
+        .filter(|t| t.is_dir())
+        .unwrap_or_else(|| PathBuf::from("target"));
+    let out = target.join(name);
+    if let Some(dir) = out.parent().map(Path::to_path_buf) {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let list = report
+        .failures
+        .iter()
+        .map(|(p, e)| format!("{}: {e}\n", p.display()))
+        .collect::<String>();
+    match std::fs::write(&out, list) {
+        Ok(()) => println!("test262: failing tests listed in {}", out.display()),
+        Err(e) => println!("test262: could not write {}: {e}", out.display()),
+    }
+}
+
 struct Report {
     passed: usize,
     total: usize,
     /// failure message -> number of test variants that produced it
     messages: HashMap<String, usize>,
-    failures: Vec<PathBuf>,
+    /// the failing tests, with their message
+    failures: Vec<(PathBuf, String)>,
 }
 
 impl Report {
+    fn new() -> Report {
+        Report {
+            passed: 0,
+            total: 0,
+            messages: HashMap::new(),
+            failures: Vec::new(),
+        }
+    }
+
     fn record(&mut self, path: &Path, msg: String) {
         *self.messages.entry(first_line(&msg)).or_default() += 1;
-        self.failures.push(path.to_path_buf());
+        self.failures.push((path.to_path_buf(), msg));
     }
 
     fn top_messages(&self, n: usize) -> Vec<(&str, usize)> {
@@ -113,6 +205,7 @@ impl Report {
     }
 }
 
+/// The execution run: every non-module test, in its strictness variants.
 fn run_suite(root: &Path, verbose: bool) -> Report {
     let mut files = Vec::new();
     let dir = root.join("test");
@@ -129,12 +222,7 @@ fn run_suite(root: &Path, verbose: bool) -> Report {
         cache: HashMap::new(),
         run_errors: HashMap::new(),
     };
-    let mut report = Report {
-        passed: 0,
-        total: 0,
-        messages: HashMap::new(),
-        failures: Vec::new(),
-    };
+    let mut report = Report::new();
     for path in &files {
         // lossy: undecodable bytes are a (decent) parse error, not a crash
         let src = match std::fs::read(path) {
@@ -206,6 +294,59 @@ fn run_suite(root: &Path, verbose: bool) -> Report {
             eprintln!("test262: harness [{key}]: {e}");
         }
     }
+    report
+}
+
+/// The parse run: every test source that does not expect a syntax error.
+/// Module tests are parsed as modules, `onlyStrict` tests in strict mode.
+fn run_parse_suite(root: &Path) -> Report {
+    let mut files = Vec::new();
+    let dir = root.join("test");
+    if let Err(e) = collect(&dir, &mut files) {
+        panic!("test262: cannot read {}: {e}", dir.display());
+    }
+    files.sort();
+
+    // an engine panic is a failure of that one test, shown with its message
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut report = Report::new();
+    for path in &files {
+        // lossy: undecodable bytes are a (decent) parse error, not a crash
+        let src = match std::fs::read(path) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => {
+                report.total += 1;
+                report.record(path, format!("read: {e}"));
+                continue;
+            }
+        };
+        let fm = frontmatter(&src);
+        let flag = |name: &str| fm.flags.iter().any(|f| f == name);
+        // raw tests are not JavaScript, and a negative parse test must not parse
+        if flag("raw") || matches!(fm.negative_phase.as_deref(), Some("parse" | "early")) {
+            continue;
+        }
+        let module = flag("module");
+        let src = if !module && flag("onlyStrict") {
+            format!("\"use strict\";\n{src}")
+        } else {
+            src
+        };
+        report.total += 1;
+        let outcome = guarded(|| {
+            if module {
+                parse_module(&src).map(|_| ())
+            } else {
+                parse(&src).map(|_| ())
+            }
+        });
+        match outcome {
+            Ok(()) => report.passed += 1,
+            Err(msg) => report.record(path, msg),
+        }
+    }
+    std::panic::set_hook(hook);
     report
 }
 
@@ -404,7 +545,20 @@ fn unquote(s: &str) -> String {
     s.trim().trim_matches(|c| c == '"' || c == '\'').to_string()
 }
 
-/// First line of a message, capped, so that messages group up.
+/// First line of a message, capped, so that messages group up. The position
+/// of a parse error is left out: the same mistake is reported at a
+/// different place in every test.
 fn first_line(msg: &str) -> String {
-    msg.lines().next().unwrap_or("").chars().take(100).collect()
+    let line = msg.lines().next().unwrap_or("");
+    let line = match line
+        .strip_prefix("parse: line ")
+        .or_else(|| line.strip_prefix("line "))
+    {
+        // "12, col 5: message" keeps only the message
+        Some(rest) if rest.starts_with(|c: char| c.is_ascii_digit()) => {
+            rest.split_once(": ").map_or(line, |(_, after)| after)
+        }
+        _ => line,
+    };
+    line.chars().take(100).collect()
 }
