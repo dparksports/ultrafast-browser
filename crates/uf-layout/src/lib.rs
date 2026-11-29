@@ -1426,12 +1426,15 @@ fn layout_box(
             for (i, child) in b.children.iter_mut().enumerate() {
                 let cw = widths[i].unwrap_or(auto_w);
                 let mut cy = by;
+                // `cw` is the item's content: its padding and border take
+                // room in the row too, before the next item starts
+                let frame = ctx.frame_width(&child.style, width);
                 // its width is decided: a percentage must not resolve twice
                 layout_box(child, cw, explicit_h, Some(cw), x_cursor, &mut cy, ctx);
                 // a flex item stacks by its `z-index`, positioned or not
                 child.z_index = z_level(&child.style, true);
                 max_h = max_h.max(cy - by);
-                x_cursor += cw + spacing;
+                x_cursor += cw + frame + spacing;
             }
             // cross-stretch (align-items: stretch): fill the tallest margin
             // box less the child's own margins/border/padding; an explicit
@@ -2732,6 +2735,36 @@ mod flex_tests {
         let r = lay_raw(&[flex], 400.0);
         let kids = flex_children(&r);
         assert!((kids[1].rect.x - kids[0].rect.x - kids[0].rect.w - 20.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn flex_items_keep_their_padding_and_border_in_the_row() {
+        // an item's declared width is its content: its frame goes after it
+        let frame = "padding: 5px; border: 1px solid black";
+        let r = lay(
+            &[
+                div(&format!("width: 60px; {frame}"), "a"),
+                div(&format!("width: 60px; {frame}"), "b"),
+            ],
+            400.0,
+        );
+        let kids = flex_children(&r);
+        let (a, b) = (kids[0].border_box(), kids[1].border_box());
+        assert!((a.w - 72.0).abs() < 0.01, "border box {a:?}");
+        assert!(
+            (b.x - (a.x + a.w)).abs() < 0.01,
+            "the second starts where the first ends"
+        );
+        // auto items share the row with their frames: the two fill it exactly
+        let r = lay(&[div(frame, "a"), div(frame, "b")], 400.0);
+        let kids = flex_children(&r);
+        let (a, b) = (kids[0].border_box(), kids[1].border_box());
+        assert!((a.w - 192.0).abs() < 0.01, "half of the row: {a:?}");
+        assert!((b.x - (a.x + a.w)).abs() < 0.01, "no overlap: {b:?}");
+        assert!(
+            (b.x + b.w - (a.x + 384.0)).abs() < 0.01,
+            "the row is full: {b:?}"
+        );
     }
 
     #[test]
@@ -4050,6 +4083,71 @@ mod css_layout_tests {
         );
         let r = lay(&doc_with(&[&p]), 160.0, &mut text, "");
         assert!(box_of(&r, &p).unwrap().all_lines.len() > 1);
+    }
+
+    #[test]
+    fn an_inline_element_after_a_link_keeps_its_own_style() {
+        // <p><a href="x">link</a>, <code>after</code></p>
+        let p = Node::element("p");
+        let a = el("a", &[("href", "x")]);
+        append_text(&a, "link");
+        append_child(&p, a);
+        append_text(&p, ", ");
+        let code = Node::element("code");
+        append_text(&code, "after");
+        append_child(&p, code);
+        let mut text = make_text();
+        let r = lay(
+            &doc_with(&[&p]),
+            800.0,
+            &mut text,
+            "a { text-decoration: underline; } code { background-color: rgb(255, 255, 0); font-size: 24px; }",
+        );
+        let runs = &box_of(&r, &p).unwrap().all_lines[0].runs;
+        let of = |i: usize| match &runs[i].run {
+            Run::Text {
+                underline, inline, ..
+            } => (*underline, inline.background, inline.font_px),
+            Run::Image { .. } => panic!("text expected"),
+        };
+        assert_eq!(runs.len(), 3, "link, comma, code");
+        assert_eq!(of(0), (true, Color::TRANSPARENT, 16.0), "the link");
+        assert_eq!(of(1), (false, Color::TRANSPARENT, 16.0), "the comma");
+        assert_eq!(
+            of(2),
+            (false, Color::rgb(255, 255, 0), 24.0),
+            "the code keeps its style"
+        );
+
+        // ... also when the link's own text breaks at its punctuation
+        let p = Node::element("p");
+        let a = el("a", &[("href", "https://example.com")]);
+        append_text(&a, "example.com");
+        append_child(&p, a);
+        append_text(&p, ", ");
+        let code = Node::element("code");
+        append_text(&code, "after");
+        append_child(&p, code);
+        let mut text = make_text();
+        let r = lay(
+            &doc_with(&[&p]),
+            800.0,
+            &mut text,
+            "a { text-decoration: underline; } code { background-color: rgb(255, 255, 0); font-size: 24px; }",
+        );
+        let runs = &box_of(&r, &p).unwrap().all_lines[0].runs;
+        let of = |i: usize| match &runs[i].run {
+            Run::Text {
+                underline, inline, ..
+            } => (*underline, inline.background, inline.font_px),
+            Run::Image { .. } => panic!("text expected"),
+        };
+        let last = runs.len() - 1;
+        assert_eq!(
+            of(last),
+            (false, Color::rgb(255, 255, 0), 24.0),
+            "the code keeps its style: {last} runs"
+        );
     }
 
     #[test]
