@@ -1,11 +1,16 @@
 //! Networking: http(s) via reqwest (rustls), file://, charset detection,
-//! URL resolution for links, and the resource loader (cookies, cache,
-//! certificate exceptions).
+//! URL resolution for links, the resource loader (cookies, cache,
+//! certificate exceptions), a general request API, the WebSocket client's
+//! handshake and frame codec, and origin-scoped storage.
 
+mod base64;
 mod cache;
 mod cookies;
 mod loader;
 mod redirect;
+mod sha1;
+mod storage;
+mod websocket;
 
 use std::io::Read;
 use std::sync::OnceLock;
@@ -13,6 +18,15 @@ use std::sync::OnceLock;
 use encoding_rs::Encoding;
 
 pub use loader::{decode_data_url, http_get, LoadError, Loader, Resource};
+pub use request::{http_request, Request};
+// `request` is a public module, not only re-exported, because its `Response`
+// cannot go by that name at the root: `fetch` already returns one.
+pub mod request;
+pub use storage::{storage_origin, Storage, StorageError};
+pub use websocket::{
+    encode_close, encode_frame, handshake_request, validate_handshake_response, Frame,
+    FrameDecoder, Opcode, WsError,
+};
 
 #[derive(Debug, Clone)]
 pub struct Response {
@@ -204,6 +218,28 @@ pub fn mime_from_path(path: &str) -> &'static str {
     }
 }
 
+/// Fixed-seed xorshift, so that the smoke tests which feed pseudo-random
+/// input to the decoders are reproducible.
+#[cfg(test)]
+pub(crate) struct XorShift(pub(crate) u64);
+
+#[cfg(test)]
+impl XorShift {
+    pub(crate) fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    /// A number below `bound`, which is at least 1.
+    pub(crate) fn below(&mut self, bound: usize) -> usize {
+        (self.next() % bound as u64) as usize
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,24 +363,7 @@ mod tests {
         assert!(resp.body.contains("Example Domain"));
     }
 
-    /// Fixed-seed xorshift, so the smoke test is reproducible.
-    struct XorShift(u64);
-
     impl XorShift {
-        fn next(&mut self) -> u64 {
-            let mut x = self.0;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            self.0 = x;
-            x
-        }
-
-        /// A number below `bound`.
-        fn below(&mut self, bound: usize) -> usize {
-            (self.next() % bound as u64) as usize
-        }
-
         /// A random string of URL- and header-ish characters.
         fn string(&mut self, max_len: usize) -> String {
             const ALPHABET: &[u8] =

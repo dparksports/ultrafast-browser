@@ -1,18 +1,18 @@
 //! Resource loader: a blocking GET for http(s), file and data URLs, response
 //! metadata, TLS error classification, and the UI-thread `Loader` (cookie
-//! jar, cache, per-host certificate exceptions).
+//! jar, cache, per-host certificate exceptions). Requests with other
+//! methods, headers or a body go through [`crate::http_request`].
 
 use std::error::Error as StdError;
 use std::fmt;
 use std::time::{Instant, SystemTime};
 
+use crate::base64;
 use crate::cache::ResourceCache;
-use crate::client;
-use crate::client_accepting_invalid_certs;
 use crate::cookies::CookieStore;
 use crate::decode_body;
 use crate::mime_from_path;
-use crate::redirect;
+use crate::request::{http_request, Request};
 
 /// A fetched resource: final URL, status, response headers (names lowercased,
 /// one entry per header line, e.g. several set-cookie), raw (decompressed)
@@ -105,79 +105,29 @@ const CERTIFICATE_ERROR_MARKERS: &[&str] = &[
 /// elsewhere is not followed with verification off: it comes back as
 /// `LoadError::Unsupported` naming the target, so that the user can decide
 /// about the other host separately.
+///
+/// The same as [`http_request`] with a bare GET; see there for what happens
+/// to a redirect.
 pub fn http_get(
     url: &str,
     cookie_header: &str,
     allow_invalid_certs: bool,
 ) -> Result<Resource, LoadError> {
-    let parsed = url::Url::parse(url)
-        .map_err(|e| LoadError::Unsupported(format!("bad url {url:?}: {e}")))?;
-    match parsed.scheme() {
-        "http" | "https" => http_get_over_network(&parsed, cookie_header, allow_invalid_certs),
-        "file" => load_file(&parsed),
-        "data" => decode_data_url(url).map(|(mime, bytes)| Resource {
+    http_request(
+        &Request {
+            method: "GET".to_string(),
             url: url.to_string(),
-            status: 200,
-            headers: vec![("content-type".to_string(), mime)],
-            bytes,
-        }),
-        other => Err(LoadError::Unsupported(format!(
-            "unsupported scheme: {other}"
-        ))),
-    }
+            headers: Vec::new(),
+            body: Vec::new(),
+        },
+        cookie_header,
+        allow_invalid_certs,
+    )
+    .map(Resource::from)
 }
 
-fn http_get_over_network(
-    url: &url::Url,
-    cookie_header: &str,
-    allow_invalid_certs: bool,
-) -> Result<Resource, LoadError> {
-    let client = if allow_invalid_certs {
-        client_accepting_invalid_certs()
-    } else {
-        client()
-    };
-    let mut request = client.get(url.clone());
-    if !cookie_header.is_empty() {
-        request = request.header(reqwest::header::COOKIE, cookie_header);
-    }
-    let response = request.send().map_err(|e| classify(&e))?;
-    // the certificate-exception client stays on the origin it was trusted
-    // for: a redirect away from it comes back as the 3xx response itself
-    if allow_invalid_certs {
-        let status = response.status().as_u16();
-        let location = response
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|value| value.to_str().ok());
-        if let Some(target) = redirect::redirect_target(status, response.url(), location) {
-            return Err(LoadError::Unsupported(format!(
-                "redirect to another host is not followed with a certificate exception: {target}"
-            )));
-        }
-    }
-    let status = response.status().as_u16();
-    let url = response.url().to_string();
-    let headers = response
-        .headers()
-        .iter()
-        .map(|(name, value)| {
-            (
-                name.as_str().to_ascii_lowercase(),
-                String::from_utf8_lossy(value.as_bytes()).into_owned(),
-            )
-        })
-        .collect();
-    let bytes = response.bytes().map_err(|e| classify(&e))?;
-    Ok(Resource {
-        url,
-        status,
-        headers,
-        bytes: bytes.to_vec(),
-    })
-}
-
-fn load_file(url: &url::Url) -> Result<Resource, LoadError> {
+/// A `file:` URL read from disk; the content type comes from the extension.
+pub(crate) fn load_file(url: &url::Url) -> Result<Resource, LoadError> {
     let path = url
         .to_file_path()
         .map_err(|_| LoadError::Unsupported(format!("bad file url: {url}")))?;
@@ -207,7 +157,7 @@ pub fn decode_data_url(url: &str) -> Result<(String, Vec<u8>), LoadError> {
     let (header, data) = body.split_once(',').ok_or_else(malformed)?;
     let (mime, is_base64) = parse_data_header(header);
     let bytes = if is_base64 {
-        decode_base64(data)
+        base64::decode(data)
             .ok_or_else(|| LoadError::Unsupported("malformed base64 in data url".to_string()))?
     } else {
         percent_decode(data)
@@ -240,41 +190,6 @@ fn parse_data_header(header: &str) -> (String, bool) {
         media.to_string()
     };
     (media, is_base64)
-}
-
-/// Forgive-everything base64 (the fetch spec's): whitespace ignored, the
-/// URL-safe alphabet accepted, missing or trailing padding tolerated.
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let value = |c: u8| match c {
-        b'A'..=b'Z' => Some(u32::from(c - b'A')),
-        b'a'..=b'z' => Some(u32::from(c - b'a') + 26),
-        b'0'..=b'9' => Some(u32::from(c - b'0') + 52),
-        b'+' | b'-' => Some(62),
-        b'/' | b'_' => Some(63),
-        _ => None,
-    };
-    let mut out = Vec::with_capacity(input.len() / 4 * 3);
-    let (mut buffer, mut bits) = (0u32, 0u32);
-    for (i, c) in input.bytes().enumerate() {
-        if c.is_ascii_whitespace() {
-            continue;
-        }
-        if c == b'=' {
-            // padding may only be followed by padding
-            let rest_is_padding = input[i..]
-                .bytes()
-                .all(|rest| rest == b'=' || rest.is_ascii_whitespace());
-            return (rest_is_padding && bits != 6).then_some(out);
-        }
-        buffer = (buffer << 6) | value(c)?;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buffer >> bits) as u8);
-        }
-    }
-    // one dangling character (6 bits) cannot form a byte
-    (bits != 6).then_some(out)
 }
 
 /// Percent-decode, leaving an ill-formed `%` as it is.
@@ -317,6 +232,33 @@ impl Loader {
     /// Cookie header value to send for this request (cookies matching the URL).
     pub fn cookie_header_for(&self, url: &str) -> String {
         self.cookies.header_for(url, Instant::now())
+    }
+
+    /// `document.cookie = "name=value; Path=/; Max-Age=3600"` as a script sets
+    /// it for the document at `request_url`: one Set-Cookie line.
+    pub fn set_cookie_string(&mut self, request_url: &str, cookie: &str) {
+        let response = Resource {
+            url: request_url.to_string(),
+            status: 200,
+            headers: vec![("set-cookie".to_string(), cookie.to_string())],
+            bytes: Vec::new(),
+        };
+        self.cookies
+            .store(&response, Instant::now(), SystemTime::now());
+    }
+
+    /// `document.cookie` for the document at `url`: `(name, value)` pairs in
+    /// the order they would be sent.
+    pub fn cookie_pairs(&self, url: &str) -> Vec<(String, String)> {
+        self.cookies
+            .header_for(url, Instant::now())
+            .split("; ")
+            .filter(|part| !part.is_empty())
+            .map(|part| match part.split_once('=') {
+                Some((name, value)) => (name.to_string(), value.to_string()),
+                None => (part.to_string(), String::new()),
+            })
+            .collect()
     }
 
     /// Record a response: store Set-Cookie cookies and cache the resource
@@ -381,7 +323,7 @@ fn host_key(url: &str) -> Option<String> {
 /// Map a transport error onto `LoadError`. reqwest only says "error sending
 /// request"; whether the certificate was to blame is buried in the `source()`
 /// chain, so every link's Display and Debug text is searched for the markers.
-fn classify(err: &(dyn StdError + 'static)) -> LoadError {
+pub(crate) fn classify(err: &(dyn StdError + 'static)) -> LoadError {
     let mut text = chain_text(err);
     let (mut timed_out, mut connect_failed) = (false, false);
     let mut link = Some(err);
@@ -687,6 +629,35 @@ mod tests {
         // a new value replaces the old cookie
         loader.note_response(&response(URL, &[("set-cookie", "session=new")]));
         assert_eq!(loader.cookie_header_for(URL), "session=new; theme=dark");
+    }
+
+    #[test]
+    fn document_cookie_pairs_round_trip() {
+        let mut loader = Loader::new();
+        loader.set_cookie_string(URL, "session=abc; Path=/");
+        loader.set_cookie_string(URL, "theme=dark; Path=/app");
+        // longest path first, so the order is not the setting order
+        let header = loader.cookie_header_for(URL);
+        assert!(
+            header.contains("session=abc") && header.contains("theme=dark"),
+            "{header}"
+        );
+        let pairs = loader.cookie_pairs(URL);
+        assert_eq!(pairs.len(), 2);
+        assert!(pairs.contains(&("session".to_string(), "abc".to_string())));
+        assert!(pairs.contains(&("theme".to_string(), "dark".to_string())));
+        // `Path=/` matches every path; `Path=/app` only that directory
+        let other = loader.cookie_pairs("https://example.com/other");
+        assert_eq!(other, [("session".to_string(), "abc".to_string())]);
+        assert!(loader.cookie_pairs("https://other.example/").is_empty());
+        // a value may itself contain '='; only the first one separates
+        loader.set_cookie_string(URL, "raw=a=b; Path=/");
+        assert!(loader
+            .cookie_pairs(URL)
+            .contains(&("raw".to_string(), "a=b".to_string())));
+        // a file: document cannot set cookies
+        loader.set_cookie_string("file:///C:/x.html", "a=1");
+        assert!(loader.cookie_pairs("file:///C:/x.html").is_empty());
     }
 
     #[test]
