@@ -18,8 +18,8 @@ cargo fmt --all --check || exit /b 1
 echo [ci] cargo clippy --workspace --all-targets -- -D warnings
 %CARGO% clippy --workspace --all-targets -- -D warnings || exit /b 1
 
-echo [ci] cargo test --workspace --exclude ultrafast
-%CARGO% test --workspace --exclude ultrafast || exit /b 1
+echo [ci] cargo test --workspace
+%CARGO% test --workspace || exit /b 1
 
 echo [ci] cargo build --workspace
 %CARGO% build --workspace || exit /b 1

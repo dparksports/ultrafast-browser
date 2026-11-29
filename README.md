@@ -9,14 +9,14 @@ ours.
 ```
 crates/
 ├── uf-dom       DOM tree (Rc<RefCell<Node>>)
-├── uf-html      HTML5 tokenizer + tree builder (spec state machine, simplified)
-├── uf-css       CSS tokenizer, parser, selectors, cascade, UA stylesheet
+├── uf-html      HTML5 tokenizer + tree builder (the spec's insertion modes; 87.6% of html5lib)
+├── uf-css       CSS tokenizer, parser, selectors, cascade, UA stylesheet, custom properties, calc(), media queries
 ├── uf-text      Text shaping via cosmic-text (word-level, cached)
-├── uf-layout    Block + inline layout (word-packing line breaker; flexbox subset)
-├── uf-render    CPU rasterizer (tiny-skia): boxes, borders, text, images
-├── uf-net       HTTP (reqwest/rustls), file:// and data: URLs, cookie jar, cache
-├── uf-js        Hand-rolled ES2015-ish interpreter (lexer, parser, evaluator)
-└── shell        winit + softbuffer window, omnibox, scrolling, links, JS bindings
+├── uf-layout    Block + inline layout, flexbox subset, overflow clipping, positioned boxes
+├── uf-render    CPU rasterizer (tiny-skia): boxes, borders, gradients, text, images, clipping, stacking
+├── uf-net       HTTP (reqwest/rustls), file:// and data: URLs, cookie jar, cache, request API, WebSocket codec, storage
+├── uf-js        ES2020 parser + a tree-walking interpreter (lexer, parser, evaluator)
+└── shell        winit + softbuffer window, omnibox, scrolling, links, events, focus, DOM bindings
 tools/           local CI for cmd.exe, screenshot regression harness
 ```
 
@@ -47,18 +47,33 @@ tools\ci.cmd
 
 ### Conformance ratchets
 
-Two standard suites run as ordinary tests. Each has a baseline pass count baked
+Standard suites run as ordinary tests. Each has a baseline pass count baked
 in, so a change that lowers the number fails CI and a change that raises it is
 asked to raise the baseline too.
 
-| Suite | Covers | Run |
-|---|---|---|
-| html5lib tree-construction (vendored under `crates/uf-html/tests/data`) | HTML parser | `cargo test -p uf-html --test html5lib -- --nocapture` |
-| test262 (not vendored, opt-in) | JS engine | `set TEST262_PATH=C:\path\to\test262` then `cargo test --release -p uf-js --test test262 -- --nocapture` |
+| Suite | Covers | Now | Run |
+|---|---|---|---|
+| html5lib tree-construction (vendored under `crates/uf-html/tests/data`) | HTML parser | 1,569 of 1,792 | `cargo test -p uf-html --test html5lib -- --nocapture` |
+| real-world JS bundles (opt-in: `UF_JS_CORPUS`) | JS parser | 22 of 22 parse | see below |
+| test262, parse (opt-in: `TEST262_PATH`) | JS parser | 48,839 of 49,132 sources | see below |
+| test262, run (opt-in: `TEST262_PATH`) | JS engine | 9,402 of 102,529 | see below |
 
-For test262, unzip `https://github.com/tc39/test262/archive/refs/main.zip` anywhere
-and point `TEST262_PATH` at the checkout. It is skipped otherwise: the full suite
-takes a quarter of an hour in a debug build.
+For the opt-in suites, unzip
+`https://github.com/tc39/test262/archive/refs/main.zip` anywhere and point
+`TEST262_PATH` at the checkout; `TEST262_MODE=parse` runs the parse ratchet
+instead of the execution one:
+
+```bat
+set TEST262_PATH=C:\path\to\test262
+cargo test --release -p uf-js --test test262 -- --nocapture
+set UF_JS_CORPUS=C:\path\to\corpus
+cargo test --release -p uf-js --test corpus -- --nocapture
+```
+
+`UF_JS_CORPUS` is a directory of real minified bundles (React, Vue, jQuery,
+the TypeScript compiler, ...), fetched from a CDN and parsed, never run. Both
+suites are skipped when the variable is unset; use a release build, the
+execution suite takes a quarter of an hour in a debug one.
 
 ### Screenshot regression
 
@@ -84,10 +99,17 @@ committed.
 | M4 | JS interpreter + DOM bindings + events | ✅ |
 | M5 | Flexbox subset (row/column, gap, justify-content) | ✅ subset |
 | M6 | Foundation: document-order scripts, cookies + cache, navigation epochs, script budget, conformance ratchets | ✅ |
+| M7 | Spec HTML tree construction, ES2020 grammar, CSS coverage (custom properties, calc(), media queries, clipping, gradients, stacking), events + focus + DOM API, net groundwork (request API, WebSocket codec, storage) | ✅ |
 
 ## Known limits (by design)
 
 No SVG/video/canvas/WebGL/grid/animations/webfonts/workers/extensions. Single
-process. ES2015-ish JS (`async function` parses and runs synchronously, without
-Promises; no modules, generators, Proxy). This is an engine, not a Chrome
-replacement — the "reading web", not the app web.
+process. The JS engine parses the ES2020 grammar, but regex literals,
+getters/setters, `class` with `extends` or fields, generators, modules and
+tagged templates are not evaluated yet, `async` functions run synchronously
+and there are no Promises. `fetch`, XMLHttpRequest and localStorage are not
+wired into the page yet, and WebSocket has no transport. An explicit `height`
+acts as a floor when a box shows its overflow, `text-align: justify` is
+accepted but not applied, and `position: absolute` is placed against the
+parent box rather than the nearest positioned ancestor. This is an engine, not
+a Chrome replacement — the "reading web", not the app web.

@@ -18,8 +18,8 @@ cargo fmt --all --check
 echo "[ci] cargo clippy -D warnings"
 $CARGO clippy --workspace --all-targets -- -D warnings
 
-echo "[ci] cargo test (windowless crates)"
-$CARGO test --workspace --exclude ultrafast
+echo "[ci] cargo test"
+$CARGO test --workspace
 
 echo "[ci] cargo build"
 $CARGO build --workspace

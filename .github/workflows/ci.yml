@@ -19,6 +19,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      # shell crate opens real windows; its logic-heavy code lives in other crates.
-      - run: cargo test --workspace --exclude ultrafast
+      # the shell crate's tests are windowless (headless pages)
+      - run: cargo test --workspace
       - run: cargo build --workspace
