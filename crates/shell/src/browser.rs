@@ -1,13 +1,14 @@
 //! Browser state: documents, navigation history, the render pipeline, and
 //! all painting (page content + chrome: omnibox, scrollbar, status).
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use tiny_skia::Pixmap;
-use uf_css::{Color, Stylesheet};
+use uf_css::{Color, ComputedStyle, Position, StyleCtx, Stylesheet};
 use uf_dom::{NodeId, NodeKind, NodeRef};
-use uf_layout::{layout, LayoutResult};
+use uf_layout::{layout, LayoutBox, LayoutResult, Rect};
 use uf_render::{clamp_scroll, hit_link, paint, ImageStore};
 use uf_text::TextSystem;
 
@@ -101,9 +102,28 @@ pub struct ScriptJob {
     pub failed: bool,
 }
 
+/// A node's boxes from the last layout, in CSS pixels measured from the top
+/// of the document. Inline elements and text nodes get no box of their own:
+/// for them `border`, `padding` and `content` are all the extent of their text.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NodeGeometry {
+    /// outermost box (the border box)
+    pub border: Rect,
+    /// inside the border
+    pub padding: Rect,
+    /// inside the padding
+    pub content: Rect,
+    /// whether layout gave the node a box of its own
+    pub own_box: bool,
+}
+
 pub struct Browser {
-    pub proxy: winit::event_loop::EventLoopProxy<ShellEvent>,
-    pub text: TextSystem,
+    /// posts subresource results back to the UI thread; `None` when the
+    /// browser is driven without an event loop (tests)
+    pub proxy: Option<winit::event_loop::EventLoopProxy<ShellEvent>>,
+    /// shaping + rasterization. Loading the system fonts takes seconds, so a
+    /// headless browser shares its thread's text system instead of loading them again.
+    pub text: Rc<RefCell<TextSystem>>,
     pub images: ImageStore,
     pub doc: Option<DocumentState>,
     pub scroll: f32,
@@ -139,9 +159,14 @@ pub struct Browser {
     pub cert_blocked: Option<String>,
     /// navigation generation: responses tagged with an older epoch are dropped
     pub epoch: u64,
+    /// bumped by every `ingest_document`: tells the shell that the document
+    /// it is talking to is a new one
+    pub doc_epoch: u64,
     /// cookies + cache, confined to the UI thread
     pub loader: uf_net::Loader,
     pub document_bg: Color,
+    /// element holding the keyboard focus (painted with a focus ring)
+    pub focus: Option<NodeRef>,
 }
 
 #[derive(Debug)]
@@ -194,6 +219,74 @@ fn host_of(url: &str) -> String {
         .unwrap_or_else(|| url.to_string())
 }
 
+/// Hand an event to the UI thread; without an event loop there is nobody to tell.
+#[cfg(not(test))]
+fn post(proxy: Option<winit::event_loop::EventLoopProxy<ShellEvent>>, event: ShellEvent) {
+    if let Some(p) = proxy {
+        let _ = p.send_event(event);
+    }
+}
+
+/// The rectangles of a `t`-thick outline around `(x, y, w, h)`, in window
+/// coordinates, with everything above `clip_top` cut away.
+pub fn stroke_edges(x: f32, y: f32, w: f32, h: f32, t: f32, clip_top: f32) -> Vec<Rect> {
+    if w <= 0.0 || h <= 0.0 || y + h <= clip_top {
+        return Vec::new();
+    }
+    let top = y.max(clip_top);
+    let bottom = y + h;
+    let t = t.min(w / 2.0).min(h / 2.0);
+    vec![
+        Rect {
+            x,
+            y: top,
+            w,
+            h: (y + t).max(clip_top) - top,
+        },
+        Rect {
+            x,
+            y: bottom - t,
+            w,
+            h: t,
+        },
+        Rect {
+            x,
+            y: top,
+            w: t,
+            h: bottom - top,
+        },
+        Rect {
+            x: x + w - t,
+            y: top,
+            w: t,
+            h: bottom - top,
+        },
+    ]
+}
+
+/// Outline the window rectangle `area` with a `t`-thick stroke of `color`.
+fn stroke_rect(pixmap: &mut Pixmap, area: Rect, t: f32, clip_top: f32, color: Color) {
+    for edge in stroke_edges(area.x, area.y, area.w, area.h, t, clip_top) {
+        uf_render::fill_rect(pixmap, edge.x, edge.y, edge.w, edge.h, color);
+    }
+}
+
+/// The node with `id` under `root`.
+pub fn find_node_by_id(root: &NodeRef, id: NodeId) -> Option<NodeRef> {
+    uf_dom::walk(root).into_iter().find(|n| n.borrow().id == id)
+}
+
+/// The element a node stands for: itself when it is one, otherwise its
+/// nearest ancestor element (the `<a>` around a hit text node, say).
+pub fn element_for(node: &NodeRef) -> NodeRef {
+    if uf_dom::is_element(node) {
+        return node.clone();
+    }
+    uf_dom::ancestors(node)
+        .find(uf_dom::is_element)
+        .unwrap_or_else(|| node.clone())
+}
+
 /// Deepest-last layout node under a document-space point (hit testing).
 pub fn node_at(root: &Option<uf_layout::LayoutBox>, x: f32, y_doc: f32) -> Option<NodeId> {
     let root = root.as_ref()?;
@@ -232,10 +325,17 @@ pub fn node_at(root: &Option<uf_layout::LayoutBox>, x: f32, y_doc: f32) -> Optio
 }
 
 impl Browser {
-    pub fn new(proxy: winit::event_loop::EventLoopProxy<ShellEvent>) -> Self {
+    pub fn new(proxy: Option<winit::event_loop::EventLoopProxy<ShellEvent>>) -> Self {
+        Self::with_text(proxy, Rc::new(RefCell::new(TextSystem::new())))
+    }
+
+    fn with_text(
+        proxy: Option<winit::event_loop::EventLoopProxy<ShellEvent>>,
+        text: Rc<RefCell<TextSystem>>,
+    ) -> Self {
         Browser {
             proxy,
-            text: TextSystem::new(),
+            text,
             images: ImageStore::new(),
             doc: None,
             scroll: 0.0,
@@ -260,8 +360,10 @@ impl Browser {
             js_navigate: None,
             cert_blocked: None,
             epoch: 0,
+            doc_epoch: 0,
             loader: uf_net::Loader::new(),
             document_bg: PAGE_BG,
+            focus: None,
         }
     }
 
@@ -274,6 +376,193 @@ impl Browser {
 
     pub fn page_view_h(&self) -> f32 {
         self.viewport.1 as f32
+    }
+
+    /// Device pixels per CSS pixel.
+    pub fn css_scale(&self) -> f32 {
+        if self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        }
+    }
+
+    /// The page area in CSS pixels.
+    pub fn css_viewport(&self) -> (f32, f32) {
+        let s = self.css_scale();
+        (self.viewport.0 as f32 / s, self.viewport.1 as f32 / s)
+    }
+
+    /// Page scroll offset in CSS pixels.
+    pub fn scroll_css(&self) -> f32 {
+        self.scroll / self.css_scale()
+    }
+
+    /// Scroll the page to `y` CSS pixels (clamped to the document).
+    pub fn set_scroll_css(&mut self, y: f64) {
+        self.scroll = (y as f32 * self.css_scale()).max(0.0);
+        self.clamp_scroll();
+    }
+
+    /// True once every script of the document has been executed (failed
+    /// ones included): the document is `interactive`.
+    pub fn scripts_done(&self) -> bool {
+        self.next_script >= self.scripts.len()
+    }
+
+    /// The element under a window point (device pixels): the deepest laid-out
+    /// node there, as an element; `None` over the chrome or outside the page.
+    pub fn element_at(&self, x: f32, y: f32) -> Option<NodeRef> {
+        let doc = self.doc.as_ref()?;
+        let page_y = y - OMNIBOX_H * self.scale + self.scroll;
+        if page_y < 0.0 {
+            return None;
+        }
+        let hit = node_at(&doc.layout.root, x, page_y)?;
+        let node = find_node_by_id(&doc.dom, hit)?;
+        Some(element_for(&node))
+    }
+
+    /// A node's rect relative to the page viewport, in CSS pixels.
+    pub fn client_rect(&self, node: &NodeRef) -> Option<Rect> {
+        let mut r = self.geometry(node)?.border;
+        r.y -= self.scroll_css();
+        Some(r)
+    }
+
+    /// A node's layout geometry, in CSS pixels from the top of the document.
+    /// `None` for nodes that are not laid out (detached, `display: none`).
+    pub fn geometry(&self, node: &NodeRef) -> Option<NodeGeometry> {
+        let doc = self.doc.as_ref()?;
+        let s = self.css_scale();
+        let id = node.borrow().id;
+        if let Some(b) = find_layout_box(doc.layout.root.as_ref(), id) {
+            let c = b.rect;
+            let scale = |r: Rect| Rect {
+                x: r.x / s,
+                y: r.y / s,
+                w: r.w / s,
+                h: r.h / s,
+            };
+            return Some(NodeGeometry {
+                content: scale(c),
+                padding: scale(Rect {
+                    x: c.x - b.padding.left,
+                    y: c.y - b.padding.top,
+                    w: c.w + b.padding.left + b.padding.right,
+                    h: c.h + b.padding.top + b.padding.bottom,
+                }),
+                border: scale(b.border_box()),
+                own_box: true,
+            });
+        }
+        // no box of its own (inline element, text node): the extent of the
+        // text and images inside it
+        let ids: HashSet<NodeId> = uf_dom::walk(node).iter().map(|n| n.borrow().id).collect();
+        let mut union: Option<Rect> = None;
+        let add = |union: &mut Option<Rect>, r: Rect| {
+            *union = Some(match *union {
+                None => r,
+                Some(u) => Rect {
+                    x: u.x.min(r.x),
+                    y: u.y.min(r.y),
+                    w: (u.x + u.w).max(r.x + r.w) - u.x.min(r.x),
+                    h: (u.y + u.h).max(r.y + r.h) - u.y.min(r.y),
+                },
+            });
+        };
+        if let Some(root) = doc.layout.root.as_ref() {
+            root.walk(&mut |b| {
+                for line in &b.all_lines {
+                    for run in &line.runs {
+                        let run_node = match &run.run {
+                            uf_layout::Run::Text { node_id, .. } => *node_id,
+                            uf_layout::Run::Image { node_id, .. } => *node_id,
+                        };
+                        if ids.contains(&run_node) {
+                            add(
+                                &mut union,
+                                Rect {
+                                    x: run.x / s,
+                                    y: line.y / s,
+                                    w: run.width / s,
+                                    h: line.height / s,
+                                },
+                            );
+                        }
+                    }
+                }
+            });
+        }
+        let border = union?;
+        Some(NodeGeometry {
+            border,
+            padding: border,
+            content: border,
+            own_box: false,
+        })
+    }
+
+    /// The cascaded style of an element: what layout computed for it, or —
+    /// for elements layout skipped (inline ones, `display: none`, detached) —
+    /// the cascade run here against the document's stylesheets.
+    pub fn computed_style(&self, node: &NodeRef) -> Option<ComputedStyle> {
+        let doc = self.doc.as_ref()?;
+        let root = doc.layout.root.as_ref();
+        let id = node.borrow().id;
+        if let Some(b) = find_layout_box(root, id) {
+            return Some(b.style.clone());
+        }
+        if !uf_dom::is_element(node) {
+            return None;
+        }
+        // the nearest laid-out ancestor supplies the inherited properties
+        let parent_style = uf_dom::ancestors(node)
+            .find_map(|a| find_layout_box(root, a.borrow().id).map(|b| b.style.clone()));
+        let external: HashMap<NodeId, Rc<Stylesheet>> = self
+            .sheets
+            .iter()
+            .filter_map(|s| s.sheet.clone().map(|sh| (s.node_id, sh)))
+            .collect();
+        let owned = author_sheets(&doc.dom, &external);
+        let authors: Vec<&Stylesheet> = owned.iter().map(|s| &**s).collect();
+        Some(uf_css::compute_styles_in(
+            node,
+            uf_css::ua_stylesheet(),
+            &authors,
+            parent_style.as_ref(),
+            &StyleCtx {
+                viewport_width: self.css_viewport().0,
+                root_font: self.root_font(),
+            },
+        ))
+    }
+
+    /// The font size `rem` resolves against: the root element's.
+    pub fn root_font(&self) -> f32 {
+        self.doc
+            .as_ref()
+            .and_then(|d| d.layout.root.as_ref())
+            .filter(|r| r.tag == "html")
+            .map(|r| r.style.font_size)
+            .unwrap_or(16.0)
+    }
+
+    /// `offsetParent`: the nearest positioned ancestor, else `body`; none for
+    /// `body` and `html` themselves, or for an element outside the document.
+    pub fn offset_parent(&self, node: &NodeRef) -> Option<NodeRef> {
+        let doc = self.doc.as_ref()?;
+        if !crate::js::contains_node(&doc.dom, node) {
+            return None;
+        }
+        if matches!(uf_dom::tag_name(node).as_str(), "html" | "body") {
+            return None;
+        }
+        let positioned = uf_dom::ancestors(node).find(|a| {
+            self.computed_style(a)
+                .is_some_and(|s| s.position != Position::Static)
+        });
+        positioned.or_else(|| uf_dom::find_by_tag(&doc.dom, "body"))
     }
 
     pub fn clamp_scroll(&mut self) {
@@ -367,13 +656,12 @@ impl Browser {
         self.status = format!("loading {url}…");
         self.epoch += 1;
         let epoch = self.epoch;
-        let cookie = self.loader.cookie_header_for(url);
-        let allow = self.loader.invalid_certs_allowed(url);
-        let proxy = self.proxy.clone();
-        let url = url.to_string();
-        std::thread::spawn(move || {
-            let result = uf_net::http_get(&url, &cookie, allow);
-            let _ = proxy.send_event(ShellEvent::Document { epoch, url, result });
+        let target = url.to_string();
+        let posted = target.clone();
+        self.fetch_async(&target, move |result| ShellEvent::Document {
+            epoch,
+            url: posted,
+            result,
         });
     }
 
@@ -419,7 +707,7 @@ impl Browser {
         self.js_navigate = None;
 
         // words of the previous document are never needed again
-        self.text.clear_cache();
+        self.text.borrow_mut().clear_cache();
         let layout = self.compute_layout(&dom);
         self.document_bg = PAGE_BG;
         self.scroll = 0.0;
@@ -440,6 +728,7 @@ impl Browser {
         self.doc = Some(DocumentState { dom, url, layout });
         self.loading = false;
         self.doc_title = title;
+        self.doc_epoch += 1;
         self.status = if status == 200 {
             format!("{} — done", resource.url)
         } else {
@@ -533,13 +822,14 @@ impl Browser {
         let authors = author_sheets(dom, &external);
         let authors: Vec<&Stylesheet> = authors.iter().map(|s| &**s).collect();
         let dims = self.images.dims_map();
+        let mut text = self.text.borrow_mut();
         layout(
             dom,
             &authors,
             self.viewport.0 as f32,
             self.viewport.1 as f32,
             self.scale,
-            &mut self.text,
+            &mut text,
             &dims,
         )
     }
@@ -564,8 +854,9 @@ impl Browser {
     }
 
     /// Track the window size (device pixels) and scale factor; relayout when
-    /// the page area (everything below the omnibox) changed.
-    pub fn resize(&mut self, w: u32, h: u32, scale: f32) {
+    /// the page area (everything below the omnibox) changed. Returns whether
+    /// it did (the shell turns that into a `resize` event).
+    pub fn resize(&mut self, w: u32, h: u32, scale: f32) -> bool {
         let scale_changed = (scale - self.scale).abs() > f32::EPSILON;
         let bar = (OMNIBOX_H * scale) as u32;
         let page = (w, h.saturating_sub(bar));
@@ -575,6 +866,7 @@ impl Browser {
         if self.doc.is_some() && (scale_changed || size_changed) {
             self.relayout();
         }
+        scale_changed || size_changed
     }
 
     /// Start fetching every image the laid-out document references that is
@@ -655,18 +947,33 @@ impl Browser {
             return;
         }
         let epoch = self.epoch;
+        let target = url.to_string();
+        self.fetch_async(&target, move |result| ShellEvent::Resource {
+            epoch,
+            kind,
+            result,
+        });
+    }
+
+    /// Fetch `url` on a worker thread and post `tag(result)` back to the UI
+    /// thread. Under `cargo test` nothing is fetched at all: tests must never
+    /// touch the network, so the request simply never comes back.
+    fn fetch_async(
+        &self,
+        url: &str,
+        tag: impl FnOnce(Result<uf_net::Resource, uf_net::LoadError>) -> ShellEvent + Send + 'static,
+    ) {
         let cookie = self.loader.cookie_header_for(url);
         let allow = self.loader.invalid_certs_allowed(url);
         let proxy = self.proxy.clone();
         let url = url.to_string();
+        #[cfg(not(test))]
         std::thread::spawn(move || {
             let result = uf_net::http_get(&url, &cookie, allow);
-            let _ = proxy.send_event(ShellEvent::Resource {
-                epoch,
-                kind,
-                result,
-            });
+            post(proxy, tag(result));
         });
+        #[cfg(test)]
+        let _ = (cookie, allow, proxy, url, tag);
     }
 
     /// Apply a subresource's result to the current document (cache hits call
@@ -770,16 +1077,18 @@ impl Browser {
         let bar = (OMNIBOX_H * self.scale) as u32;
         let page_h = pixmap.height().saturating_sub(bar).max(1);
         if let Some(mut page) = Pixmap::new(pixmap.width(), page_h) {
+            let mut text = self.text.borrow_mut();
             paint(
                 doc_layout,
                 &mut page,
                 self.scroll,
                 self.document_bg,
                 &self.images,
-                &mut self.text,
+                &mut text,
             );
             uf_render::blit_pixmap(pixmap, &page, 0, bar as i32);
         }
+
         // hover highlight under the cursor
         if let Some(hv) = &self.hover {
             let page_y = hv.rect.y - self.scroll + bar as f32;
@@ -791,6 +1100,25 @@ impl Browser {
                     hv.rect.w,
                     hv.rect.h,
                     uf_css::Color::rgba(88, 101, 242, 40),
+                );
+            }
+        }
+        // keyboard focus ring, so Tab navigation is visible
+        if let Some(node) = &self.focus {
+            if let Some(g) = self.geometry(node) {
+                let s = self.css_scale();
+                let r = g.border;
+                stroke_rect(
+                    pixmap,
+                    Rect {
+                        x: r.x * s,
+                        y: r.y * s - self.scroll + bar as f32,
+                        w: r.w * s,
+                        h: r.h * s,
+                    },
+                    2.0 * s,
+                    bar as f32,
+                    ACCENT,
                 );
             }
         }
@@ -861,7 +1189,7 @@ impl Browser {
         } else {
             self.status.clone()
         };
-        let shaped = self.text.shape_word(&shown, &spec);
+        let shaped = self.text.borrow_mut().shape_word(&shown, &spec);
         let ty = field_y + (field_h - shaped.line_height) / 2.0;
         for patch in &shaped.patches {
             uf_render::blend_patch(pixmap, field_x + 10.0 * s, ty, patch, text_color);
@@ -1060,18 +1388,308 @@ fn dump_lines(b: &uf_layout::LayoutBox, depth: usize) {
     }
 }
 
-/// Find the border-box of the first layout box for a DOM node id.
-fn find_layout_rect(root: &uf_layout::LayoutBox, id: uf_dom::NodeId) -> Option<uf_layout::Rect> {
-    fn walk(b: &uf_layout::LayoutBox, id: uf_dom::NodeId) -> Option<uf_layout::Rect> {
+// The text system of the headless browsers on this thread.
+#[cfg(test)]
+thread_local! {
+    static TEST_TEXT: RefCell<Option<Rc<RefCell<TextSystem>>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+impl Browser {
+    /// A browser without a window or an event loop, for tests. It shares its
+    /// thread's text system: loading the system fonts takes seconds.
+    pub fn headless() -> Self {
+        let text = TEST_TEXT.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            slot.get_or_insert_with(|| Rc::new(RefCell::new(TextSystem::new())))
+                .clone()
+        });
+        Self::with_text(None, text)
+    }
+}
+
+/// Find the layout box of a DOM node id.
+pub fn find_layout_box(root: Option<&LayoutBox>, id: NodeId) -> Option<&LayoutBox> {
+    let root = root?;
+    fn walk(b: &LayoutBox, id: NodeId) -> Option<&LayoutBox> {
         if b.node_id == id {
-            return Some(b.border_box());
+            return Some(b);
         }
-        for c in &b.children {
-            if let Some(r) = walk(c, id) {
-                return Some(r);
-            }
-        }
-        None
+        b.children.iter().find_map(|c| walk(c, id))
     }
     walk(root, id)
+}
+
+/// Find the border-box of the first layout box for a DOM node id.
+fn find_layout_rect(root: &LayoutBox, id: NodeId) -> Option<Rect> {
+    find_layout_box(Some(root), id).map(LayoutBox::border_box)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uf_dom::Node;
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.01
+    }
+
+    /// A browser with `html` loaded and laid out at 1024×768 (scale 1).
+    fn page(html: &str) -> Browser {
+        let mut b = Browser::headless();
+        b.resize(1024, 768, 1.0);
+        b.ingest_document(&html_document("http://test.local/page.html", html));
+        b
+    }
+
+    fn by_id(b: &Browser, id: &str) -> NodeRef {
+        let dom = b.doc.as_ref().expect("a document").dom.clone();
+        uf_dom::find_by_id(&dom, id).unwrap_or_else(|| panic!("no #{id}"))
+    }
+
+    #[test]
+    fn focus_ring_edges_are_clipped_to_the_page_area() {
+        let all = stroke_edges(10.0, 100.0, 50.0, 20.0, 2.0, 44.0);
+        // top edge, bottom edge, left edge, right edge
+        for (edge, (x, y, w, h)) in all.iter().zip([
+            (10.0, 100.0, 50.0, 2.0),
+            (10.0, 118.0, 50.0, 2.0),
+            (10.0, 100.0, 2.0, 20.0),
+            (58.0, 100.0, 2.0, 20.0),
+        ]) {
+            assert!(
+                near(edge.x, x) && near(edge.y, y) && near(edge.w, w) && near(edge.h, h),
+                "{edge:?}"
+            );
+        }
+        // above the page area (under the omnibox): nothing
+        assert!(stroke_edges(10.0, 10.0, 50.0, 20.0, 2.0, 44.0).is_empty());
+        // partly under the chrome: the top edge is cut away, the sides start lower
+        let clipped = stroke_edges(10.0, 40.0, 50.0, 20.0, 2.0, 44.0);
+        assert!(near(clipped[0].y, 44.0) && near(clipped[0].h, 0.0));
+        assert!(near(clipped[1].y, 58.0) && near(clipped[1].h, 2.0));
+        assert!(near(clipped[2].y, 44.0) && near(clipped[2].h, 16.0));
+        assert!(near(clipped[3].y, 44.0) && near(clipped[3].h, 16.0));
+        // a ring is never thicker than the box it outlines
+        for edge in stroke_edges(0.0, 100.0, 3.0, 2.0, 5.0, 0.0) {
+            assert!(edge.x >= 0.0 && edge.x + edge.w <= 3.0);
+            assert!(edge.y >= 100.0 && edge.y + edge.h <= 102.0);
+        }
+        assert!(stroke_edges(0.0, 0.0, 0.0, 5.0, 1.0, 0.0).is_empty());
+        assert!(stroke_edges(0.0, 0.0, 5.0, 0.0, 1.0, 0.0).is_empty());
+    }
+
+    #[test]
+    fn element_for_resolves_to_the_element_behind_a_node() {
+        let doc = uf_html::parse_document("<p id=\"p\">hello <b>x</b></p>");
+        let p = uf_dom::find_by_id(&doc, "p").unwrap();
+        let text = p.borrow().children[0].clone();
+        assert!(matches!(text.borrow().kind, NodeKind::Text(_)));
+        assert!(Rc::ptr_eq(&element_for(&text), &p));
+        assert!(Rc::ptr_eq(&element_for(&p), &p));
+        // nothing above it: the node itself
+        let loose = Node::text("x");
+        assert!(Rc::ptr_eq(&element_for(&loose), &loose));
+        assert!(find_node_by_id(&doc, p.borrow().id).is_some());
+        assert!(find_node_by_id(&doc, usize::MAX).is_none());
+    }
+
+    // The cases below lay a page out, which needs the text system: loading
+    // the fonts takes seconds, so they share one and run one after another.
+    #[test]
+    fn layout_facing_helpers() {
+        let cases: &[(&str, fn())] = &[
+            ("resize reports a changed page area", resize_reports_changes),
+            ("the page scrolls in CSS pixels", page_scrolls_in_css_pixels),
+            (
+                "element_at finds the element under a point",
+                element_at_finds_elements,
+            ),
+            (
+                "geometry covers blocks, inline content and text",
+                geometry_covers_everything_laid_out,
+            ),
+            (
+                "offsetParent is the nearest positioned ancestor",
+                offset_parent_is_positioned_ancestor,
+            ),
+            (
+                "computed styles come from layout or the cascade",
+                computed_styles_come_from_layout,
+            ),
+            ("tests never fetch", tests_never_fetch),
+        ];
+        let mut failed = Vec::new();
+        for (name, case) in cases {
+            if std::panic::catch_unwind(case).is_err() {
+                failed.push(*name);
+            }
+        }
+        assert!(failed.is_empty(), "failing cases: {failed:?}");
+    }
+
+    fn resize_reports_changes() {
+        let mut b = Browser::headless();
+        // the default page area is not 800×556
+        assert!(b.resize(800, 600, 1.0));
+        assert!(!b.resize(800, 600, 1.0));
+        // the scale factor changes the page area in CSS pixels
+        assert!(b.resize(800, 600, 2.0));
+        let (w, h) = b.css_viewport();
+        assert!(near(w, 400.0) && near(h, 256.0), "{w}x{h}");
+        assert!(near(b.css_scale(), 2.0));
+        assert!(b.resize(801, 600, 2.0));
+        assert!(!b.resize(801, 600, 2.0));
+        // a zero scale would divide by nothing: one CSS pixel per device pixel
+        let mut raw = Browser::headless();
+        raw.scale = 0.0;
+        assert_eq!(raw.css_scale(), 1.0);
+    }
+
+    fn page_scrolls_in_css_pixels() {
+        let mut b = page("<div style=\"height: 3000px\"></div>");
+        b.set_scroll_css(100.0);
+        assert!(near(b.scroll_css(), 100.0));
+        b.set_scroll_css(-50.0);
+        assert!(near(b.scroll_css(), 0.0));
+        // as far as the content goes: the page and the body margins, less the viewport
+        b.set_scroll_css(1e9);
+        let max = b.content_height() / b.css_scale() - 724.0;
+        assert!(max > 2200.0, "{max}");
+        assert!(near(b.scroll_css(), max), "{} vs {max}", b.scroll_css());
+        assert_eq!(
+            b.doc.as_ref().map(|d| d.url.as_str()),
+            Some("http://test.local/page.html")
+        );
+    }
+
+    fn element_at_finds_elements() {
+        let mut b = page(
+            "<div id=\"a\" style=\"margin: 0; height: 40px; width: 200px\">alpha</div>\
+             <p id=\"p\" style=\"margin: 0\">hello world</p><div style=\"height: 3000px\"></div>",
+        );
+        let name = |n: Option<NodeRef>| n.map(|n| uf_dom::attr(&n, "id").unwrap_or_default());
+        // the page area starts below the 44px omnibox; `a` sits at 8..48
+        assert_eq!(name(b.element_at(50.0, 80.0)).as_deref(), Some("a"));
+        assert_eq!(name(b.element_at(50.0, 100.0)).as_deref(), Some("p"));
+        assert!(
+            b.element_at(50.0, 10.0).is_none(),
+            "the omnibox is not the page"
+        );
+        // a scroll moves the document up under the pointer
+        b.set_scroll_css(20.0);
+        assert_eq!(name(b.element_at(50.0, 80.0)).as_deref(), Some("p"));
+    }
+
+    fn geometry_covers_everything_laid_out() {
+        let mut b = page(
+            "<div id=\"box\" style=\"width: 200px; height: 100px; padding: 10px; border: 5px solid black\">\
+             hello <span id=\"s\">wide world</span></div><p id=\"gone\" style=\"display: none\">x</p>\
+             <div style=\"height: 1200px\"></div>",
+        );
+        let g = b.geometry(&by_id(&b, "box")).expect("laid out");
+        assert!(g.own_box);
+        // the border box: 8px in from the body's margin (document coordinates
+        // start at the top of the page area)
+        assert!(
+            near(g.border.x, 8.0)
+                && near(g.border.y, 8.0)
+                && near(g.border.w, 230.0)
+                && near(g.border.h, 130.0),
+            "{:?}",
+            g.border
+        );
+        assert!(near(g.padding.x, 13.0) && near(g.padding.w, 220.0));
+        assert!(near(g.content.x, 23.0) && near(g.content.w, 200.0));
+        // inline content: the extent of its text, and no box of its own
+        let s = b.geometry(&by_id(&b, "s")).expect("inline extent");
+        assert!(!s.own_box);
+        assert!(s.border.w > 30.0 && s.border.h > 10.0, "{:?}", s.border);
+        assert!(s.border.x > 23.0, "after \"hello \"");
+        let text = by_id(&b, "s").borrow().children[0].clone();
+        let t = b.geometry(&text).expect("text extent");
+        assert!(t.border.w > 10.0 && near(t.border.y, s.border.y));
+        // hidden or detached: nothing
+        assert!(b.geometry(&by_id(&b, "gone")).is_none());
+        assert!(b.geometry(&Node::element("p")).is_none());
+        // viewport coordinates follow the scroll
+        let r = b.client_rect(&by_id(&b, "box")).unwrap();
+        assert!(near(r.y, 8.0));
+        b.set_scroll_css(20.0);
+        let r = b.client_rect(&by_id(&b, "box")).unwrap();
+        assert!(near(r.y, -12.0) && near(r.x, 8.0));
+    }
+
+    fn offset_parent_is_positioned_ancestor() {
+        let b = page(
+            "<div id=\"rel\" style=\"position: relative\"><p id=\"p\">x</p></div><a id=\"l\" href=\"/x\">y</a>",
+        );
+        let name = |n: Option<NodeRef>| {
+            n.map(|n| uf_dom::attr(&n, "id").unwrap_or_else(|| uf_dom::tag_name(&n)))
+        };
+        assert_eq!(
+            name(b.offset_parent(&by_id(&b, "p"))).as_deref(),
+            Some("rel")
+        );
+        assert_eq!(
+            name(b.offset_parent(&by_id(&b, "l"))).as_deref(),
+            Some("body")
+        );
+        assert_eq!(
+            name(b.offset_parent(&by_id(&b, "rel"))).as_deref(),
+            Some("body")
+        );
+        let body = uf_dom::find_by_tag(&b.doc.as_ref().unwrap().dom, "body").unwrap();
+        assert!(b.offset_parent(&body).is_none());
+        assert!(b.offset_parent(&Node::element("p")).is_none());
+    }
+
+    fn computed_styles_come_from_layout() {
+        let b = page(
+            "<style>#d { color: rgb(1, 2, 3); width: 120px } .hidden { display: none }\
+             #s { font-weight: 800 }</style><div id=\"d\">x<span id=\"s\">y</span></div>\
+             <p id=\"h\" class=\"hidden\">z</p>",
+        );
+        let d = b.computed_style(&by_id(&b, "d")).unwrap();
+        assert_eq!(d.color, Color::rgb(1, 2, 3));
+        assert_eq!(d.display, uf_css::Display::Block);
+        // inline and hidden elements are styled by the cascade alone
+        let s = b.computed_style(&by_id(&b, "s")).unwrap();
+        assert_eq!(s.font_weight, 800);
+        assert_eq!(s.display, uf_css::Display::Inline);
+        assert_eq!(s.color, Color::rgb(1, 2, 3));
+        let h = b.computed_style(&by_id(&b, "h")).unwrap();
+        assert_eq!(h.display, uf_css::Display::None);
+        assert!(b.geometry(&by_id(&b, "h")).is_none());
+        // a detached element gets the initial values
+        let loose = b.computed_style(&Node::element("p")).unwrap();
+        assert_eq!(loose.display, uf_css::Display::Block);
+        assert!(b.computed_style(&Node::text("x")).is_none());
+        assert_eq!(b.root_font(), 16.0);
+    }
+
+    fn tests_never_fetch() {
+        let mut b = Browser::headless();
+        b.resize(1024, 768, 1.0);
+        let html = "<link rel=\"stylesheet\" href=\"http://test.local/a.css\">\
+                    <img src=\"http://test.local/a.png\" width=\"10\" height=\"10\">\
+                    <script src=\"http://test.local/a.js\"></script>";
+        b.ingest_document(&html_document("http://test.local/page.html", html));
+        // under `cargo test` the requests are never answered, and none is sent
+        assert_eq!(b.pending_images.len(), 1);
+        assert!(!b.scripts_done());
+        assert!(!b.subresources_settled());
+        assert!(b.next_ready_script().is_none());
+        assert!(b.sheets[0].sheet.is_none());
+        // every ingest is a new document (the old page's pending image is
+        // only dropped by a navigation, which this bypasses)
+        let before = b.doc_epoch;
+        b.ingest_document(&html_document(
+            "http://test.local/page.html",
+            "<p>again</p>",
+        ));
+        assert_eq!(b.doc_epoch, before + 1);
+        assert!(b.scripts_done());
+        assert!(b.sheets.is_empty());
+    }
 }
