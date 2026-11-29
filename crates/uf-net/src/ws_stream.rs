@@ -235,21 +235,28 @@ impl WsConnection {
 }
 
 /// Start a connection to `url` (ws:// or wss://). The handshake carries
-/// `origin` as its `Origin` header when given; `accept_invalid_certs` turns
-/// the TLS certificate check off, for a host whose risk the user accepted
-/// only. The connection opens on a thread of its own, and everything about
-/// it arrives on its events: [`WsEvent::Open`] once the handshake was
-/// accepted, or the error that kept that from happening.
+/// `origin` as its `Origin` header when given, and `protocols` as its
+/// `Sec-WebSocket-Protocol` offer; `accept_invalid_certs` turns the TLS
+/// certificate check off, for a host whose risk the user accepted only. The
+/// connection opens on a thread of its own, and everything about it arrives
+/// on its events: [`WsEvent::Open`] once the handshake was accepted, or the
+/// error that kept that from happening. Which protocol the server picked is
+/// not reported: a page wanting one has to do without.
 pub fn connect(
     url: &str,
     origin: Option<&str>,
+    protocols: &[&str],
     accept_invalid_certs: bool,
 ) -> Result<WsConnection, TransportError> {
     let parsed = websocket_url(url)?;
     let key = random_bytes::<16>();
-    let extra: Vec<(&str, &str)> = origin
+    let offered = protocols.join(", ");
+    let mut extra: Vec<(&str, &str)> = origin
         .map(|origin| vec![("Origin", origin)])
         .unwrap_or_default();
+    if !offered.is_empty() {
+        extra.push(("Sec-WebSocket-Protocol", offered.as_str()));
+    }
     let request = handshake_request(url, &key, &extra);
     let (events, receiver) = mpsc::channel();
     let (to_wire, outgoing) = unbounded_channel();

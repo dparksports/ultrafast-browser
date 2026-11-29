@@ -4,6 +4,7 @@
 
 mod browser;
 mod js;
+mod net;
 
 use std::cell::RefCell;
 use std::num::NonZeroU32;
@@ -743,7 +744,9 @@ impl ApplicationHandler<ShellEvent> for App {
     fn user_event(&mut self, _loop: &ActiveEventLoop, ev: ShellEvent) {
         // a response from an earlier navigation must not touch the current page
         let epoch = match &ev {
-            ShellEvent::Document { epoch, .. } | ShellEvent::Resource { epoch, .. } => *epoch,
+            ShellEvent::Document { epoch, .. }
+            | ShellEvent::Resource { epoch, .. }
+            | ShellEvent::Script { epoch, .. } => *epoch,
         };
         if epoch != self.browser.borrow().epoch {
             return;
@@ -768,6 +771,8 @@ impl ApplicationHandler<ShellEvent> for App {
             ShellEvent::Resource { kind, result, .. } => {
                 self.browser.borrow_mut().on_resource(kind, result);
             }
+            // an XMLHttpRequest's response, or a WebSocket's next event
+            ShellEvent::Script { message, .. } => net::deliver(&self.js.borrow(), message),
         }
         self.new_document(before);
         self.js.borrow().run_ready_scripts();

@@ -2,8 +2,9 @@
 //! all painting (page content + chrome: omnibox, scrollbar, status).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use tiny_skia::Pixmap;
 use uf_css::{Color, ComputedStyle, Position, StyleCtx, Stylesheet};
@@ -164,6 +165,14 @@ pub struct Browser {
     pub doc_epoch: u64,
     /// cookies + cache, confined to the UI thread
     pub loader: uf_net::Loader,
+    /// `localStorage`: one file for every origin under the app's data
+    /// folder; in memory when there is none (tests, or it cannot be written)
+    pub local_storage: RefCell<uf_net::Storage>,
+    /// `sessionStorage`: one store for as long as the browser runs
+    pub session_storage: RefCell<uf_net::Storage>,
+    /// without an event loop (tests): what threads reported for the page,
+    /// waiting to be handed to it
+    pub inbox: Arc<Mutex<VecDeque<ScriptMessage>>>,
     pub document_bg: Color,
     /// element holding the keyboard focus (painted with a focus ring)
     pub focus: Option<NodeRef>,
@@ -183,6 +192,62 @@ pub enum ShellEvent {
         kind: SubResource,
         result: Result<uf_net::Resource, uf_net::LoadError>,
     },
+    /// something a script started on a thread finished
+    Script { epoch: u64, message: ScriptMessage },
+}
+
+/// What a script's network work reports back to the page it was started from.
+#[derive(Debug)]
+pub enum ScriptMessage {
+    /// an asynchronous XMLHttpRequest finished
+    Xhr {
+        id: u64,
+        result: Result<uf_net::request::Response, uf_net::LoadError>,
+    },
+    /// the next thing that happened on a WebSocket
+    Socket {
+        id: u64,
+        event: Result<uf_net::WsEvent, uf_net::TransportError>,
+    },
+}
+
+/// Where a thread hands a [`ScriptMessage`] to. With an event loop it is
+/// posted as an event of the navigation it was started in; without one
+/// (tests) it waits in a queue until the test hands it over.
+#[derive(Clone)]
+pub enum ScriptSink {
+    Loop(winit::event_loop::EventLoopProxy<ShellEvent>, u64),
+    Queue(Arc<Mutex<VecDeque<ScriptMessage>>>),
+}
+
+impl ScriptSink {
+    pub fn send(&self, message: ScriptMessage) {
+        match self {
+            ScriptSink::Loop(proxy, epoch) => {
+                let _ = proxy.send_event(ShellEvent::Script {
+                    epoch: *epoch,
+                    message,
+                });
+            }
+            ScriptSink::Queue(queue) => queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push_back(message),
+        }
+    }
+
+    /// What was queued, oldest first (nothing for an event loop).
+    #[cfg(test)]
+    pub fn take(&self) -> Vec<ScriptMessage> {
+        match self {
+            ScriptSink::Loop(..) => Vec::new(),
+            ScriptSink::Queue(queue) => queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .drain(..)
+                .collect(),
+        }
+    }
 }
 
 /// What finished loading. Images are keyed by their store key (the `src` or
@@ -324,6 +389,34 @@ pub fn node_at(root: &Option<uf_layout::LayoutBox>, x: f32, y_doc: f32) -> Optio
     out
 }
 
+/// The store behind `localStorage`. With the app's data folder, it is the
+/// file every origin's entries live in between runs; in a test, or when the
+/// folder cannot be had or the file opened, it is kept in memory only.
+fn open_local_storage() -> uf_net::Storage {
+    #[cfg(test)]
+    {
+        uf_net::Storage::in_memory()
+    }
+    #[cfg(not(test))]
+    {
+        let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+            return uf_net::Storage::in_memory();
+        };
+        let dir = std::path::PathBuf::from(base).join("ultrafast-browser");
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            eprintln!("[storage] {dir:?} cannot be created, localStorage stays in memory: {error}");
+            return uf_net::Storage::in_memory();
+        }
+        match uf_net::Storage::open(&dir.join("local-storage.json")) {
+            Ok(store) => store,
+            Err(error) => {
+                eprintln!("[storage] the local storage file cannot be read, it is left alone and localStorage stays in memory: {error}");
+                uf_net::Storage::in_memory()
+            }
+        }
+    }
+}
+
 impl Browser {
     pub fn new(proxy: Option<winit::event_loop::EventLoopProxy<ShellEvent>>) -> Self {
         Self::with_text(proxy, Rc::new(RefCell::new(TextSystem::new())))
@@ -362,9 +455,28 @@ impl Browser {
             epoch: 0,
             doc_epoch: 0,
             loader: uf_net::Loader::new(),
+            local_storage: RefCell::new(open_local_storage()),
+            session_storage: RefCell::new(uf_net::Storage::in_memory()),
+            inbox: Arc::new(Mutex::new(VecDeque::new())),
             document_bg: PAGE_BG,
             focus: None,
         }
+    }
+
+    /// Where work a script starts on a thread reports back to.
+    pub fn script_sink(&self) -> ScriptSink {
+        match &self.proxy {
+            Some(proxy) => ScriptSink::Loop(proxy.clone(), self.epoch),
+            None => ScriptSink::Queue(self.inbox.clone()),
+        }
+    }
+
+    /// The origin the current document's storage belongs to; `None` for a
+    /// document without one (about:, data:), which has no storage.
+    pub fn storage_origin(&self) -> Option<String> {
+        self.doc
+            .as_ref()
+            .and_then(|doc| uf_net::storage_origin(&doc.url))
     }
 
     pub fn content_height(&self) -> f32 {

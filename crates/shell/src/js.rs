@@ -24,7 +24,7 @@ use uf_layout::Rect;
 use crate::browser::{element_for, Browser, NodeGeometry};
 
 type BrowserRef = Rc<RefCell<Browser>>;
-type JsRef = Rc<RefCell<JsState>>;
+pub(crate) type JsRef = Rc<RefCell<JsState>>;
 
 // ---------------------------------------------------------------- timers
 
@@ -730,7 +730,12 @@ fn target_value(js: &JsState, target: &EventTarget) -> Value {
 
 /// Call `func` with the event: `(called, return value)`. A handler that
 /// throws is reported and skipped: the other handlers still run.
-fn call_handler(it: &mut Interp, ev: &Object, func: &Value, this: Value) -> (bool, Option<Value>) {
+pub(crate) fn call_handler(
+    it: &mut Interp,
+    ev: &Object,
+    func: &Value,
+    this: Value,
+) -> (bool, Option<Value>) {
     let (f, this) = match func {
         Value::Function(_) | Value::Native(_) => (func.clone(), this),
         // an event-listener object: `handleEvent` runs with the object as `this`
@@ -1089,15 +1094,19 @@ struct DocParts {
 
 /// A façade that looks like an object to scripts but is read live from its element.
 #[derive(Clone)]
-enum Proxy {
+pub(crate) enum Proxy {
     ClassList(NodeRef),
     DataSet(NodeRef),
+    /// an XMLHttpRequest, a WebSocket, or the local (`false`) or session (`true`) storage, by id in `Net`
+    Xhr(u64),
+    Socket(u64),
+    Storage(bool),
 }
 
 pub struct JsState {
     pub interp: RefCell<Interp>,
     /// the browser this engine is bound to (facade refresh + navigation)
-    browser: BrowserRef,
+    pub(crate) browser: BrowserRef,
     /// listeners by (target, event type), in registration order
     pub listeners: RefCell<HashMap<(TargetKey, String), Vec<Listener>>>,
     /// `el.onclick = fn` handlers by (element or document, event type); Null = cleared
@@ -1107,13 +1116,15 @@ pub struct JsState {
     /// compiled inline `on*` attributes by (element, event type)
     inline_cache: RefCell<HashMap<(NodeId, String), (String, Value)>>,
     /// the `window` object scripts see
-    window_obj: Object,
+    pub(crate) window_obj: Object,
     /// stands in for `document` until a page is loaded
     no_document: NodeRef,
     doc_parts: RefCell<Option<DocParts>>,
-    proxies: RefCell<HashMap<NodeId, Proxy>>,
+    pub(crate) proxies: RefCell<HashMap<NodeId, Proxy>>,
     classlist_of: RefCell<HashMap<NodeId, NodeRef>>,
     dataset_of: RefCell<HashMap<NodeId, NodeRef>>,
+    /// what the page's scripts use the network for
+    pub(crate) net: crate::net::Net,
     /// the focused element
     pub focus: RefCell<Option<NodeRef>>,
     /// depth of nested JS turns (an event fired by a handler)
@@ -1149,6 +1160,7 @@ impl JsState {
             proxies: RefCell::new(HashMap::new()),
             classlist_of: RefCell::new(HashMap::new()),
             dataset_of: RefCell::new(HashMap::new()),
+            net: crate::net::Net::new(&browser.borrow()),
             focus: RefCell::new(None),
             nesting: Cell::new(0),
             time_origin: Cell::new(None),
@@ -1187,10 +1199,43 @@ impl JsState {
         origin.elapsed().as_secs_f64() * 1000.0
     }
 
+    /// The document's URL, or nothing when there is no document.
+    pub(crate) fn page_url(&self) -> String {
+        self.browser
+            .borrow()
+            .doc
+            .as_ref()
+            .map(|d| d.url.clone())
+            .unwrap_or_default()
+    }
+
+    /// The origin the page introduces itself with: `scheme://host[:port]`,
+    /// or `null` for a page that has none.
+    pub(crate) fn page_origin(&self) -> String {
+        url::Url::parse(&self.page_url())
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .map(|url| url.origin().ascii_serialization())
+            .unwrap_or_else(|| "null".to_string())
+    }
+
+    /// Hand the page everything threads reported for it since the last
+    /// time (there is no event loop to do it). Whether anything came.
+    #[cfg(test)]
+    pub fn deliver_pending(&self) -> bool {
+        let pending = self.net.sink.take();
+        if pending.is_empty() {
+            return false;
+        }
+        for message in pending {
+            crate::net::deliver(self, message);
+        }
+        true
+    }
     /// Run one top-level JS turn (a script, a timer, an event) on a fresh
     /// fuel budget, then apply what it changed. A turn nested in another (an
     /// event a handler fired) shares the outer budget.
-    fn turn<R>(&self, f: impl FnOnce(&JsState, &mut Interp) -> R) -> R {
+    pub(crate) fn turn<R>(&self, f: impl FnOnce(&JsState, &mut Interp) -> R) -> R {
         let top = self.nesting.get() == 0;
         self.nesting.set(self.nesting.get() + 1);
         let out = {
@@ -1320,6 +1365,7 @@ impl JsState {
         self.forced_layouts.set(0);
         self.repaint.set(false);
         self.prevent_default.set(false);
+        crate::net::reset(self);
     }
 
     /// Let go of the browser and of this state itself: the DOM hooks the
@@ -1443,7 +1489,7 @@ impl JsState {
 
     /// Refresh the window facade (sizes, scroll, location) and bind
     /// `document` to the current document before page code runs.
-    fn refresh_document(&self) {
+    pub(crate) fn refresh_document(&self) {
         let document = self.doc_parts();
         let document = match &document {
             Some(parts) => Value::DomNode(parts.node.clone()),
@@ -1784,7 +1830,7 @@ pub fn inline_kinds(node: &NodeRef) -> Vec<String> {
     }
 }
 
-fn text(s: impl Into<String>) -> Value {
+pub(crate) fn text(s: impl Into<String>) -> Value {
     Value::Str(s.into())
 }
 
@@ -2642,7 +2688,7 @@ pub fn rect_object(r: Rect) -> Value {
 
 // ---------------------------------------------------------------- dom bridge
 
-fn native<F>(name: &str, f: F) -> Value
+pub(crate) fn native<F>(name: &str, f: F) -> Value
 where
     F: Fn(&mut Interp, Vec<Value>) -> Result<Value, String> + 'static,
 {
@@ -2666,7 +2712,7 @@ where
     })
 }
 
-fn arg_str(args: &[Value], i: usize) -> String {
+pub(crate) fn arg_str(args: &[Value], i: usize) -> String {
     args.get(i).map(|v| v.str_value()).unwrap_or_default()
 }
 
@@ -2714,6 +2760,9 @@ fn dom_get(
             match proxy {
                 Some(Proxy::ClassList(el)) => classlist_get(&el, key, js),
                 Some(Proxy::DataSet(el)) => dataset_get(&el, key),
+                Some(Proxy::Xhr(id)) => crate::net::xhr_get(js, id, key),
+                Some(Proxy::Socket(id)) => crate::net::socket_get(js, id, key),
+                Some(Proxy::Storage(session)) => crate::net::storage_get(js, session, key),
                 None => node_get(it, node, key, browser, js),
             }
         }
@@ -2745,6 +2794,11 @@ fn dom_set(
                         set_attr_and_dirty(&el, &name, &value.str_value(), &js.borrow());
                     }
                     Ok(())
+                }
+                Some(Proxy::Xhr(id)) => crate::net::xhr_set(id, key, value, &js.borrow()),
+                Some(Proxy::Socket(id)) => crate::net::socket_set(id, key, value, &js.borrow()),
+                Some(Proxy::Storage(session)) => {
+                    crate::net::storage_set(&js.borrow(), session, key, &value)
                 }
                 None => node_set(node, key, value, browser, &js.borrow()),
             }
@@ -4251,6 +4305,7 @@ fn install_globals(js: &JsRef, browser: &BrowserRef) {
     g.declare("navigator", prop(&window, "navigator"));
     g.declare("performance", prop(&window, "performance"));
     g.declare("getComputedStyle", prop(&window, "getComputedStyle"));
+    crate::net::install(js);
 }
 
 fn navigator() -> Object {
