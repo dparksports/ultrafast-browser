@@ -766,6 +766,7 @@ impl ApplicationHandler<ShellEvent> for App {
         let epoch = match &ev {
             ShellEvent::Document { epoch, .. }
             | ShellEvent::Resource { epoch, .. }
+            | ShellEvent::Image { epoch, .. }
             | ShellEvent::Script { epoch, .. } => *epoch,
         };
         if epoch != self.browser.borrow().epoch {
@@ -790,6 +791,10 @@ impl ApplicationHandler<ShellEvent> for App {
             }
             ShellEvent::Resource { kind, result, .. } => {
                 self.browser.borrow_mut().on_resource(kind, result);
+            }
+            // an image fetched and decoded off the UI thread
+            ShellEvent::Image { key, image, .. } => {
+                self.browser.borrow_mut().on_image(&key, image);
             }
             // an XMLHttpRequest's response, or a WebSocket's next event
             ShellEvent::Script { message, .. } => net::deliver(&self.js.borrow(), message),

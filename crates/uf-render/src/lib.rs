@@ -38,6 +38,7 @@ pub struct ImageStore {
     pub images: HashMap<String, DecodedImage>,
 }
 
+#[derive(Debug)]
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
@@ -2178,6 +2179,123 @@ mod css_paint_tests {
         assert!(
             dark_share(&pm, sup_run, strut + 2) < 0.5,
             "not also on the unraised baseline"
+        );
+    }
+
+    #[test]
+    fn paint_keeps_up_with_a_full_page() {
+        // a page of the kinds real pages are made of: a long text column,
+        // a flex row of cards, a table, an svg and a positioned badge — laid
+        // out once and painted 20 times. Paint is the frame budget: it has
+        // to stay well under a 60 Hz frame per pass even unoptimized.
+        let doc = Node::new(NodeKind::Document);
+        let html = Node::element("html");
+        let body = Node::element("body");
+        append_child(&doc, html.clone());
+        append_child(&html, body.clone());
+        let style = |tag: &str, css: &str, text: &str| {
+            let n = Node::element(tag);
+            if let NodeKind::Element(e) = &mut n.borrow_mut().kind {
+                e.set_attr("style", css);
+            }
+            append_text(&n, text);
+            append_child(&body, n.clone());
+            n
+        };
+        for i in 0..12 {
+            style(
+                "p",
+                "margin: 4px 12px",
+                &format!(
+                    "Paragraph {i} of a long column, with several words per line that wrap around."
+                ),
+            );
+        }
+        let row = Node::element("div");
+        if let NodeKind::Element(e) = &mut row.borrow_mut().kind {
+            e.set_attr("style", "display: flex; gap: 8px; margin: 8px 12px");
+        }
+        for i in 0..4 {
+            let card = Node::element("div");
+            if let NodeKind::Element(e) = &mut card.borrow_mut().kind {
+                e.set_attr(
+                    "style",
+                    "flex: 1; padding: 8px; background: #eef; border: 1px solid #ccd",
+                );
+            }
+            append_text(&card, &format!("card {i}"));
+            append_child(&row, card);
+        }
+        append_child(&body, row);
+        let table = Node::element("table");
+        for _ in 0..6 {
+            let tr = Node::element("tr");
+            for c in 0..3 {
+                let td = Node::element("td");
+                if let NodeKind::Element(e) = &mut td.borrow_mut().kind {
+                    e.set_attr("style", "border: 1px solid #ddd; padding: 2px 8px");
+                }
+                append_text(&td, &format!("cell {c}"));
+                append_child(&tr, td);
+            }
+            append_child(&table, tr);
+        }
+        append_child(&body, table);
+        let svg = Node::element("svg");
+        if let NodeKind::Element(e) = &mut svg.borrow_mut().kind {
+            e.set_attr("viewBox", "0 0 24 24");
+            e.set_attr("width", "24");
+            e.set_attr("height", "24");
+            e.set_attr("fill", "#2a6fdb");
+        }
+        append_child(&svg, {
+            let circle = Node::element("circle");
+            if let NodeKind::Element(e) = &mut circle.borrow_mut().kind {
+                e.set_attr("cx", "12");
+                e.set_attr("cy", "12");
+                e.set_attr("r", "9");
+            }
+            circle
+        });
+        append_child(&body, svg);
+        style(
+            "div",
+            "position: absolute; top: 4px; right: 4px; background: red; padding: 2px",
+            "badge",
+        );
+
+        let mut text = TextSystem::new();
+        let result = uf_layout::layout(
+            &doc,
+            &[&uf_css::Stylesheet::parse("")],
+            800.0,
+            600.0,
+            1.0,
+            &mut text,
+            &HashMap::new(),
+        );
+        let mut pixmap = Pixmap::new(800, 600).expect("pixmap");
+        let images = ImageStore::new();
+        // first pass, then the timed ones (the word cache warms up)
+        paint(&result, &mut pixmap, 0.0, Color::WHITE, &images, &mut text);
+        let passes = 20;
+        let started = std::time::Instant::now();
+        for scroll in 0..passes {
+            paint(
+                &result,
+                &mut pixmap,
+                scroll as f32,
+                Color::WHITE,
+                &images,
+                &mut text,
+            );
+        }
+        let per_pass = started.elapsed().as_millis() as f64 / passes as f64;
+        eprintln!("paint: {per_pass:.2} ms/pass over {passes} passes");
+        // a generous ratchet: paint must stay well under a 60 Hz frame
+        assert!(
+            per_pass < 16.0,
+            "paint takes {per_pass:.2} ms/pass — over the frame budget"
         );
     }
 }

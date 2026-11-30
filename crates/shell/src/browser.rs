@@ -213,6 +213,15 @@ pub enum ShellEvent {
         kind: SubResource,
         result: Result<uf_net::Resource, uf_net::LoadError>,
     },
+    /// an image fetched on a thread and decoded there: the UI thread never
+    /// pays for the decoder (never constructed under cfg(test): fetches
+    /// are no-ops there)
+    #[cfg_attr(test, allow(dead_code))]
+    Image {
+        epoch: u64,
+        key: String,
+        image: Result<Option<uf_render::DecodedImage>, uf_net::LoadError>,
+    },
     /// something a script started on a thread finished
     Script { epoch: u64, message: ScriptMessage },
 }
@@ -1384,14 +1393,19 @@ impl Browser {
                 continue;
             };
             self.font_faces.push((name.clone(), url.clone()));
-            eprintln!("[fonts] queue {name} -> {url}");
             self.fetch_resource(SubResource::Font(name), &url);
         }
     }
 
     /// Fetch one subresource: from the cache when fresh, otherwise on a
     /// thread. The result is tagged with the current navigation epoch.
+    /// Images take their own path: decoded on the fetch thread.
     fn fetch_resource(&mut self, kind: SubResource, url: &str) {
+        if let SubResource::Image(key) = &kind {
+            let key = key.clone();
+            self.fetch_image(kind, key, url);
+            return;
+        }
         // a web page must not read local files through subresources
         let from_web = self
             .doc
@@ -1421,6 +1435,51 @@ impl Browser {
             kind,
             result,
         });
+    }
+
+    /// Fetch an image and decode it on the fetch thread: a multi-megapixel
+    /// JPEG decoded on the UI thread is dropped frames. The cache, file:
+    /// and data: paths come back on the UI thread and decode there.
+    fn fetch_image(&mut self, kind: SubResource, key: String, url: &str) {
+        let from_web = self
+            .doc
+            .as_ref()
+            .map(|d| !d.url.starts_with("file:"))
+            .unwrap_or(false);
+        if from_web && url.starts_with("file:") {
+            let e =
+                uf_net::LoadError::Unsupported("local files are not available to web pages".into());
+            self.on_resource(kind, Err(e));
+            return;
+        }
+        if let Some(res) = self.loader.cached(url) {
+            self.on_resource(kind, Ok(res));
+            return;
+        }
+        if url.starts_with("data:") {
+            let res = uf_net::http_get(url, "", false);
+            self.on_resource(kind, res);
+            return;
+        }
+        let epoch = self.epoch;
+        let cookie = self.loader.cookie_header_for(url);
+        let allow = self.loader.invalid_certs_allowed(url);
+        let proxy = self.proxy.clone();
+        let url = url.to_string();
+        #[cfg(not(test))]
+        std::thread::spawn(move || {
+            let image = uf_net::http_get(&url, &cookie, allow).map(|res| {
+                let mut store = uf_render::ImageStore::new();
+                if res.bytes.is_empty() || !store.insert_bytes(&key, &res.bytes) {
+                    None
+                } else {
+                    store.images.remove(&key)
+                }
+            });
+            post(proxy, ShellEvent::Image { epoch, key, image });
+        });
+        #[cfg(test)]
+        let _ = (epoch, key, url, cookie, allow, proxy);
     }
 
     /// Fetch `url` on a worker thread and post `tag(result)` back to the UI
@@ -1456,15 +1515,13 @@ impl Browser {
             Err(e) => eprintln!("[net] {kind:?}: {e}"),
         }
         match kind {
+            // (images arrive through on_image, decoded off the UI thread;
+            // a cache or data: hit decoded here)
             SubResource::Image(key) => {
                 self.pending_images.retain(|p| p != &key);
                 match result {
-                    Ok(res)
-                        if !res.bytes.is_empty() && self.images.insert_bytes(&key, &res.bytes) =>
-                    {
-                        self.needs_relayout = true;
-                    }
-                    _ => {
+                    Ok(res) => self.on_image(&key, Ok(Self::decode_image(&key, &res.bytes))),
+                    Err(_) => {
                         self.failed_images.insert(key);
                     }
                 }
@@ -1502,6 +1559,40 @@ impl Browser {
                     Err(_) => self.failed_fonts.push(name),
                 }
             }
+        }
+    }
+
+    /// Apply an image's decoded pixels (the fetch thread decoded them; a
+    /// cache or data: hit is decoded here). Nothing to lay out again when it
+    /// failed or was empty.
+    pub fn on_image(
+        &mut self,
+        key: &str,
+        image: Result<Option<uf_render::DecodedImage>, uf_net::LoadError>,
+    ) {
+        self.pending_images.retain(|p| p != key);
+        match image {
+            Ok(Some(decoded)) => {
+                self.images.images.insert(key.to_string(), decoded);
+                self.needs_relayout = true;
+            }
+            _ => {
+                self.failed_images.insert(key.to_string());
+            }
+        }
+    }
+
+    /// Decode image bytes for `key`; `None` when there are no bytes or the
+    /// decoder refuses them.
+    fn decode_image(key: &str, bytes: &[u8]) -> Option<uf_render::DecodedImage> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let mut store = uf_render::ImageStore::new();
+        if store.insert_bytes(key, bytes) {
+            store.images.remove(key)
+        } else {
+            None
         }
     }
 

@@ -960,6 +960,19 @@ fn build_tree(
             );
             let box_style = lb.style.clone();
             let mut cur: Vec<Atom> = Vec::new();
+            // an `<img>` of its own block carries the image as its inline
+            // content: `img { display: block }` still draws the picture
+            if lb.tag == "img" {
+                append_atom(
+                    &mut cur,
+                    node,
+                    &box_style,
+                    ctx,
+                    false,
+                    depth,
+                    InlineCtx::none(node_id, &box_style),
+                );
+            }
             // an <input> has no text of its own: its value (a button's label,
             // a text field's content) stands in for it. A box to tick or
             // choose shows nothing.
@@ -3058,6 +3071,42 @@ mod tests {
             is_image(&p.all_lines[0].runs[0], 64.0, 32.0),
             "width/height attributes give the image its size"
         );
+    }
+
+    #[test]
+    fn a_block_level_img_still_draws() {
+        // `img { display: block }`: the image is the block's inline content
+        let img = element(
+            "img",
+            &[
+                ("src", "pic.png"),
+                ("width", "64"),
+                ("height", "32"),
+                ("style", "display: block; margin: 4px"),
+            ],
+        );
+        let doc = doc_with(&[img]);
+        let mut text = make_text();
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        let img_box = &r.root.unwrap().children[0].children[0];
+        // the image run, at the box's content origin, with the margin around
+        assert!(
+            is_image(&img_box.all_lines[0].runs[0], 64.0, 32.0),
+            "a block img draws its picture"
+        );
+        // and it is registered so the shell fetches it
+        assert!(r.images.iter().any(|i| i.src == "pic.png"));
+        // the run sits within the img's own border box (the 4px margin
+        // between them, wherever the anonymous line puts it)
+        let rx = img_box.all_lines[0].runs[0].x;
+        let bb = img_box.border_box();
+        assert!(
+            rx >= bb.x - 0.5 && rx + 64.0 <= bb.x + bb.w + 0.5,
+            "run at {rx} outside {bb:?}"
+        );
+        // and the box is as tall as the image (32): the margins hang around
+        // it in the flow
+        assert!(img_box.rect.h >= 32.0, "h {}", img_box.rect.h);
     }
 }
 
