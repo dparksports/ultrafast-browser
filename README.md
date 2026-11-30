@@ -108,6 +108,7 @@ committed.
 | M12 | Grid: track templates (`fr`, `minmax`, `repeat` incl. `auto-fill`), placement by lines, spans and the flow, `align`/`justify-self` | ✅ |
 | M13 | History API (`pushState`, `replaceState`, `back`/`forward`/`go`, `popstate`), `location` methods and parts, the `URL` class with `URLSearchParams`, `postMessage` | ✅ |
 | M14 | Inline SVG: shapes and paths (arcs included), groups with inherited paint, transforms, `viewBox`, `use`/`defs`/`symbol`, `currentColor` | ✅ |
+| M15 | Web fonts: `@font-face` fetched and shaped through (data: URLs included), laid out again when they land | ✅ |
 
 ## Known limits (by design)
 
