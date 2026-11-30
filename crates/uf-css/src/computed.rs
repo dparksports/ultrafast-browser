@@ -151,6 +151,9 @@ pub enum Position {
     Relative,
     Absolute,
     Fixed,
+    /// In the flow until the page scrolls it to its `top` (or `bottom`):
+    /// from then on it stays there, within the box it is in.
+    Sticky,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1664,8 +1667,8 @@ fn apply(p: &mut Partial, name: &str, v: &Value, env: &Env<'_>) -> bool {
                     "relative" => Some(Position::Relative),
                     "absolute" => Some(Position::Absolute),
                     "fixed" => Some(Position::Fixed),
-                    // static and sticky (degraded) are normal-flow
-                    "sticky" | "static" => Some(Position::Static),
+                    "sticky" => Some(Position::Sticky),
+                    "static" => Some(Position::Static),
                     _ => None,
                 };
             }

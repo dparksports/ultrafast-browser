@@ -16,8 +16,8 @@ use std::rc::Rc;
 use uf_css::{
     compute_styles_in, ua_stylesheet, AlignContent, AlignItems, BorderCollapse, BoxSizing,
     CalcLength, Clear, Color, ComputedStyle, Display, FlexWrap, Float, FontStyle, JustifyContent,
-    Length, LengthUnit, StyleCtx, Stylesheet, TextAlign, VerticalAlign, Visibility, WhiteSpace,
-    ZIndex,
+    Length, LengthUnit, Position, StyleCtx, Stylesheet, TextAlign, VerticalAlign, Visibility,
+    WhiteSpace, ZIndex,
 };
 use uf_dom::{NodeId, NodeKind, NodeRef};
 use uf_text::{FontSpec, ShapedWord, TextSystem};
@@ -255,6 +255,9 @@ pub struct LayoutBox {
     /// whose content is reached by scrolling up to this less its height.
     /// `None` for any other box.
     pub scroll_extent: Option<f32>,
+    /// What a `position: sticky` box needs to know to be placed once the page
+    /// is scrolled; `None` for any other box.
+    pub sticky: Option<Sticky>,
     /// How many columns a table cell spans (`colspan`, 1 unless said).
     pub colspan: u32,
     /// Where an out-of-flow box stood in the flow it was taken out of: the
@@ -283,6 +286,7 @@ impl LayoutBox {
             clip: None,
             z_index: 0,
             scroll_extent: None,
+            sticky: None,
             colspan: 1,
             static_pos: None,
             inline_segments: Vec::new(),
@@ -389,6 +393,78 @@ struct FloatBox {
     y: f32,
     w: f32,
     h: f32,
+}
+
+/// What a `position: sticky` box works from, once it is laid out: everything
+/// in document pixels, known before the page is scrolled.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sticky {
+    /// The top of the scrolling box it answers to — the nearest one that cuts
+    /// its overflow off, else the page itself — and how tall that one is.
+    pub port_top: f32,
+    pub port_h: f32,
+    /// The top and the bottom of the padding box of the box it is in: it
+    /// never leaves that, however far the page is scrolled.
+    pub room_top: f32,
+    pub room_bottom: f32,
+    /// Its `top` and `bottom`: how far below the port's top edge, or above
+    /// its bottom edge, it stays (`None` when not given).
+    pub top: Option<f32>,
+    pub bottom: Option<f32>,
+}
+
+impl Sticky {
+    /// How far down the box is drawn when the content around it has been
+    /// scrolled by `scroll` (the port's own scrolling included) while the
+    /// port itself sits where a scroll of `port_scroll` puts it: `bb_y` and
+    /// `bb_h` are the box's border box as laid out.
+    pub fn shift(&self, bb_y: f32, bb_h: f32, scroll: f32, port_scroll: f32) -> f32 {
+        // where the box, and the port's edges, are now
+        let view_top = bb_y - scroll;
+        let port_top = self.port_top - port_scroll;
+        let mut dy = 0.0f32;
+        if let Some(top) = self.top {
+            dy = dy.max(port_top + top - view_top);
+        }
+        if let Some(bottom) = self.bottom {
+            dy = dy.min(port_top + self.port_h - bottom - bb_h - view_top);
+        }
+        // never out of the box it is in
+        let least = self.room_top - bb_y;
+        let most = (self.room_bottom - bb_h - bb_y).max(least);
+        dy.clamp(least, most)
+    }
+}
+
+/// Note what every `position: sticky` box under `b` has to know: the
+/// scrolling box it answers to (`port_top`..`port_top + port_h`, the page's
+/// own being the viewport) and the room it has in the box it is in.
+fn mark_sticky(b: &mut LayoutBox, port_top: f32, port_h: f32, ctx: &Ctx) {
+    let room = padding_box(b);
+    let (port_top, port_h) = if b.scroll_extent.is_some() {
+        (room.y, room.h)
+    } else {
+        (port_top, port_h)
+    };
+    for c in &mut b.children {
+        if c.style.position == Position::Sticky {
+            let font = c.style.font_size;
+            let edge = |l: &Option<CalcLength>| {
+                l.as_ref()
+                    .and_then(|l| ctx.resolve_used_v(l, font, room.w, Some(port_h)))
+            };
+            let offsets = c.style.used_offsets();
+            c.sticky = Some(Sticky {
+                port_top,
+                port_h,
+                room_top: room.y,
+                room_bottom: room.y + room.h,
+                top: edge(&offsets.top),
+                bottom: edge(&offsets.bottom),
+            });
+        }
+        mark_sticky(c, port_top, port_h, ctx);
+    }
 }
 
 /// Whether a box with this style holds its own floats, and the floats of
@@ -712,6 +788,10 @@ pub fn layout(
     );
     // links/images are read off the finished tree, so shifted boxes (absolute,
     // fixed, column justify) report them where they are painted
+    //
+    // what the sticky boxes need to know, now that everything is in place:
+    // the page itself is the scrolling box they answer to
+    mark_sticky(&mut box_root, 0.0, viewport_height, &ctx);
     collect_paintables(&box_root, &mut ctx);
     let fixed = std::mem::take(&mut ctx.fixed_boxes);
     for fb in &fixed {
@@ -799,6 +879,7 @@ fn build_tree(
         clip: None,
         z_index: 0,
         scroll_extent: None,
+        sticky: None,
         colspan: 1,
         inline_segments: Vec::new(),
         used_h: None,
@@ -3032,7 +3113,10 @@ fn shift_box(b: &mut LayoutBox, dx: f32, dy: f32) {
 fn z_level(style: &ComputedStyle, flex_item: bool) -> i32 {
     let positioned = matches!(
         style.position,
-        uf_css::Position::Relative | uf_css::Position::Absolute | uf_css::Position::Fixed
+        uf_css::Position::Relative
+            | uf_css::Position::Absolute
+            | uf_css::Position::Fixed
+            | uf_css::Position::Sticky
     );
     match style.z_index {
         ZIndex::Integer(z) if positioned || flex_item => z,
@@ -3151,7 +3235,10 @@ fn lowest_edge(b: &LayoutBox, clip: Option<(f32, f32)>) -> f32 {
 fn holds_absolute(style: &ComputedStyle) -> bool {
     matches!(
         style.position,
-        uf_css::Position::Relative | uf_css::Position::Absolute | uf_css::Position::Fixed
+        uf_css::Position::Relative
+            | uf_css::Position::Absolute
+            | uf_css::Position::Fixed
+            | uf_css::Position::Sticky
     )
 }
 
@@ -4823,6 +4910,91 @@ mod position_tests {
             at.y,
             p.rect.y + p.all_lines[0].height
         );
+    }
+
+    #[test]
+    fn a_sticky_box_sticks_within_its_section() {
+        // <div style="height: 400px">              the section
+        //   <div style="height: 300px"/>           room above it
+        //   <div style="position: sticky; top: 10px; height: 30px" id=s/>
+        //   <div style="height: 300px"/>
+        // </div>
+        let section = styled_div("height: 400px", "");
+        let bar = styled_div("position: sticky; top: 10px; height: 30px", "");
+        for kid in [
+            styled_div("height: 300px", ""),
+            bar.clone(),
+            styled_div("height: 300px", ""),
+        ] {
+            append_child(&section, kid);
+        }
+        let doc = doc_with(std::slice::from_ref(&section));
+        let mut text = make_text();
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        let root = r.root.as_ref().unwrap();
+        let (s, section) = (box_of(root, &bar).unwrap(), box_of(root, &section).unwrap());
+        // in the flow, where it stands: nothing moves it
+        let (top, h) = (s.border_box().y, s.border_box().h);
+        assert!((top - section.rect.y - 300.0).abs() < 0.01);
+        let sticky = s.sticky.expect("marked as sticky");
+        assert_eq!(
+            (sticky.port_top, sticky.port_h),
+            (0.0, 600.0),
+            "the page is its port"
+        );
+        assert!((sticky.room_top - section.rect.y).abs() < 0.01);
+        let shift = |scroll: f32| sticky.shift(top, h, scroll, 0.0);
+        assert_eq!(shift(0.0), 0.0);
+        assert_eq!(shift(100.0), 0.0, "not yet at the top edge");
+        // 10px below the top of the page once it would go past it ...
+        assert!((shift(300.0) - 2.0).abs() < 0.01, "{}", shift(300.0));
+        assert!((shift(500.0) - 202.0).abs() < 0.01, "{}", shift(500.0));
+        // ... and no further than the bottom of the section it is in
+        let most = section.rect.y + section.rect.h - 30.0 - top;
+        assert!(
+            (shift(600.0) - most).abs() < 0.01,
+            "{} vs {most}",
+            shift(600.0)
+        );
+        assert!((shift(900.0) - most).abs() < 0.01);
+        // a box whose parent is no taller than itself has nowhere to go: the
+        // room it may move in is the box it is in
+        let tight = styled_div("height: 20px", "");
+        append_child(&tight, bar.clone());
+        let doc = doc_with(std::slice::from_ref(&tight));
+        let r = layout(
+            &doc,
+            &[],
+            800.0,
+            600.0,
+            1.0,
+            &mut TextSystem::new(),
+            &HashMap::new(),
+        );
+        let s = box_of(r.root.as_ref().unwrap(), &bar).unwrap();
+        assert_eq!(
+            s.sticky.unwrap().shift(s.border_box().y, 30.0, 500.0, 0.0),
+            0.0
+        );
+        // in a tall one, `top: 0` holds it at the top of the page from the moment
+        // the scroll reaches it
+        let tall = styled_div("height: 600px", "");
+        append_child(&tall, bar.clone());
+        let doc = doc_with(std::slice::from_ref(&tall));
+        let r = layout(
+            &doc,
+            &[],
+            800.0,
+            600.0,
+            1.0,
+            &mut TextSystem::new(),
+            &HashMap::new(),
+        );
+        let s = box_of(r.root.as_ref().unwrap(), &bar).unwrap();
+        let sticky = s.sticky.unwrap();
+        let top = s.border_box().y;
+        // (its `top` is 10px: it keeps that far below the page's top edge)
+        assert!((sticky.shift(top, 30.0, 100.0, 0.0) - (110.0 - top)).abs() < 0.01);
     }
 
     #[test]

@@ -357,11 +357,14 @@ pub fn element_for(node: &NodeRef) -> NodeRef {
 
 /// Deepest-last layout node under a document-space point (hit testing).
 /// Content a scroll container moved is found where it was painted to, and
-/// nothing a box's `overflow` cuts off is reachable.
+/// nothing a box's `overflow` cuts off is reachable. `y_doc` is the point in
+/// the document, `page_scroll` how far the page itself is scrolled: what a
+/// sticky box goes by.
 pub fn node_at(
     root: &Option<uf_layout::LayoutBox>,
     x: f32,
     y_doc: f32,
+    page_scroll: f32,
     scrolls: &HashMap<NodeId, f32>,
 ) -> Option<NodeId> {
     let root = root.as_ref()?;
@@ -373,18 +376,22 @@ pub fn node_at(
         CLIP_UNBOUNDED,
         CLIP_UNBOUNDED,
     );
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         b: &uf_layout::LayoutBox,
         x: f32,
         y: f32,
         y_doc: f32,
+        page_scroll: f32,
         clip: Region,
+        port_scroll: f32,
         scrolls: &HashMap<NodeId, f32>,
         out: &mut Option<NodeId>,
     ) {
         // children and lines are this box's content, moved up by its scroll,
         // and its `overflow` cuts them off at its padding box
-        let content_y = y + scrolls.get(&b.node_id).copied().unwrap_or(0.0);
+        let own = scrolls.get(&b.node_id).copied().unwrap_or(0.0);
+        let content_y = y + own;
         let inner = match b.clip {
             Some(c) => (
                 clip.0.max(c.x),
@@ -394,8 +401,33 @@ pub fn node_at(
             ),
             None => clip,
         };
+        // how far the content down to here has been scrolled in all — the page,
+        // then every scrolling box on the way — and, for a sticky box in `b`,
+        // the scroll that moved the scrolling box it answers to (`b` itself
+        // when it scrolls, else the one further up)
+        let scrolled = page_scroll + (content_y - y_doc);
+        let port_scroll = if b.scroll_extent.is_some() {
+            scrolled - own
+        } else {
+            port_scroll
+        };
         for c in &b.children {
-            walk(c, x, content_y, y_doc, inner, scrolls, out);
+            // a sticky box is where the scroll has put it, as it is painted
+            let bb = c.border_box();
+            let dy = c
+                .sticky
+                .map_or(0.0, |s| s.shift(bb.y, bb.h, scrolled, port_scroll));
+            walk(
+                c,
+                x,
+                content_y - dy,
+                y_doc,
+                page_scroll,
+                inner,
+                port_scroll,
+                scrolls,
+                out,
+            );
         }
         for line in &b.all_lines {
             if content_y >= line.y
@@ -436,7 +468,17 @@ pub fn node_at(
         }
     }
     let mut out = None;
-    walk(root, x, y_doc, y_doc, ALL, scrolls, &mut out);
+    walk(
+        root,
+        x,
+        y_doc,
+        y_doc,
+        page_scroll,
+        ALL,
+        0.0,
+        scrolls,
+        &mut out,
+    );
     out
 }
 
@@ -667,7 +709,13 @@ impl Browser {
         if page_y < 0.0 {
             return None;
         }
-        let hit = node_at(&doc.layout.root, x, page_y + self.scroll, &self.scrolls)?;
+        let hit = node_at(
+            &doc.layout.root,
+            x,
+            page_y + self.scroll,
+            self.scroll,
+            &self.scrolls,
+        )?;
         let node = find_node_by_id(&doc.dom, hit)?;
         Some(element_for(&node))
     }
@@ -1337,7 +1385,7 @@ impl Browser {
             return None;
         }
         let y_doc = page_y + self.scroll;
-        let hit = node_at(&doc.layout.root, x, y_doc, &self.scrolls)?;
+        let hit = node_at(&doc.layout.root, x, y_doc, self.scroll, &self.scrolls)?;
         let node = find_node_by_id(&doc.dom, hit)?;
         // the link is painted moved up by the scroll containers it is in
         let lift = self.lifted_by_scrolls(&node);
@@ -1835,6 +1883,10 @@ mod tests {
                 links_inside_a_scroll_container_follow_their_content,
             ),
             (
+                "a sticky box is found where the scroll put it",
+                a_sticky_box_is_found_where_the_scroll_put_it,
+            ),
+            (
                 "computed styles come from layout or the cascade",
                 computed_styles_come_from_layout,
             ),
@@ -1934,6 +1986,27 @@ mod tests {
         let a = by_id(&b, "a");
         b.set_element_scroll_css(&a, 50.0);
         assert!(near(b.element_scroll_css(&a), 0.0));
+    }
+
+    fn a_sticky_box_is_found_where_the_scroll_put_it() {
+        let mut b = page(
+            "<style>body{margin:0} #bar{position:sticky;top:0;height:30px}</style>\
+             <div style=\"height:300px\"></div><div id=\"bar\"></div><div style=\"height:400px\"></div>",
+        );
+        let name = |n: Option<NodeRef>| n.map(|n| uf_dom::attr(&n, "id").unwrap_or_default());
+        // unscrolled: 300px down the page, where it is laid out
+        assert_eq!(
+            name(b.element_at(50.0, 44.0 + 315.0)).as_deref(),
+            Some("bar")
+        );
+        // scrolled past: stuck to the top of the page area
+        b.scroll = 400.0;
+        assert_eq!(
+            name(b.element_at(50.0, 44.0 + 15.0)).as_deref(),
+            Some("bar")
+        );
+        // ... and what scrolled to where it was laid out is found instead
+        assert_eq!(name(b.element_at(50.0, 44.0 + 290.0)).as_deref(), Some(""));
     }
 
     fn links_inside_a_scroll_container_follow_their_content() {

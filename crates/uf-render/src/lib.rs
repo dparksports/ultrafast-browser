@@ -118,10 +118,10 @@ pub fn paint(
         clip: UNCLIPPED,
         scrolls: &result.scrolls,
     };
-    paint_box(&mut painter, root, pixmap, scroll_y);
+    paint_box(&mut painter, root, pixmap, scroll_y, 0.0);
     // position:fixed boxes are viewport-anchored: painted without scroll
     for fb in &result.fixed {
-        paint_box(&mut painter, fb, pixmap, 0.0);
+        paint_box(&mut painter, fb, pixmap, 0.0, 0.0);
     }
 }
 
@@ -208,14 +208,46 @@ fn paint_border_side(
     }
 }
 
-fn paint_box(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, scroll_y: f32) {
+/// Paint a box and what is in it. `scroll_y` is how far the content around
+/// it is scrolled (its own scrolling not included); `port_scroll` is the
+/// scroll that has moved the scrolling box a sticky box in it answers to.
+fn paint_box(
+    painter: &mut Painter,
+    b: &LayoutBox,
+    pixmap: &mut Pixmap,
+    scroll_y: f32,
+    port_scroll: f32,
+) {
     // element opacity: paint the subtree into an offscreen layer, then
     // composite with the alpha factor
     if b.style.opacity < 1.0 {
-        paint_opacity_layer(painter, b, pixmap, scroll_y);
+        paint_opacity_layer(painter, b, pixmap, scroll_y, port_scroll);
         return;
     }
-    paint_box_inner(painter, b, pixmap, scroll_y);
+    paint_box_inner(painter, b, pixmap, scroll_y, port_scroll);
+}
+
+/// Paint a child of a box whose content is scrolled by `scroll_y` (the
+/// scroll of a sticky child included): a sticky box goes where the scroll
+/// has put it, everything else where it was laid out.
+fn paint_child(
+    painter: &mut Painter,
+    c: &LayoutBox,
+    pixmap: &mut Pixmap,
+    scroll_y: f32,
+    port_scroll: f32,
+) {
+    let bb = c.border_box();
+    let dy = c
+        .sticky
+        .map_or(0.0, |s| s.shift(bb.y, bb.h, scroll_y, port_scroll));
+    // inside a scrolling box of its own, the port is that box
+    let port_scroll = if c.scroll_extent.is_some() {
+        scroll_y
+    } else {
+        port_scroll
+    };
+    paint_box(painter, c, pixmap, scroll_y - dy, port_scroll);
 }
 
 /// An underline: how far below the run's baseline, and how thick (device px).
@@ -809,13 +841,19 @@ pub fn fill_rounded_rect_in(
 
 /// Paint a subtree with element `opacity` into an offscreen layer and
 /// composite it over the target with the alpha factor.
-fn paint_opacity_layer(painter: &mut Painter, b: &LayoutBox, target: &mut Pixmap, scroll_y: f32) {
+fn paint_opacity_layer(
+    painter: &mut Painter,
+    b: &LayoutBox,
+    target: &mut Pixmap,
+    scroll_y: f32,
+    port_scroll: f32,
+) {
     let (w, h) = (target.width(), target.height());
     let Some(mut layer) = Pixmap::new(w, h) else {
         return;
     };
     // paint subtree without opacity recursion
-    paint_box_inner(painter, b, &mut layer, scroll_y);
+    paint_box_inner(painter, b, &mut layer, scroll_y, port_scroll);
     let alpha = (b.style.opacity * 255.0).round() as u16;
     if alpha == 0 {
         return;
@@ -844,7 +882,13 @@ fn paint_opacity_layer(painter: &mut Painter, b: &LayoutBox, target: &mut Pixmap
 }
 
 /// paint_box without the opacity wrapper (recursion core).
-fn paint_box_inner(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, scroll_y: f32) {
+fn paint_box_inner(
+    painter: &mut Painter,
+    b: &LayoutBox,
+    pixmap: &mut Pixmap,
+    scroll_y: f32,
+    port_scroll: f32,
+) {
     let view_h = pixmap.height() as f32;
     let scale = painter.scale;
     // the box's own paint is not cut off by its own `overflow`
@@ -977,7 +1021,13 @@ fn paint_box_inner(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, sc
             },
         );
     }
-    paint_content(painter, b, pixmap, content_scroll);
+    // inside a scrolling box of its own, that box is the port for sticky content
+    let port_scroll = if b.scroll_extent.is_some() {
+        scroll_y
+    } else {
+        port_scroll
+    };
+    paint_content(painter, b, pixmap, content_scroll, port_scroll);
     painter.clip = outer;
 }
 
@@ -985,7 +1035,13 @@ fn paint_box_inner(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, sc
 /// children that stack below it by `z-index`, then — at the content's own
 /// level — the in-flow blocks in tree order, the floats, the lines and the
 /// inline-blocks on them, and the positioned boxes; then the levels above.
-fn paint_content(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, scroll_y: f32) {
+fn paint_content(
+    painter: &mut Painter,
+    b: &LayoutBox,
+    pixmap: &mut Pixmap,
+    scroll_y: f32,
+    port_scroll: f32,
+) {
     let mut order: Vec<usize> = (0..b.children.len()).collect();
     // a stable sort keeps the children of one level in tree order
     order.sort_by_key(|&i| b.children[i].z_index);
@@ -1000,7 +1056,7 @@ fn paint_content(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, scro
     let is_positioned = |c: &LayoutBox| {
         matches!(
             c.style.position,
-            Position::Relative | Position::Absolute | Position::Fixed
+            Position::Relative | Position::Absolute | Position::Fixed | Position::Sticky
         )
     };
     fn paint_kept(
@@ -1008,29 +1064,38 @@ fn paint_content(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, scro
         b: &LayoutBox,
         pixmap: &mut Pixmap,
         scroll_y: f32,
+        port_scroll: f32,
         own: &[usize],
         keep: impl Fn(&LayoutBox) -> bool,
     ) {
         for &i in own.iter().filter(|&&i| keep(&b.children[i])) {
-            paint_box(painter, &b.children[i], pixmap, scroll_y);
+            paint_child(painter, &b.children[i], pixmap, scroll_y, port_scroll);
         }
     }
     for &i in &order[..below] {
-        paint_box(painter, &b.children[i], pixmap, scroll_y);
+        paint_child(painter, &b.children[i], pixmap, scroll_y, port_scroll);
     }
-    paint_kept(painter, b, pixmap, scroll_y, own, |c| {
+    paint_kept(painter, b, pixmap, scroll_y, port_scroll, own, |c| {
         !is_float(c) && !is_inline(c) && !is_positioned(c)
     });
-    paint_kept(painter, b, pixmap, scroll_y, own, is_float);
+    paint_kept(painter, b, pixmap, scroll_y, port_scroll, own, is_float);
     for line in &b.all_lines {
         paint_line(painter, line, pixmap, scroll_y);
     }
-    paint_kept(painter, b, pixmap, scroll_y, own, |c| {
+    paint_kept(painter, b, pixmap, scroll_y, port_scroll, own, |c| {
         is_inline(c) && !is_positioned(c)
     });
-    paint_kept(painter, b, pixmap, scroll_y, own, is_positioned);
+    paint_kept(
+        painter,
+        b,
+        pixmap,
+        scroll_y,
+        port_scroll,
+        own,
+        is_positioned,
+    );
     for &i in &order[own_end..] {
-        paint_box(painter, &b.children[i], pixmap, scroll_y);
+        paint_child(painter, &b.children[i], pixmap, scroll_y, port_scroll);
     }
 }
 
@@ -1755,6 +1820,57 @@ mod css_paint_tests {
         let (pm, _, _, darks) = over(&texted(""), 0);
         assert_eq!(darks, 0, "a sheet at level 0 covers the text");
         assert_eq!(count(&pm, |px| px == rgba(RED)), 60 * 60);
+    }
+
+    #[test]
+    fn a_sticky_box_is_painted_where_the_scroll_has_put_it() {
+        // <div style="height: 300px"/><div style="position: sticky; top: 0; height: 30px; background: red"/>
+        // <div style="height: 400px"/>
+        let bar = styled(
+            "div",
+            "position: sticky; top: 0; height: 30px; width: 100px; background: red",
+        );
+        let parts = [
+            styled("div", "height: 300px"),
+            bar.clone(),
+            styled("div", "height: 400px"),
+        ];
+        let doc = Node::new(NodeKind::Document);
+        let html = Node::element("html");
+        let body = Node::element("body");
+        append_child(&doc, html.clone());
+        append_child(&html, body.clone());
+        for p in &parts {
+            append_child(&body, p.clone());
+        }
+        let mut text = TextSystem::new();
+        let r = uf_layout::layout(&doc, &[], 200.0, 500.0, 1.0, &mut text, &HashMap::new());
+        let paint_at = |scroll: f32| {
+            let mut pm = Pixmap::new(200, 500).unwrap();
+            paint(
+                &r,
+                &mut pm,
+                scroll,
+                Color::WHITE,
+                &ImageStore::new(),
+                &mut TextSystem::new(),
+            );
+            pm
+        };
+        let red_rows = |pm: &Pixmap| {
+            (0..500)
+                .filter(|&y| near(pixel(pm, 50, y), RED, 0))
+                .collect::<Vec<i32>>()
+        };
+        // unscrolled: where it is laid out, below the body's margin and the spacer
+        let rows = red_rows(&paint_at(0.0));
+        assert_eq!((rows[0], rows.len()), (308, 30), "at {rows:?}");
+        // scrolled past it: stuck to the top of the page area
+        let rows = red_rows(&paint_at(400.0));
+        assert_eq!((rows[0], rows.len()), (0, 30), "at {rows:?}");
+        // just reaching the top: still where it was laid out
+        let rows = red_rows(&paint_at(200.0));
+        assert_eq!(rows[0], 108, "at {rows:?}");
     }
 
     #[test]

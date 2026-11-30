@@ -2442,6 +2442,7 @@ pub fn style_object(style: &ComputedStyle, root_font: f32, used: Option<(f32, f3
                 Position::Relative => "relative",
                 Position::Absolute => "absolute",
                 Position::Fixed => "fixed",
+                Position::Sticky => "sticky",
             },
         );
         put("top", &size(offsets.top));
@@ -4114,6 +4115,7 @@ fn node_set(
                 // it, or where a scroll container's content is scrolled to
                 if matches!(uf_dom::tag_name(node).as_str(), "html" | "body") {
                     browser.borrow_mut().set_scroll_css(value.num());
+                    publish_scroll(&js.window_obj, browser);
                 } else {
                     browser
                         .borrow_mut()
@@ -4285,9 +4287,19 @@ fn scroll_native(name: &'static str, by: bool, browser: &BrowserRef, js: &JsRef)
             };
             b.set_scroll_css(target);
         }
+        publish_scroll(&js.borrow().window_obj, &browser);
         js.borrow().repaint.set(true);
         Ok(Value::Undefined)
     })
+}
+
+/// Tell the page where the page is scrolled, as `window.scrollY` reports it,
+/// without waiting for the next turn to publish it.
+fn publish_scroll(window: &Object, browser: &BrowserRef) {
+    let y = f64::from(browser.borrow().scroll_css());
+    let mut w = window.borrow_mut();
+    w.set("scrollY", Value::Num(y));
+    w.set("pageYOffset", Value::Num(y));
 }
 
 fn install_globals(js: &JsRef, browser: &BrowserRef) {
@@ -6811,10 +6823,16 @@ mod tests {
         assert_eq!(p.browser.borrow().scroll, 250.0);
         p.fire(EventInit::new("scroll", EventTarget::Document));
         p.expect("log.join('|')", "doc:true:250|scroll:true:scroll");
-        // `window.scrollY` is refreshed for each turn; the page scrolls as far as it can
-        p.eval("window.scrollBy(0, 50); var y = window.scrollY; window.scrollTo(0, 99999); document.documentElement.scrollTop = 20;");
-        p.expect("y + '/' + window.scrollY", "250/20");
+        // `window.scrollY` says at once where a scroll put the page; it
+        // scrolls as far as it can
+        p.eval("window.scrollBy(0, 50); var y = window.scrollY; window.scrollTo(0, 99999); var far = window.scrollY; document.documentElement.scrollTop = 20;");
+        p.expect("y + '/' + window.scrollY", "300/20");
         p.expect("window.scrollY + '/' + document.body.scrollTop", "20/20");
+        assert!(
+            p.got("far").parse::<f64>().unwrap() > 2200.0,
+            "clamped to the page: {}",
+            p.got("far")
+        );
     }
 
     fn scroll_containers_report_their_own_scroll() {
