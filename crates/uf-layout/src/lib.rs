@@ -307,6 +307,11 @@ struct Ctx<'a> {
     links: Vec<LinkRect>,
     images: Vec<ImageRect>,
     fixed_boxes: Vec<LayoutBox>,
+    /// absolutely positioned boxes on their way up to their containing block:
+    /// the nearest positioned ancestor, or the initial containing block when
+    /// there is none. Each box appends its own when it takes them out of the
+    /// flow, and takes back what its subtree collected once it is laid out.
+    absolute: Vec<LayoutBox>,
     /// images of unknown size shown as their `alt` text instead:
     /// (img node id, src, extent of that text) — still reported in
     /// `images` so the shell starts loading them.
@@ -514,6 +519,7 @@ pub fn layout(
         links: Vec::new(),
         images: Vec::new(),
         fixed_boxes: Vec::new(),
+        absolute: Vec::new(),
         alt_images: Vec::new(),
     };
     ctx.set_root_font(dom_root);
@@ -540,6 +546,20 @@ pub fn layout(
         None,
         0.0,
         &mut y,
+        &mut ctx,
+    );
+    // absolutely positioned boxes no ancestor of theirs holds: against the
+    // initial containing block, the viewport at the document's origin. They
+    // are kept with the root, for painting
+    place_absolute(
+        &mut box_root,
+        std::mem::take(&mut ctx.absolute),
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            w: viewport_width,
+            h: viewport_height,
+        },
         &mut ctx,
     );
     // links/images are read off the finished tree, so shifted boxes (absolute,
@@ -1328,6 +1348,8 @@ fn layout_box(
     b.rect.y = by;
     b.rect.w = width;
 
+    // what this subtree's absolute boxes wait in: they are taken back below
+    let mark = ctx.absolute.len();
     // partition out-of-flow children (absolute/fixed) from the flow
     let mut positioned: Vec<LayoutBox> = Vec::new();
     {
@@ -1548,25 +1570,26 @@ fn layout_box(
     b.z_index = z_level(&b.style, false);
     b.clip = clip_rect(b);
 
-    // out-of-flow children: absolute against this box, fixed against viewport
-    let (cw, ch, cx, cy) = (b.rect.w, b.rect.h, b.rect.x, b.rect.y);
-    for pb in positioned.iter_mut() {
+    // out-of-flow children: a fixed one against the viewport, at once. An
+    // absolute one against its containing block: this box, if it is
+    // positioned; otherwise it goes on up with the rest of the subtree's
+    let mut absolute = Vec::new();
+    for mut pb in positioned {
         if pb.style.position == uf_css::Position::Fixed {
             let vw = ctx.viewport.0 * ctx.scale;
             let vh = ctx.viewport.1 * ctx.scale;
             let mut yy = 0.0;
-            layout_box(pb, vw, Some(vh), None, 0.0, &mut yy, ctx);
-            apply_offsets(pb, 0.0, 0.0, vw, vh, ctx);
-            ctx.fixed_boxes
-                .push(std::mem::replace(pb, LayoutBox::empty_box()));
+            layout_box(&mut pb, vw, Some(vh), None, 0.0, &mut yy, ctx);
+            apply_offsets(&mut pb, 0.0, 0.0, vw, vh, ctx);
+            ctx.fixed_boxes.push(pb);
         } else {
-            let mut yy = cy;
-            layout_box(pb, cw, Some(ch), None, cx, &mut yy, ctx);
-            apply_offsets(pb, cx, cy, cw, ch, ctx);
-            // retain the laid-out box for painting (document-anchored)
-            let laid = std::mem::replace(pb, LayoutBox::empty_box());
-            b.children.push(laid);
+            absolute.push(pb);
         }
+    }
+    ctx.absolute.extend(absolute);
+    if holds_absolute(&b.style) {
+        let of = padding_box(b);
+        place_absolute(b, ctx.absolute.split_off(mark), of, ctx);
     }
 }
 
@@ -2669,6 +2692,165 @@ fn apply_offsets(child: &mut LayoutBox, cx: f32, cy: f32, cw: f32, ch: f32, ctx:
     }
 }
 
+/// Whether absolutely positioned descendants are placed against a box with
+/// this style: it is `relative`, `absolute` or `fixed`.
+fn holds_absolute(style: &ComputedStyle) -> bool {
+    matches!(
+        style.position,
+        uf_css::Position::Relative | uf_css::Position::Absolute | uf_css::Position::Fixed
+    )
+}
+
+/// The padding box of a laid-out box: what its absolutely positioned
+/// descendants are placed against, sizes and offsets both.
+fn padding_box(b: &LayoutBox) -> Rect {
+    Rect {
+        x: b.rect.x - b.padding.left,
+        y: b.rect.y - b.padding.top,
+        w: b.rect.w + b.padding.left + b.padding.right,
+        h: b.rect.h + b.padding.top + b.padding.bottom,
+    }
+}
+
+/// Lay absolutely positioned `boxes` out against their containing block
+/// `of`, and keep them as `owner`'s children, for painting. In document
+/// order: a node's id is given as the node is made, so for what the parser
+/// built an order by id is an order by position in the source.
+fn place_absolute(owner: &mut LayoutBox, mut boxes: Vec<LayoutBox>, of: Rect, ctx: &mut Ctx) {
+    boxes.sort_by_key(|b| b.node_id);
+    for mut pb in boxes {
+        let fit = fitted_width(&pb, of.w, ctx);
+        let mut y_top = of.y;
+        layout_box(&mut pb, of.w, Some(of.h), fit, of.x, &mut y_top, ctx);
+        apply_offsets(&mut pb, of.x, of.y, of.w, of.h, ctx);
+        owner.children.push(pb);
+    }
+}
+
+/// The content width to lay an absolutely positioned box out with when it
+/// declares none: what its content needs, within the room its offsets and
+/// margins leave of a block `containing_w` wide (CSS 2.1, 10.3.7: "shrink
+/// to fit"). With both offsets given, it is that room. `None` for a box
+/// with a width of its own.
+fn fitted_width(b: &LayoutBox, containing_w: f32, ctx: &mut Ctx) -> Option<f32> {
+    let style = &b.style;
+    if style.used_width().is_some() {
+        return None;
+    }
+    let font = style.font_size;
+    let offsets = style.used_offsets();
+    let margin = style.used_margin();
+    let mut taken = 0.0;
+    for length in [&offsets.left, &offsets.right, &margin.left, &margin.right]
+        .into_iter()
+        .flatten()
+    {
+        taken += ctx.resolve_used(length, font, containing_w);
+    }
+    let room = (containing_w - taken).max(0.0);
+    let pad = style.used_padding();
+    let frame = (style.border_width.left + style.border_width.right) * ctx.scale
+        + ctx.resolve_used(&pad.left, font, containing_w)
+        + ctx.resolve_used(&pad.right, font, containing_w);
+    let widest = if offsets.left.is_some() && offsets.right.is_some() {
+        room
+    } else {
+        max_content_width(b, containing_w, ctx).min(room)
+    };
+    Some((widest - frame).max(0.0))
+}
+
+/// The `max-content` width of a box's border box, estimated from the atoms
+/// and children it was built with, before anything is laid out: every line
+/// unwrapped, every child as wide as this says it needs. A percentage
+/// resolves against `containing_w`, whatever the box's own width turns out
+/// to be; inline elements' own padding and borders are not counted.
+fn max_content_width(b: &LayoutBox, containing_w: f32, ctx: &mut Ctx) -> f32 {
+    let style = &b.style;
+    let font = style.font_size;
+    let pad = style.used_padding();
+    let frame = (style.border_width.left + style.border_width.right) * ctx.scale
+        + ctx.resolve_used(&pad.left, font, containing_w)
+        + ctx.resolve_used(&pad.right, font, containing_w);
+    if let Some(width) = style.used_width() {
+        let declared = ctx.resolve_used(&width, font, containing_w);
+        return if style.box_sizing == BoxSizing::BorderBox {
+            declared
+        } else {
+            declared + frame
+        };
+    }
+    let (mut content, mut line): (f32, f32) = (0.0, 0.0);
+    for segment in &b.inline_segments {
+        for atom in segment {
+            match atom {
+                Atom::Word(word) => line += word.shaped.width,
+                Atom::Image { w, .. } => line += *w,
+                Atom::Space {
+                    spec,
+                    count,
+                    preserved,
+                    ..
+                } => {
+                    let space = ctx.text.space_width(spec);
+                    line += if *preserved {
+                        space * *count as f32
+                    } else {
+                        space
+                    };
+                }
+                Atom::Break => {
+                    content = content.max(line);
+                    line = 0.0;
+                }
+            }
+        }
+        content = content.max(line);
+        line = 0.0;
+    }
+    if let Some(marker) = &b.marker {
+        let spec = ctx.spec_for(style);
+        let shaped = ctx.text.shape_word(marker, &spec);
+        content = content.max(shaped.width + ctx.text.space_width(&spec));
+    }
+    // a flex row is as wide as its items together, anything else as wide as
+    // its widest child
+    let row = style.display == Display::Flex && style.flex_direction == FlexDirection::Row;
+    let (mut widest, mut items, mut count): (f32, f32, usize) = (0.0, 0.0, 0);
+    for child in &b.children {
+        if matches!(
+            child.style.position,
+            uf_css::Position::Absolute | uf_css::Position::Fixed
+        ) {
+            continue;
+        }
+        let child_style = &child.style;
+        let child_font = child_style.font_size;
+        let child_margin = child_style.used_margin();
+        let mut outer = 0.0;
+        for length in [&child_margin.left, &child_margin.right]
+            .into_iter()
+            .flatten()
+        {
+            outer += ctx.resolve_used(length, child_font, containing_w);
+        }
+        outer += max_content_width(child, containing_w, ctx);
+        count += 1;
+        if row {
+            items += outer;
+        } else {
+            widest = widest.max(outer);
+        }
+    }
+    if row {
+        if let Some(gap) = style.gap {
+            items += ctx.resolve_len(&gap, font, containing_w) * count.saturating_sub(1) as f32;
+        }
+        widest = widest.max(items);
+    }
+    frame + content.max(widest)
+}
+
 #[cfg(test)]
 mod flex_tests {
     use super::*;
@@ -3276,8 +3458,23 @@ mod position_tests {
         d
     }
 
+    /// The box laid out for `node`, under `root`.
+    fn box_of<'a>(root: &'a LayoutBox, node: &NodeRef) -> Option<&'a LayoutBox> {
+        let id = node.borrow().id;
+        let mut found = None;
+        root.walk(&mut |b| {
+            if b.node_id == id {
+                found = Some(b);
+            }
+        });
+        found
+    }
+
     #[test]
     fn absolute_offsets_position_and_skip_flow() {
+        // no positioned ancestor anywhere: the containing block is the initial
+        // one, the viewport at the document's origin (the body's margin, or
+        // the parent's box, do not come into it)
         let abs = styled_div(
             "position: absolute; top: 40px; left: 100px; width: 50px; height: 20px",
             "abs",
@@ -3286,15 +3483,185 @@ mod position_tests {
         let doc = doc_with(&[abs, flow]);
         let mut text = make_text();
         let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
-        let body = &r.root.unwrap().children[0];
-        let kids = &body.children;
-        assert_eq!(kids.len(), 2);
-        // laid absolute box is appended after in-flow children
-        let abs_box = &kids[1];
-        assert_eq!(abs_box.rect.x, 100.0 + 8.0); // body margin offset
-        assert_eq!(abs_box.rect.y, 40.0 + 8.0);
-        // flow sibling is NOT pushed down by the absolute box
-        assert_eq!(kids[0].rect.y, 8.0);
+        let root = r.root.as_ref().unwrap();
+        let body = &root.children[0];
+        assert_eq!(body.children.len(), 1, "the absolute box is not the body's");
+        // laid absolute boxes are appended after the root's in-flow children
+        let abs_box = root.children.last().unwrap();
+        assert_eq!(abs_box.rect.x, 100.0);
+        assert_eq!(abs_box.rect.y, 40.0);
+        // the flow sibling is NOT pushed down by the absolute box
+        assert_eq!(body.children[0].rect.y, 8.0);
+    }
+
+    #[test]
+    fn absolute_is_placed_against_the_nearest_positioned_ancestor() {
+        // <div style="position: relative; margin-left: 40px; width: 200px; height: 100px; padding: 10px; border: 2px solid">
+        //   <div style="width: 150px; height: 50px; margin-left: 20px">
+        //     <div style="position: absolute; left: 0; top: 0; width: 50px; height: 20px">
+        let abs = styled_div(
+            "position: absolute; left: 0; top: 0; width: 50px; height: 20px",
+            "",
+        );
+        let middle = styled_div("width: 150px; height: 50px; margin-left: 20px", "");
+        append_child(&middle, abs.clone());
+        let outer = styled_div(
+            "position: relative; margin-left: 40px; width: 200px; height: 100px; padding: 10px; border: 2px solid black",
+            "",
+        );
+        append_child(&outer, middle.clone());
+        let doc = doc_with(std::slice::from_ref(&outer));
+        let mut text = make_text();
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        let root = r.root.as_ref().unwrap();
+        let outer_box = box_of(root, &outer).unwrap();
+        // the containing block is the outer box's padding box
+        assert_eq!(
+            (
+                outer_box.rect.x - outer_box.padding.left,
+                outer_box.rect.y - outer_box.padding.top
+            ),
+            (8.0 + 40.0 + 2.0, 8.0 + 2.0)
+        );
+        let middle_box = box_of(root, &middle).unwrap();
+        let abs_box = box_of(root, &abs).unwrap();
+        assert_eq!(
+            (abs_box.rect.x, abs_box.rect.y),
+            (50.0, 10.0),
+            "the outer padding box's corner, not its parent's"
+        );
+        // in the box tree it hangs off its containing block, after the flow
+        assert!(middle_box.children.is_empty(), "not off its parent");
+        assert_eq!(outer_box.children.len(), 2);
+        assert!(std::ptr::eq(outer_box.children.last().unwrap(), abs_box));
+        // the box it came from is where the flow puts it
+        assert!((middle_box.rect.x - (50.0 + 10.0 + 20.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn absolute_with_no_width_fits_its_content_or_the_room_it_has() {
+        // <div style="position: absolute; left: 260px; top: 12px; padding: 4px 8px">ABS badge</div>
+        let badge = styled_div(
+            "position: absolute; left: 260px; top: 12px; padding: 4px 8px",
+            "ABS badge",
+        );
+        let doc = doc_with(std::slice::from_ref(&badge));
+        let mut text = make_text();
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        let badge_box = box_of(r.root.as_ref().unwrap(), &badge).unwrap();
+        // `left` places the border edge
+        let x = badge_box.border_box().x;
+        let w = badge_box.rect.w;
+        assert!((x - 260.0).abs() < 0.01, "x {x}");
+        // as wide as its one line, and no wider: not stretched across the page
+        let last = badge_box.all_lines[0].runs.last().unwrap();
+        let extent = last.x + last.width - badge_box.rect.x;
+        assert!((w - extent).abs() < 1.0, "width {w}, line {extent}");
+        assert!(w < 120.0, "width {w}");
+        assert_eq!(badge_box.padding.left, 8.0);
+
+        // a declared width is kept; between two offsets the box is stretched
+        let declared = styled_div("position: absolute; left: 100px; width: 300px", "x");
+        let stretched = styled_div("position: absolute; left: 100px; right: 50px", "x");
+        // more content than the room its offset leaves: it wraps, inside the room
+        let long = styled_div(
+            "position: absolute; left: 700px",
+            "one two three four five six seven eight nine ten",
+        );
+        let doc = doc_with(&[declared.clone(), stretched.clone(), long.clone()]);
+        let mut text = make_text();
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        let root = r.root.as_ref().unwrap();
+        assert_eq!(box_of(root, &declared).unwrap().rect.w, 300.0);
+        assert_eq!(box_of(root, &stretched).unwrap().rect.w, 800.0 - 150.0);
+        let long_box = box_of(root, &long).unwrap();
+        assert!(
+            (long_box.rect.w - 100.0).abs() < 0.01,
+            "{:?}",
+            long_box.rect
+        );
+        assert!(long_box.all_lines.len() > 1, "it wrapped");
+
+        // a block inside takes the fitted width with it
+        let inner = styled_div("", "short");
+        let menu = styled_div(
+            "position: absolute; left: 20px; border: 1px solid black",
+            "",
+        );
+        append_child(&menu, inner.clone());
+        let doc = doc_with(std::slice::from_ref(&menu));
+        let mut text = make_text();
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        let root = r.root.as_ref().unwrap();
+        let menu_box = box_of(root, &menu).unwrap();
+        let inner_box = box_of(root, &inner).unwrap();
+        let last = inner_box.all_lines[0].runs.last().unwrap();
+        let extent = last.x + last.width - inner_box.rect.x;
+        assert!(
+            (menu_box.rect.w - extent).abs() < 1.0,
+            "{:?}",
+            menu_box.rect
+        );
+    }
+
+    #[test]
+    fn absolute_boxes_keep_document_order_in_their_containing_block() {
+        // <div style="position: relative">
+        //   <div style="position: absolute" id=a1>
+        //   <div><div style="position: absolute" id=a2></div>
+        //   <div style="position: absolute" id=a3>
+        let a1 = styled_div("position: absolute", "a1");
+        let a2 = styled_div("position: absolute", "a2");
+        let middle = Node::element("div");
+        append_child(&middle, a2.clone());
+        let a3 = styled_div("position: absolute", "a3");
+        let outer = styled_div("position: relative", "");
+        for kid in [&a1, &middle, &a3] {
+            append_child(&outer, kid.clone());
+        }
+        let doc = doc_with(std::slice::from_ref(&outer));
+        let mut text = make_text();
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        let root = r.root.as_ref().unwrap();
+        let ids: Vec<NodeId> = box_of(root, &outer)
+            .unwrap()
+            .children
+            .iter()
+            .map(|b| b.node_id)
+            .collect();
+        let id = |n: &NodeRef| n.borrow().id;
+        assert_eq!(
+            ids,
+            vec![id(&middle), id(&a1), id(&a2), id(&a3)],
+            "the in-flow box, then the absolute ones in document order"
+        );
+    }
+
+    #[test]
+    fn absolute_inside_a_fixed_box_is_placed_against_it() {
+        // <div style="position: fixed; top: 0; left: 0; width: 100px; height: 100px">
+        //   <div style="position: absolute; right: 0; bottom: 0; width: 20px; height: 10px">
+        let abs = styled_div(
+            "position: absolute; right: 0; bottom: 0; width: 20px; height: 10px",
+            "",
+        );
+        let bar = styled_div(
+            "position: fixed; top: 0; left: 0; width: 100px; height: 100px",
+            "",
+        );
+        append_child(&bar, abs.clone());
+        let doc = doc_with(&[bar, plain_div()]);
+        let mut text = make_text();
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        assert_eq!(r.fixed.len(), 1);
+        assert_eq!(r.fixed[0].children.len(), 1, "it is the fixed box's child");
+        let abs_box = &r.fixed[0].children[0];
+        assert!(
+            ((abs_box.rect.x + abs_box.rect.w) - 100.0).abs() < 0.01
+                && ((abs_box.rect.y + abs_box.rect.h) - 100.0).abs() < 0.01,
+            "{:?}",
+            abs_box.rect
+        );
     }
 
     #[test]
@@ -3341,10 +3708,18 @@ mod position_tests {
         let doc = doc_with(&[abs]);
         let mut text = make_text();
         let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
-        let body = &r.root.unwrap().children[0];
-        let abs_box = &body.children[0];
-        // body content spans x 8..792, y 8..8+h; container height = 20
-        assert!((abs_box.rect.x + abs_box.rect.w - (792.0 - 10.0)).abs() < 0.01);
+        // no positioned ancestor: the initial containing block, the viewport
+        let abs_box = r.root.as_ref().unwrap().children.last().unwrap();
+        assert!(
+            (abs_box.rect.x + abs_box.rect.w - (800.0 - 10.0)).abs() < 0.01,
+            "{:?}",
+            abs_box.rect
+        );
+        assert!(
+            (abs_box.rect.y + abs_box.rect.h - (600.0 - 10.0)).abs() < 0.01,
+            "{:?}",
+            abs_box.rect
+        );
     }
 
     #[test]
@@ -3471,9 +3846,10 @@ mod position_tests {
             rel.rect.y
         );
 
-        // absolute top: 50% inside a 100px parent = 50px down
+        // absolute top: 50% inside a 100px *positioned* parent (its
+        // containing block) = 50px down
         let abs = styled_div("position: absolute; top: 50%; left: 0; width: 10px", "");
-        let outer = styled_div("height: 100px", "");
+        let outer = styled_div("position: relative; height: 100px", "");
         append_child(&outer, abs);
         let doc = doc_with(&[outer]);
         let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());

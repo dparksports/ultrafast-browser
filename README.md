@@ -115,6 +115,6 @@ reads nothing); a WebSocket does not report the subprotocol the server
 picked and connects directly, without a proxy; a synchronous XMLHttpRequest
 blocks the window, as in browsers. An explicit `height`
 acts as a floor when a box shows its overflow, `text-align: justify` is
-accepted but not applied, and `position: absolute` is placed against the
-parent box rather than the nearest positioned ancestor. This is an engine, not
+accepted but not applied, and content that overflows a box does not make the
+page scroll further. This is an engine, not
 a Chrome replacement — the "reading web", not the app web.
