@@ -110,10 +110,12 @@ committed.
 | M14 | Inline SVG: shapes and paths (arcs included), groups with inherited paint, transforms, `viewBox`, `use`/`defs`/`symbol`, `currentColor` | ✅ |
 | M15 | Web fonts: `@font-face` fetched and shaped through (data: URLs included), laid out again when they land | ✅ |
 | M16 | Performance: image decode off the UI thread, paint-benchmark ratchet, block-level `<img>` draws | ✅ |
+| M17 | `<canvas>` 2D: `getContext('2d')` with fills, rects, paths (`moveTo`/`lineTo`/`arc`), strokes and `clearRect` that reveals the page behind, replayed by the renderer at the box's attribute size | ✅ |
 
 ## Known limits (by design)
 
-No video/canvas/WebGL/animations/webfonts/workers/extensions. Single
+No video/canvas text-and-gradients (no `fillText`, gradients, transforms on
+the context yet)/WebGL/animations/workers/extensions. Single
 process. The JS engine parses the ES2020 grammar, but regex literals,
 getters/setters, `class` with `extends` or fields, generators, modules and
 tagged templates are not evaluated yet, `async` functions run synchronously
