@@ -103,6 +103,7 @@ committed.
 | M8 | Network APIs for pages: XMLHttpRequest, WebSocket (its own TLS transport), localStorage + sessionStorage | ✅ |
 | M9 | Positioning to the rule (containing block, shrink to fit, scroll range); inline-block; form controls as boxes; scroll containers (`overflow: auto`) | ✅ |
 | M10 | Layout for apps: `text-align: justify`; scroll containers in the window (wheel, hit testing, `scrollTop`); flexbox to the rule; `visibility: hidden` that keeps its room; the static position of absolute boxes | ✅ |
+| M11 | Tables (automatic column sizing, spanning cells, row groups, captions); floats and `clear`; `position: sticky` | ✅ |
 
 ## Known limits (by design)
 
