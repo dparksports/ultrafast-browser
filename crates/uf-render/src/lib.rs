@@ -209,10 +209,6 @@ fn paint_border_side(
 }
 
 fn paint_box(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, scroll_y: f32) {
-    // `visibility: hidden`: the box keeps its space, but nothing in it is painted
-    if b.style.visibility != Visibility::Visible {
-        return;
-    }
     // element opacity: paint the subtree into an offscreen layer, then
     // composite with the alpha factor
     if b.style.opacity < 1.0 {
@@ -239,6 +235,9 @@ fn paint_line(painter: &Painter, line: &LineBox, pixmap: &mut Pixmap, scroll_y: 
     let clip = painter.clip;
     for run in &line.runs {
         let inline = run.run.inline();
+        if inline.hidden {
+            continue;
+        }
         if inline.background.a > 0 && inline.bg_w > 0.0 {
             painter.fill(
                 pixmap,
@@ -252,6 +251,9 @@ fn paint_line(painter: &Painter, line: &LineBox, pixmap: &mut Pixmap, scroll_y: 
     }
     for run in &line.runs {
         let inline = run.run.inline();
+        if inline.hidden {
+            continue;
+        }
         let Run::Text {
             color, underline, ..
         } = &run.run
@@ -276,6 +278,10 @@ fn paint_line(painter: &Painter, line: &LineBox, pixmap: &mut Pixmap, scroll_y: 
         }
     }
     for run in &line.runs {
+        // a hidden inline element keeps its room on the line, unpainted
+        if run.run.inline().hidden {
+            continue;
+        }
         match &run.run {
             Run::Text {
                 shaped,
@@ -851,7 +857,10 @@ fn paint_box_inner(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, sc
         w: bb.w,
         h: bb.h,
     };
-    let shown = visible(bb_y, bb.h, view_h);
+    // `visibility: hidden`: the box's own background, border and marker are
+    // not painted; what is inside it goes by its own visibility
+    let own = b.style.visibility == Visibility::Visible;
+    let shown = visible(bb_y, bb.h, view_h) && own;
     // percentages are of the (device px) box, everything else is CSS px
     let radius = b
         .style
@@ -928,7 +937,7 @@ fn paint_box_inner(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, sc
     }
     // what is inside a scroll container has moved up by as much as it scrolled
     let content_scroll = scroll_y + painter.scrolls.get(&b.node_id).copied().unwrap_or(0.0);
-    if let Some(m) = &b.marker {
+    if let Some(m) = b.marker.as_deref().filter(|_| own) {
         let spec = FontSpec {
             size_px: b.style.font_size * scale,
             weight: b.style.font_weight,
@@ -1750,6 +1759,42 @@ mod css_paint_tests {
         );
         let (_, pm) = render(&[&collapsed], "", 400, 200);
         assert_eq!(count(&pm, |px| near(px, RED, 0)), 0);
+
+        // what says `visible` inside a hidden box is painted after all
+        let green = Color::rgb(0, 128, 0);
+        let hidden = styled(
+            "div",
+            "visibility: hidden; width: 100px; height: 40px; background: red",
+        );
+        append_child(
+            &hidden,
+            styled(
+                "div",
+                "visibility: visible; width: 20px; height: 20px; background: green",
+            ),
+        );
+        let (_, pm) = render(&[&hidden], "", 400, 200);
+        assert_eq!(
+            count(&pm, |px| near(px, RED, 0)),
+            0,
+            "the hidden box itself"
+        );
+        assert_eq!(
+            count(&pm, |px| near(px, green, 0)),
+            20 * 20,
+            "the child that opted back in"
+        );
+        // a hidden inline element's word keeps its room and paints nothing:
+        // the line reads exactly like one without it
+        let with_hidden = Node::element("p");
+        append_text(&with_hidden, "aa ");
+        let span = styled("span", "visibility: hidden");
+        append_text(&span, "HHHH");
+        append_child(&with_hidden, span);
+        let plain = with_text(&Node::element("p"), "aa");
+        let (_, a) = render(&[&with_hidden], "", 400, 200);
+        let (_, b) = render(&[&plain], "", 400, 200);
+        assert_eq!(count(&a, dark), count(&b, dark));
     }
 
     /// How large a share of a run's width is dark on one row of the page.

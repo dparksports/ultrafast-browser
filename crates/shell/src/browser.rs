@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use tiny_skia::Pixmap;
-use uf_css::{Color, ComputedStyle, Position, StyleCtx, Stylesheet};
+use uf_css::{Color, ComputedStyle, Position, StyleCtx, Stylesheet, Visibility};
 use uf_dom::{NodeId, NodeKind, NodeRef};
 use uf_layout::{layout, LayoutBox, LayoutResult, Rect, CLIP_UNBOUNDED};
 use uf_render::{clamp_scroll, paint, ImageStore};
@@ -404,7 +404,8 @@ pub fn node_at(
                 && y_doc <= inner.3
             {
                 for r in &line.runs {
-                    if x >= r.x && x <= r.x + r.width {
+                    // hidden inline content is not under the pointer
+                    if x >= r.x && x <= r.x + r.width && !r.run.inline().hidden {
                         match &r.run {
                             uf_layout::Run::Text { node_id, .. } => *out = Some(*node_id),
                             uf_layout::Run::Image { node_id, .. } => *out = Some(*node_id),
@@ -415,10 +416,12 @@ pub fn node_at(
             }
         }
         // box body itself counts (backgrounds/buttons), within the clip of
-        // the boxes around it — which is the one handed in
+        // the boxes around it — which is the one handed in; a hidden box does
+        // not, though what it holds goes by its own visibility
         let bb = b.border_box();
         if b.tag != "html"
             && b.tag != "body"
+            && b.style.visibility == Visibility::Visible
             && x >= bb.x
             && x <= bb.x + bb.w
             && y >= bb.y

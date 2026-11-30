@@ -83,6 +83,9 @@ pub struct InlinePaint {
     pub shift: f32,
     /// Font size of the inline box in device px: where the strike-through sits.
     pub font_px: f32,
+    /// The inline element is `visibility: hidden`: the run takes its room
+    /// on the line, but nothing of it is painted.
+    pub hidden: bool,
 }
 
 /// Inline content atom with resolved paint data.
@@ -699,11 +702,8 @@ fn build_tree(
         used_h: None,
         flow: Vec::new(),
     };
-    // `visibility: hidden`: the box keeps its own space, but nothing in it is
-    // laid out, as if it were `display: none`
-    if lb.style.visibility != Visibility::Visible {
-        return Some(lb);
-    }
+    // `visibility: hidden` is laid out like anything else — the box keeps
+    // the room its content takes — and only not painted (see `uf-render`)
 
     // `a > div` and friends: inline element with block content behaves as block
     let has_block_child = uf_dom::child_elements(node)
@@ -749,7 +749,7 @@ fn build_tree(
                         node_id,
                         ctx,
                         false,
-                        InlineCtx::none(node_id),
+                        InlineCtx::none(node_id, &box_style),
                     );
                 }
             }
@@ -764,7 +764,7 @@ fn build_tree(
                             ctx,
                             false,
                             depth,
-                            InlineCtx::none(node_id),
+                            InlineCtx::none(node_id, &box_style),
                         );
                     }
                     NodeKind::Comment(_) | NodeKind::Doctype(_) => {}
@@ -782,7 +782,7 @@ fn build_tree(
                                     ctx,
                                     false,
                                     depth,
-                                    InlineCtx::none(node_id),
+                                    InlineCtx::none(node_id, &box_style),
                                 );
                                 flush_segment(&mut lb, &mut cur);
                             }
@@ -796,7 +796,7 @@ fn build_tree(
                                     ctx,
                                     false,
                                     depth,
-                                    InlineCtx::none(node_id),
+                                    InlineCtx::none(node_id, &box_style),
                                 );
                             }
                             // an inline-block takes its room on the line it
@@ -810,7 +810,7 @@ fn build_tree(
                                     ctx,
                                     false,
                                     depth,
-                                    InlineCtx::none(node_id),
+                                    InlineCtx::none(node_id, &box_style),
                                 );
                             }
                             _ => {
@@ -918,17 +918,21 @@ struct InlineCtx {
     nowrap: bool,
     /// How the element's `vertical-align` places it on the line.
     align: VAlign,
+    /// The element is `visibility: hidden`.
+    hidden: bool,
 }
 
 impl InlineCtx {
-    /// For content directly in a block container: nothing is painted behind it.
-    fn none(owner: NodeId) -> Self {
+    /// For content directly in a block container laid out with `style`:
+    /// nothing is painted behind it, and it is hidden when the box is.
+    fn none(owner: NodeId, style: &ComputedStyle) -> Self {
         InlineCtx {
             background: Color::TRANSPARENT,
             shift: 0.0,
             owner,
             nowrap: false,
             align: VAlign::Shifted,
+            hidden: style.visibility != Visibility::Visible,
         }
     }
 
@@ -946,6 +950,7 @@ impl InlineCtx {
             owner,
             nowrap: style.white_space == WhiteSpace::NoWrap,
             align,
+            hidden: style.visibility != Visibility::Visible,
         }
     }
 
@@ -957,6 +962,7 @@ impl InlineCtx {
             line_through: style.line_through,
             shift: self.shift,
             font_px: style.font_size * ctx.scale,
+            hidden: self.hidden,
         }
     }
 }
@@ -1274,9 +1280,7 @@ fn append_atom(
         }
         NodeKind::Element(_) => {
             let child_style = ctx.style_for(node, Some(style));
-            // hidden content leaves no trace, like `display: none`
-            if child_style.display == Display::None || child_style.visibility != Visibility::Visible
-            {
+            if child_style.display == Display::None {
                 return;
             }
             let tag = uf_dom::tag_name(node);
@@ -1575,14 +1579,17 @@ fn collect_paintables(b: &LayoutBox, ctx: &mut Ctx) {
     for line in &b.all_lines {
         for run in &line.runs {
             match &run.run {
-                Run::Text { node_id, .. } => {
+                Run::Text {
+                    node_id, inline, ..
+                } => {
                     let rect = Rect {
                         x: run.x,
                         y: line.y,
                         w: run.width,
                         h: line.height,
                     };
-                    if let Some(href) = ctx.hrefs.get(node_id) {
+                    // hidden text is not a link to follow
+                    if let Some(href) = ctx.hrefs.get(node_id).filter(|_| !inline.hidden) {
                         ctx.links.push(LinkRect {
                             rect,
                             node_id: *node_id,
@@ -1957,6 +1964,8 @@ fn build_lines(
                     line_through: false,
                     shift,
                     font_px: 0.0,
+                    // the box is painted, or not, by its own visibility
+                    hidden: false,
                 };
                 pending.runs.push(PositionedRun {
                     x,
@@ -4735,37 +4744,57 @@ mod css_layout_tests {
     }
 
     #[test]
-    fn visibility_hidden_keeps_the_box_but_not_its_content() {
+    fn visibility_hidden_is_laid_out_and_only_not_painted() {
         let mut text = make_text();
-        // <div style="visibility: hidden; width: 100px; height: 50px">text<p>child</p></div>
+        // <div style="visibility: hidden; width: 100px; height: 50px">text<p>child</p></div>,
+        // and the same box shown, to measure it against
         let hidden = with_text(
             &styled("div", "visibility: hidden; width: 100px; height: 50px"),
             "text",
         );
         append_child(&hidden, with_text(&Node::element("p"), "child"));
+        let twin = with_text(&styled("div", "width: 100px; height: 50px"), "text");
+        append_child(&twin, with_text(&Node::element("p"), "child"));
         let after = with_text(&styled("p", ""), "after");
-        let r = lay(&doc_with(&[&hidden, &after]), 800.0, &mut text, "");
+        let r = lay(&doc_with(&[&hidden, &twin, &after]), 800.0, &mut text, "");
         let b = box_of(&r, &hidden).unwrap();
         assert_eq!(b.style.visibility, Visibility::Hidden);
-        assert!(b.all_lines.is_empty(), "no text is laid out in it");
-        assert!(b.children.is_empty(), "nor is any child box");
-        assert_eq!((b.rect.w, b.rect.h), (100.0, 50.0));
+        // laid out as anything else, as a browser does: its text is on a
+        // line, its child has a box of its own
+        assert_eq!(b.all_lines.len(), 1);
+        assert_eq!(b.children.len(), 1);
+        // ... the line's run says it is hidden: nothing of it is painted
+        assert!(b.all_lines[0].runs.iter().all(|r| r.run.inline().hidden));
+        assert_eq!(b.children[0].style.visibility, Visibility::Hidden);
+        // ... to the size its shown twin has (here more than the 50px it
+        // asked for: what it holds is taller)
+        let twin = box_of(&r, &twin).unwrap();
+        assert!(b.rect.h > 50.0, "{}", b.rect.h);
+        assert!(close(b.rect.w, twin.rect.w) && close(b.rect.h, twin.rect.h));
         // ... and the box keeps its space
         let after = box_of(&r, &after).unwrap();
-        assert!(close(after.rect.y - after.margin.top, b.rect.y + 50.0));
+        assert!(close(
+            after.rect.y - after.margin.top,
+            twin.rect.y + twin.rect.h
+        ));
 
-        // without a size it is an empty box, padding and all
+        // without a size it is as tall as what it holds, a shown one's twin
         let hidden = with_text(&styled("div", "visibility: hidden; padding: 6px"), "text");
-        let r = lay(&doc_with(&[&hidden]), 800.0, &mut text, "");
-        let b = box_of(&r, &hidden).unwrap();
-        assert_eq!(b.rect.h, 0.0);
-        assert_eq!(b.border_box().h, 12.0);
+        let shown = with_text(&styled("div", "padding: 6px"), "text");
+        let r = lay(&doc_with(&[&hidden, &shown]), 800.0, &mut text, "");
+        let (hidden, shown) = (box_of(&r, &hidden).unwrap(), box_of(&r, &shown).unwrap());
+        assert!(hidden.rect.h > 0.0);
+        assert!(close(hidden.rect.h, shown.rect.h));
+        assert!(close(hidden.border_box().h, shown.border_box().h));
         // `collapse` hides the same way
         let hidden = with_text(&styled("div", "visibility: collapse"), "text");
         let r = lay(&doc_with(&[&hidden]), 800.0, &mut text, "");
-        assert!(box_of(&r, &hidden).unwrap().all_lines.is_empty());
+        assert!(box_of(&r, &hidden).unwrap().all_lines[0]
+            .runs
+            .iter()
+            .all(|r| r.run.inline().hidden));
 
-        // an inline element leaves no words, and the text closes over them
+        // an inline element keeps its words' room on the line, hidden
         let p = Node::element("p");
         append_text(&p, "aa ");
         append_child(
@@ -4774,16 +4803,27 @@ mod css_layout_tests {
         );
         append_text(&p, " bb");
         let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
-        let words = words(box_of(&r, &p).unwrap());
-        assert_eq!(words.len(), 2, "only `aa` and `bb`");
-        let spec = FontSpec {
-            size_px: 16.0,
-            weight: 400,
-            italic: false,
-            family: uf_text::FamilyKind::Sans,
-        };
-        let space = text.space_width(&spec);
-        assert!(close(words[1].0 - words[0].0 - words[0].1, space));
+        let first = words(box_of(&r, &p).unwrap());
+        assert_eq!(first.len(), 3, "`aa`, `hidden`, `bb`");
+        assert!(!first[0].2.hidden && first[1].2.hidden && !first[2].2.hidden);
+        // the hidden word's room is kept: it is as wide as ever, and `bb`
+        // starts after it
+        assert!(first[1].1 > 20.0, "{}", first[1].1);
+        assert!(first[2].0 >= first[1].0 + first[1].1);
+
+        // what says `visible` inside a hidden element is shown after all
+        let outer = with_text(&styled("span", "visibility: hidden"), "x");
+        append_child(
+            &outer,
+            with_text(&styled("span", "visibility: visible"), "y"),
+        );
+        let p = Node::element("p");
+        append_child(&p, outer);
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let runs = words(box_of(&r, &p).unwrap());
+        assert_eq!(runs.len(), 2);
+        assert!(runs[0].2.hidden, "the hidden element's own word");
+        assert!(!runs[1].2.hidden, "the one that opted back in");
     }
 
     #[test]
