@@ -12,10 +12,10 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use uf_css::{
-    AlignContent, AlignItems, BorderCollapse, BorderStyle, BoxSizing, CalcLength, Color,
-    ComputedStyle, Display, FamilyKind, FlexDirection, FlexWrap, FontStyle, GradientDirection,
-    JustifyContent, LineHeight, LinearGradient, Overflow, Position, Selector, TextAlign,
-    TextOverflow, TextTransform, VerticalAlign, Visibility, WhiteSpace, ZIndex,
+    AlignContent, AlignItems, BorderCollapse, BorderStyle, BoxSizing, CalcLength, Clear, Color,
+    ComputedStyle, Display, FamilyKind, FlexDirection, FlexWrap, Float, FontStyle,
+    GradientDirection, JustifyContent, LineHeight, LinearGradient, Overflow, Position, Selector,
+    TextAlign, TextOverflow, TextTransform, VerticalAlign, Visibility, WhiteSpace, ZIndex,
 };
 use uf_dom::{Node, NodeId, NodeKind, NodeRef};
 use uf_js::{parse, strict_eq, Array, Interp, NativeVal, Object, Value};
@@ -2537,6 +2537,23 @@ pub fn style_object(style: &ComputedStyle, root_font: f32, used: Option<(f32, f3
             },
         );
         put("order", &style.order.to_string());
+        put(
+            "cssFloat",
+            match style.float {
+                Float::None => "none",
+                Float::Left => "left",
+                Float::Right => "right",
+            },
+        );
+        put(
+            "clear",
+            match style.clear {
+                Clear::None => "none",
+                Clear::Left => "left",
+                Clear::Right => "right",
+                Clear::Both => "both",
+            },
+        );
         put(
             "borderCollapse",
             match style.border_collapse {

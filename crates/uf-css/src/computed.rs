@@ -62,6 +62,23 @@ pub enum BorderCollapse {
     Collapse,
 }
 
+/// `float`: the side a box is taken out of the flow to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Float {
+    None,
+    Left,
+    Right,
+}
+
+/// `clear`: the sides whose floats a box is put below.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Clear {
+    None,
+    Left,
+    Right,
+    Both,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FontStyle {
     Normal,
@@ -453,6 +470,8 @@ pub struct ComputedStyle {
     pub border_collapse: BorderCollapse,
     /// `border-spacing`: the room between a table's cells, across and down.
     pub border_spacing: (Length, Length),
+    pub float: Float,
+    pub clear: Clear,
     pub border_radius: Option<Length>,
     pub background_image: Option<String>,
     pub opacity: f32,
@@ -534,6 +553,8 @@ impl Default for ComputedStyle {
             order: 0,
             border_collapse: BorderCollapse::Separate,
             border_spacing: (zero_px(), zero_px()),
+            float: Float::None,
+            clear: Clear::None,
             gap: None,
             border_radius: None,
             background_image: None,
@@ -758,6 +779,8 @@ struct Partial {
     flex_wrap: Option<FlexWrap>,
     border_collapse: Option<BorderCollapse>,
     border_spacing: Option<(Length, Length)>,
+    float: Option<Float>,
+    clear: Option<Clear>,
     order: Option<i32>,
     gap: Option<Length>,
     border_radius: Option<Length>,
@@ -1153,7 +1176,11 @@ fn finish(
     }
     let position = p.position.unwrap_or(def.position);
     ComputedStyle {
-        display: blockified(p.display.unwrap_or(def.display), position),
+        display: blockified(
+            p.display.unwrap_or(def.display),
+            position,
+            p.float.unwrap_or(def.float),
+        ),
         background_color,
         color,
         font_size: p
@@ -1222,6 +1249,8 @@ fn finish(
         flex_wrap: p.flex_wrap.unwrap_or(def.flex_wrap),
         border_collapse: p.border_collapse.unwrap_or(def.border_collapse),
         border_spacing: p.border_spacing.unwrap_or(def.border_spacing),
+        float: p.float.unwrap_or(def.float),
+        clear: p.clear.unwrap_or(def.clear),
         order: p.order.unwrap_or(def.order),
         gap: p.gap,
         border_radius: p.border_radius,
@@ -1250,14 +1279,20 @@ fn finish(
     }
 }
 
-/// The `display` of a box taken out of the flow: absolutely positioned (or
-/// fixed), it is block-level whatever it says — `inline` and `inline-block`
-/// lay out as `block`.
-fn blockified(display: Display, position: Position) -> Display {
-    match (display, position) {
-        (Display::Inline | Display::InlineBlock, Position::Absolute | Position::Fixed) => {
-            Display::Block
-        }
+/// The `display` of a box taken out of the flow — absolutely positioned,
+/// fixed, or floating: it is block-level whatever it says. `inline` and
+/// `inline-block` lay out as `block`, `inline-table` as `table`, and the
+/// parts of a table as plain blocks.
+fn blockified(display: Display, position: Position, float: Float) -> Display {
+    let out_of_flow =
+        matches!(position, Position::Absolute | Position::Fixed) || float != Float::None;
+    match (display, out_of_flow) {
+        (Display::Inline | Display::InlineBlock, true) => Display::Block,
+        (Display::InlineTable, true) => Display::Table,
+        (
+            Display::TableRow | Display::TableRowGroup | Display::TableCell | Display::TableCaption,
+            true,
+        ) => Display::Block,
         _ => display,
     }
 }
@@ -1574,6 +1609,29 @@ fn apply(p: &mut Partial, name: &str, v: &Value, env: &Env<'_>) -> bool {
         }
         // accepted; a `fixed` layout lays out like the automatic one
         "table-layout" => {}
+        "float" => {
+            p.float = match v {
+                Value::None => Some(Float::None),
+                Value::Keyword(k) => match k.as_str() {
+                    "left" => Some(Float::Left),
+                    "right" => Some(Float::Right),
+                    "none" => Some(Float::None),
+                    _ => None,
+                },
+                _ => None,
+            };
+        }
+        "clear" => {
+            if let Value::Keyword(k) = v {
+                p.clear = match k.as_str() {
+                    "none" => Some(Clear::None),
+                    "left" => Some(Clear::Left),
+                    "right" => Some(Clear::Right),
+                    "both" => Some(Clear::Both),
+                    _ => None,
+                };
+            }
+        }
         "order" => {
             if let Value::Number(n) = v {
                 p.order = Some(n.round() as i32);
@@ -1853,6 +1911,8 @@ fn reset(p: &mut Partial, property: &str, s: &ComputedStyle) -> bool {
         "overflow-y" => p.overflow_y = Some(s.overflow_y),
         "z-index" => p.z_index = Some(s.z_index),
         "vertical-align" => p.vertical_align = Some(s.vertical_align),
+        "float" => p.float = Some(s.float),
+        "clear" => p.clear = Some(s.clear),
         "text-overflow" => p.text_overflow = Some(s.text_overflow),
         _ => return false,
     }

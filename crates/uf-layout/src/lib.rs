@@ -15,8 +15,9 @@ use std::rc::Rc;
 
 use uf_css::{
     compute_styles_in, ua_stylesheet, AlignContent, AlignItems, BorderCollapse, BoxSizing,
-    CalcLength, Color, ComputedStyle, Display, FlexWrap, FontStyle, JustifyContent, Length,
-    LengthUnit, StyleCtx, Stylesheet, TextAlign, VerticalAlign, Visibility, WhiteSpace, ZIndex,
+    CalcLength, Clear, Color, ComputedStyle, Display, FlexWrap, Float, FontStyle, JustifyContent,
+    Length, LengthUnit, StyleCtx, Stylesheet, TextAlign, VerticalAlign, Visibility, WhiteSpace,
+    ZIndex,
 };
 use uf_dom::{NodeId, NodeKind, NodeRef};
 use uf_text::{FontSpec, ShapedWord, TextSystem};
@@ -373,9 +374,97 @@ struct Ctx<'a> {
     /// (img node id, src, extent of that text) — still reported in
     /// `images` so the shell starts loading them.
     alt_images: Vec<(NodeId, String, Option<Rect>)>,
+    /// The floats of the formatting context being laid out, in document
+    /// coordinates: what the lines beside them have to keep clear of. A box
+    /// that starts a context of its own lays its floats out in an empty one.
+    floats: Vec<FloatBox>,
+}
+
+/// A floated box, by its border box, once it is placed.
+#[derive(Debug, Clone, Copy)]
+struct FloatBox {
+    /// At the left edge of the context (`false`: at the right edge).
+    left: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+/// Whether a box with this style holds its own floats, and the floats of
+/// what is inside it: it starts a block formatting context.
+fn establishes_bfc(style: &ComputedStyle) -> bool {
+    style.float != Float::None
+        || matches!(
+            style.position,
+            uf_css::Position::Absolute | uf_css::Position::Fixed
+        )
+        || style.overflow_x.clips()
+        || style.overflow_y.clips()
+        || matches!(
+            style.display,
+            Display::InlineBlock
+                | Display::Table
+                | Display::InlineTable
+                | Display::TableCell
+                | Display::TableCaption
+                | Display::Flex
+        )
 }
 
 impl Ctx<'_> {
+    /// The room the floats take on a line that starts at document `y`, of a
+    /// block spanning `x0..x1`: from its left edge, and from its right one.
+    fn float_inset(&self, y: f32, x0: f32, x1: f32) -> (f32, f32) {
+        let (mut left, mut right) = (0.0f32, 0.0f32);
+        for f in &self.floats {
+            if y >= f.y && y < f.y + f.h && f.x < x1 && f.x + f.w > x0 {
+                if f.left {
+                    left = left.max(f.x + f.w - x0);
+                } else {
+                    right = right.max(x1 - f.x);
+                }
+            }
+        }
+        (left.max(0.0), right.max(0.0))
+    }
+
+    /// The first place at or below `y` where the floats leave `w` of a line
+    /// spanning `x0..x1`.
+    fn float_spot(&self, y: f32, w: f32, x0: f32, x1: f32) -> f32 {
+        let mut at = y;
+        loop {
+            let (left, right) = self.float_inset(at, x0, x1);
+            if x1 - x0 - left - right + 0.01 >= w {
+                return at;
+            }
+            // below the lowest edge of the floats in the way
+            let next = self
+                .floats
+                .iter()
+                .filter(|f| at >= f.y && at < f.y + f.h && f.x < x1 && f.x + f.w > x0)
+                .map(|f| f.y + f.h)
+                .fold(f32::INFINITY, f32::min);
+            if !next.is_finite() {
+                return at;
+            }
+            at = next;
+        }
+    }
+
+    /// The lowest edge of the floats on the sides `clear` names, when any.
+    fn cleared_y(&self, clear: Clear) -> Option<f32> {
+        self.floats
+            .iter()
+            .filter(|f| {
+                matches!(clear, Clear::Both)
+                    || (f.left && clear == Clear::Left)
+                    || (!f.left && clear == Clear::Right)
+            })
+            .map(|f| f.y + f.h)
+            .reduce(f32::max)
+    }
+
     fn spec_for(&self, style: &ComputedStyle) -> FontSpec {
         FontSpec {
             size_px: style.font_size * self.scale,
@@ -578,6 +667,7 @@ pub fn layout(
         fixed_boxes: Vec::new(),
         absolute: Vec::new(),
         alt_images: Vec::new(),
+        floats: Vec::new(),
     };
     ctx.set_root_font(dom_root);
     let built = build_tree(dom_root, None, 0, &mut ctx);
@@ -1522,6 +1612,16 @@ fn layout_box(
         b.flow = new_flow;
     }
 
+    // the floats inside a box that starts a formatting context of its own
+    // are nobody else's to keep clear of: they are laid out in a context
+    // of their own, put back when the box is done
+    let bfc = establishes_bfc(&b.style);
+    let outer_floats = if bfc {
+        std::mem::take(&mut ctx.floats)
+    } else {
+        Vec::new()
+    };
+
     if b.style.display.is_table() {
         let inner_h = table::layout_table(b, width, explicit_h, bx, by, ctx);
         b.rect.h = inner_h;
@@ -1554,8 +1654,14 @@ fn layout_box(
             match item {
                 Flow::Inline(seg) => {
                     let atoms = &b.inline_segments[*seg];
-                    let (mut lines, lines_h, mut inline_boxes) =
-                        build_lines(atoms, width - marker_w, bx + marker_w, &b.style, ctx);
+                    let (mut lines, lines_h, mut inline_boxes) = build_lines(
+                        atoms,
+                        width - marker_w,
+                        bx + marker_w,
+                        inner_y,
+                        &b.style,
+                        ctx,
+                    );
                     for line in &mut lines {
                         line.y += inner_y;
                     }
@@ -1568,15 +1674,32 @@ fn layout_box(
                     inline_blocks.extend(inline_boxes);
                 }
                 Flow::Block(ci) => {
-                    layout_box(
-                        &mut children[*ci],
-                        width,
-                        explicit_h,
-                        None,
-                        bx,
-                        &mut inner_y,
-                        ctx,
-                    );
+                    let (float, clear) = (children[*ci].style.float, children[*ci].style.clear);
+                    if float != Float::None {
+                        lay_float(
+                            &mut children[*ci],
+                            float,
+                            width,
+                            explicit_h,
+                            bx,
+                            inner_y,
+                            ctx,
+                        );
+                    } else {
+                        // `clear`: below the floats that came before it
+                        if let Some(below) = ctx.cleared_y(clear) {
+                            inner_y = inner_y.max(below);
+                        }
+                        layout_box(
+                            &mut children[*ci],
+                            width,
+                            explicit_h,
+                            None,
+                            bx,
+                            &mut inner_y,
+                            ctx,
+                        );
+                    }
                 }
                 // out of the flow: it takes no room, but where it stood is
                 // where it goes when no offset says otherwise
@@ -1600,6 +1723,13 @@ fn layout_box(
         // after the blocks of the flow: painted with them, at their level
         b.children.extend(inline_blocks);
         b.all_lines = all_lines;
+        // a box that holds its own floats is as tall as they reach; in any
+        // other box they hang below the flow, as they do in a browser
+        if bfc {
+            if let Some(low) = ctx.floats.iter().map(|f| f.y + f.h).reduce(f32::max) {
+                inner_y = inner_y.max(low);
+            }
+        }
         let inner_h = ctx.clamp_height(b, inner_y - by, explicit_h, width, containing_h);
         b.rect.h = inner_h;
         *y_top +=
@@ -1630,6 +1760,9 @@ fn layout_box(
     if holds_absolute(&b.style) {
         let of = padding_box(b);
         place_absolute(b, ctx.absolute.split_off(mark), of, ctx);
+    }
+    if bfc {
+        ctx.floats = outer_floats;
     }
     b.scroll_extent = scroll_extent(b);
 }
@@ -1704,6 +1837,8 @@ fn rect_union(a: Rect, b: Rect) -> Rect {
 #[derive(Clone, Copy)]
 struct LineRule {
     width: f32,
+    /// Where a line of the block starts, beside whatever floats are there.
+    x_start: f32,
     /// The least height a line takes: the author's `line-height`.
     lh_min: f32,
     x_height: f32,
@@ -1717,6 +1852,10 @@ struct Pending {
     /// How each run sits on the line: by its shift, or against the finished line.
     aligns: Vec<VAlign>,
     cur_x: f32,
+    /// Where this line starts, and how much room it has: the block's width
+    /// less what the floats take at its height.
+    x0: f32,
+    width: f32,
     /// The cursor after the last word, image or inline-block: a space that
     /// trails is not part of what a justified line must stretch.
     content_x: f32,
@@ -1777,6 +1916,32 @@ impl Pending {
         }
     }
 
+    /// Start a line at `y` of a block whose lines begin at the document
+    /// `y_doc`: beside the floats that are there at `x_start`, and below
+    /// them (moving `y`) when they leave the line no room.
+    fn begin(&mut self, y: &mut f32, ctx: &Ctx, y_doc: f32, x_start: f32, width: f32) {
+        let mut top = y_doc + *y;
+        let (mut left, mut right) = ctx.float_inset(top, x_start, x_start + width);
+        while width - left - right < 1.0 {
+            let next = ctx
+                .floats
+                .iter()
+                .filter(|f| {
+                    top >= f.y && top < f.y + f.h && f.x < x_start + width && f.x + f.w > x_start
+                })
+                .map(|f| f.y + f.h)
+                .fold(f32::INFINITY, f32::min);
+            if !next.is_finite() {
+                break;
+            }
+            top = next;
+            *y = top - y_doc;
+            (left, right) = ctx.float_inset(top, x_start, x_start + width);
+        }
+        self.x0 = x_start + left;
+        self.width = (width - left - right).max(1.0);
+    }
+
     /// End the line: align it and advance `y`. `None` when it holds nothing.
     /// A justified `align` stretches a line that wrapped (`justify`), never
     /// the last line of a block.
@@ -1789,14 +1954,14 @@ impl Pending {
         }
         let shift = match rule.align {
             TextAlign::Left | TextAlign::Justify => 0.0,
-            TextAlign::Center => ((rule.width - self.cur_x) / 2.0).max(0.0),
-            TextAlign::Right => (rule.width - self.cur_x).max(0.0),
+            TextAlign::Center => ((self.width - self.cur_x) / 2.0).max(0.0),
+            TextAlign::Right => (self.width - self.cur_x).max(0.0),
         };
         // the room left over on a justified line, shared by the gaps between
         // its runs (a trailing space is not part of what must reach the edge)
         let gaps = self.runs.len().saturating_sub(1);
         let stretch = if justify && rule.align == TextAlign::Justify && gaps > 0 {
-            (rule.width - self.content_x).max(0.0) / gaps as f32
+            (self.width - self.content_x).max(0.0) / gaps as f32
         } else {
             0.0
         };
@@ -1847,13 +2012,16 @@ fn run_inline_mut(run: &mut PositionedRun) -> &mut InlinePaint {
     }
 }
 
-/// Pack atoms into lines of `line_width` that start at `x_start`; returns the
-/// lines, their total height, and the inline-blocks on them, in the order
-/// their runs come, placed where those runs are (from a top of 0).
+/// Pack atoms into lines of `line_width` that start at `x_start`, on a block
+/// whose lines begin at the document `y_doc`; returns the lines, their total
+/// height, and the inline-blocks on them, in the order their runs come,
+/// placed where those runs are (from a top of 0). A line keeps clear of the
+/// floats beside it.
 fn build_lines(
     atoms: &[Atom],
     line_width: f32,
     x_start: f32,
+    y_doc: f32,
     style: &ComputedStyle,
     ctx: &mut Ctx,
 ) -> (Vec<LineBox>, f32, Vec<LayoutBox>) {
@@ -1868,6 +2036,7 @@ fn build_lines(
     let x_height = 0.5 * style.font_size * ctx.scale;
     let rule = LineRule {
         width: line_width,
+        x_start,
         lh_min,
         x_height,
         align: style.text_align,
@@ -1878,12 +2047,13 @@ fn build_lines(
     let mut lines: Vec<LineBox> = Vec::new();
     let mut boxes: Vec<LayoutBox> = Vec::new();
     let mut y = 0.0f32;
+    pending.begin(&mut y, ctx, y_doc, x_start, line_width);
     for atom in atoms {
         match atom {
             Atom::Break => {
                 let blank = pending.runs.is_empty();
                 // the line ends whether or not it holds anything
-                flush_into(&mut pending, &mut lines, &mut y, rule, false);
+                flush_into(&mut pending, &mut lines, &mut y, rule, false, ctx, y_doc);
                 if blank {
                     // a break on an empty line leaves a blank line behind
                     // (a<br><br>b, empty lines in <pre>)
@@ -1897,6 +2067,8 @@ fn build_lines(
                     });
                     y += h;
                 }
+                // the next line starts where this one ended
+                pending.begin(&mut y, ctx, y_doc, x_start, line_width);
             }
             Atom::Space {
                 spec,
@@ -1914,7 +2086,7 @@ fn build_lines(
                 if *preserved {
                     // a preserved space at the end of a full line hangs: its
                     // background shows, but it is not measured
-                    let full = pending.cur_x > 0.0 && pending.cur_x + w > line_width;
+                    let full = pending.cur_x > 0.0 && pending.cur_x + w > pending.width;
                     if pending.hung || full {
                         if !pending.hung {
                             pending.extend(*owner, w);
@@ -1930,9 +2102,9 @@ fn build_lines(
             Atom::Word(word) => {
                 // a `nowrap` word sticks to the atom before it from the same element
                 let stick = word.nowrap && pending.nowrap_tail;
-                let breaks = must_break(&pending, wraps, stick, word.shaped.width, line_width);
+                let breaks = must_break(&pending, wraps, stick, word.shaped.width, pending.width);
                 if breaks {
-                    flush_into(&mut pending, &mut lines, &mut y, rule, true);
+                    flush_into(&mut pending, &mut lines, &mut y, rule, true, ctx, y_doc);
                 }
                 let shift = word.inline.shift;
                 pending.ascent = pending.ascent.max(word.shaped.baseline_y + shift);
@@ -1943,7 +2115,7 @@ fn build_lines(
                 let mut inline = word.inline;
                 inline.bg_w = word.shaped.width;
                 pending.runs.push(PositionedRun {
-                    x: x_start + pending.cur_x,
+                    x: pending.x0 + pending.cur_x,
                     width: word.shaped.width,
                     run: Run::Text {
                         shaped: word.shaped.clone(),
@@ -1971,8 +2143,8 @@ fn build_lines(
             } => {
                 let img_h = (*h).max(16.0 * ctx.scale);
                 let stick = *nowrap && pending.nowrap_tail;
-                if must_break(&pending, wraps, stick, *w, line_width) {
-                    flush_into(&mut pending, &mut lines, &mut y, rule, true);
+                if must_break(&pending, wraps, stick, *w, pending.width) {
+                    flush_into(&mut pending, &mut lines, &mut y, rule, true, ctx, y_doc);
                 }
                 pending.ascent = pending.ascent.max(img_h + inline.shift);
                 pending.descent = pending.descent.max(-(inline.shift));
@@ -1980,7 +2152,7 @@ fn build_lines(
                 let mut inline = *inline;
                 inline.bg_w = *w;
                 pending.runs.push(PositionedRun {
-                    x: x_start + pending.cur_x,
+                    x: pending.x0 + pending.cur_x,
                     width: *w,
                     run: Run::Image {
                         node_id: *node_id,
@@ -2009,11 +2181,11 @@ fn build_lines(
                 // its side margins take room on the line too
                 let bb = laid.border_box();
                 let advance = laid.margin.left + bb.w + laid.margin.right;
-                if must_break(&pending, wraps, false, advance, line_width) {
-                    flush_into(&mut pending, &mut lines, &mut y, rule, true);
+                if must_break(&pending, wraps, false, advance, pending.width) {
+                    flush_into(&mut pending, &mut lines, &mut y, rule, true, ctx, y_doc);
                 }
                 // after the break, if there was one: where the line starts now
-                let x = x_start + pending.cur_x;
+                let x = pending.x0 + pending.cur_x;
                 // its baseline sits on the line's, raised or lowered as it says
                 let (h, baseline, shift) = (bb.h, inline_baseline(&laid), *shift);
                 pending.ascent = pending.ascent.max(baseline + shift);
@@ -2049,7 +2221,7 @@ fn build_lines(
             }
         }
     }
-    flush_into(&mut pending, &mut lines, &mut y, rule, false);
+    flush_into(&mut pending, &mut lines, &mut y, rule, false, ctx, y_doc);
     // each inline-block goes where its run is: its border box's left past
     // its margin, its baseline (shift applied) on the line's
     let mut boxes = boxes.into_iter();
@@ -2111,19 +2283,23 @@ fn must_break(pending: &Pending, wraps: bool, stick: bool, width: f32, line_widt
     pending.hung || (wraps && !stick && pending.cur_x > 0.0 && pending.cur_x + width > line_width)
 }
 
-/// End the line in `pending`, and start the next one.
+/// End the line in `pending`, and start the next one where this one ended,
+/// beside the floats that are there.
 fn flush_into(
     pending: &mut Pending,
     lines: &mut Vec<LineBox>,
     y: &mut f32,
     rule: LineRule,
     justify: bool,
+    ctx: &Ctx,
+    y_doc: f32,
 ) {
     if let Some(line) = pending.take_line(y, rule, justify) {
         lines.push(line);
     } else {
         *pending = Pending::default();
     }
+    pending.begin(y, ctx, y_doc, rule.x_start, rule.width);
 }
 
 // ---------------------------------------------------------------- tests
@@ -2759,6 +2935,75 @@ mod tests {
             "width/height attributes give the image its size"
         );
     }
+}
+
+/// Lay the floated box `b` out beside the floats already in the context,
+/// starting at the flow's `y` (document px), in a block whose content spans
+/// `x..x + width`: as wide as its content needs or as it says, at the left
+/// or the right edge of the room the other floats leave, and on the
+/// context's list of floats from then on. The flow itself does not move.
+#[allow(clippy::too_many_arguments)]
+fn lay_float(
+    b: &mut LayoutBox,
+    float: Float,
+    width: f32,
+    containing_h: Option<f32>,
+    x: f32,
+    y: f32,
+    ctx: &mut Ctx,
+) {
+    let style = b.style.clone();
+    let font = style.font_size;
+    let margin = style.used_margin();
+    let side =
+        |m: &Option<CalcLength>| m.as_ref().map_or(0.0, |m| ctx.resolve_used(m, font, width));
+    let (ml, mr, mt) = (side(&margin.left), side(&margin.right), side(&margin.top));
+    // `clear` on a float puts it below the floats that came before it
+    let mut top = y + mt;
+    if let Some(below) = ctx.cleared_y(style.clear) {
+        top = top.max(below);
+    }
+    // shrink to fit: what the content needs, or the `width` it declares
+    let fit = fitted_width(b, width, ctx);
+    let frame = ctx.frame_width(&style, width);
+    let declared = style
+        .used_width()
+        .map(|w| ctx.resolve_used(&w, font, width))
+        .map(|d| {
+            if style.box_sizing == BoxSizing::BorderBox {
+                d
+            } else {
+                d + frame
+            }
+        });
+    let border_w = fit.map_or(declared.unwrap_or(0.0), |c| c + frame);
+    let outer = border_w + ml + mr;
+    let (x0, x1) = (x, x + width);
+    let top = ctx.float_spot(top, outer, x0, x1);
+    let (left, right) = ctx.float_inset(top, x0, x1);
+    let border_x = if float == Float::Left {
+        x0 + left + ml
+    } else {
+        x1 - right - mr - border_w
+    };
+    let mut scratch = top - mt;
+    layout_box(
+        b,
+        width,
+        containing_h,
+        fit,
+        border_x - ml,
+        &mut scratch,
+        ctx,
+    );
+    let bb = b.border_box();
+    ctx.floats.push(FloatBox {
+        left: float == Float::Left,
+        x: bb.x,
+        y: bb.y,
+        w: bb.w,
+        h: bb.h,
+    });
 }
 
 /// Translate a laid-out subtree (used by column justify, and by the flex
@@ -4055,6 +4300,209 @@ mod iter1_tests {
         let s = uf_css::compute_styles(&el, uf_css::ua_stylesheet(), &[&sheet], None, 800.0);
         assert_eq!(s.text_transform, uf_css::TextTransform::Uppercase);
         assert!(s.max_width.is_some());
+    }
+}
+
+#[cfg(test)]
+mod float_tests {
+    use super::*;
+    use uf_dom::{append_child, append_text, Node, NodeKind};
+
+    fn el(tag: &str, style: &str, text: &str) -> NodeRef {
+        let n = Node::element(tag);
+        if let NodeKind::Element(e) = &mut n.borrow_mut().kind {
+            e.set_attr("style", style);
+        }
+        if !text.is_empty() {
+            append_text(&n, text);
+        }
+        n
+    }
+
+    fn lay(children: &[NodeRef]) -> LayoutResult {
+        let doc = Node::new(NodeKind::Document);
+        let html = Node::element("html");
+        let body = Node::element("body");
+        append_child(&doc, html.clone());
+        append_child(&html, body.clone());
+        for c in children {
+            append_child(&body, c.clone());
+        }
+        let mut text = TextSystem::new();
+        layout(&doc, &[], 400.0, 600.0, 1.0, &mut text, &HashMap::new())
+    }
+
+    /// The box laid out for `node` under `root`.
+    fn find<'a>(root: &'a LayoutBox, node: &NodeRef) -> Option<&'a LayoutBox> {
+        let id = node.borrow().id;
+        let mut found = None;
+        root.walk(&mut |b| {
+            if b.node_id == id {
+                found = Some(b);
+            }
+        });
+        found
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.6
+    }
+
+    const WORDS: &str = "one two three four five six seven eight nine ten eleven twelve thirteen";
+
+    #[test]
+    fn text_wraps_beside_a_float_and_the_float_leaves_the_flow() {
+        // <div style="width: 320px"><span style="float: left; width: 100px; height: 50px"/>
+        //   one two three ... </div><p>after</p>
+        let float = el("span", "float: left; width: 100px; height: 50px", "");
+        let text = el("div", "width: 320px", "");
+        append_child(&text, float.clone());
+        append_text(&text, WORDS);
+        let after = el("p", "", "after");
+        let r = lay(&[text.clone(), after.clone()]);
+        let root = r.root.as_ref().unwrap();
+        let (t, f, a) = (
+            find(root, &text).unwrap(),
+            find(root, &float).unwrap(),
+            find(root, &after).unwrap(),
+        );
+        let fb = f.border_box();
+        assert!(
+            close(fb.x, t.rect.x) && close(fb.y, t.rect.y),
+            "{fb:?} {:?}",
+            t.rect
+        );
+        assert!(close(fb.w, 100.0) && close(fb.h, 50.0), "{fb:?}");
+        // an inline element floated is laid out as a block of its own
+        assert_eq!(f.style.display, Display::Block);
+        // the lines beside it start after it, the lines below it at the edge
+        let lines = &t.all_lines;
+        assert!(lines.len() >= 3, "{} lines", lines.len());
+        for line in lines {
+            let beside = line.y < fb.y + fb.h;
+            let x0 = line.runs[0].x;
+            assert!(
+                if beside {
+                    close(x0, fb.x + fb.w)
+                } else {
+                    close(x0, t.rect.x)
+                },
+                "line at {} starts at {x0}",
+                line.y - t.rect.y
+            );
+        }
+        // a plain block does not hold its floats: what follows sits at once
+        // below the text, whatever the float reaches to
+        assert!(a.border_box().y >= lines.last().unwrap().y);
+    }
+
+    #[test]
+    fn a_context_of_its_own_holds_its_floats() {
+        // <div style="overflow: hidden"><div style="float: left; height: 50px; width: 40px"/></div>
+        let float = el("div", "float: left; height: 50px; width: 40px", "");
+        let holder = el("div", "overflow: hidden", "");
+        append_child(&holder, float.clone());
+        let after = el("p", "", "after");
+        let r = lay(&[holder.clone(), after.clone()]);
+        let root = r.root.as_ref().unwrap();
+        let (h, a) = (find(root, &holder).unwrap(), find(root, &after).unwrap());
+        assert!(close(h.rect.h, 50.0), "{}", h.rect.h);
+        // (the paragraph's own margin sits between: its margin edge, not its border)
+        assert!(close(a.rect.y - a.margin.top, h.rect.y + 50.0));
+        // a plain block's floats hang below it, as they do in a browser
+        let holder = el("div", "", "");
+        append_child(&holder, float.clone());
+        let r = lay(&[holder.clone(), after.clone()]);
+        let root = r.root.as_ref().unwrap();
+        let (h, f, a) = (
+            find(root, &holder).unwrap(),
+            find(root, &float).unwrap(),
+            find(root, &after).unwrap(),
+        );
+        assert!(close(h.rect.h, 0.0), "{}", h.rect.h);
+        assert!(close(f.border_box().y, h.rect.y));
+        assert!(
+            close(a.rect.y - a.margin.top, h.rect.y),
+            "nothing made room for the float"
+        );
+    }
+
+    #[test]
+    fn floats_line_up_and_wrap_onto_the_next_row() {
+        // three floats of 150px in a 320px row that holds them, then a right one
+        let holder = el("div", "overflow: hidden; width: 320px", "");
+        let lefts: Vec<NodeRef> = (0..3)
+            .map(|i| {
+                el(
+                    "div",
+                    &format!("float: left; width: 150px; height: {}px", 20 + i * 10),
+                    "",
+                )
+            })
+            .collect();
+        for l in &lefts {
+            append_child(&holder, l.clone());
+        }
+        let right = el("div", "float: right; width: 60px; height: 30px", "");
+        append_child(&holder, right.clone());
+        let r = lay(std::slice::from_ref(&holder));
+        let root = r.root.as_ref().unwrap();
+        let (h, right) = (find(root, &holder).unwrap(), find(root, &right).unwrap());
+        let bbs: Vec<Rect> = lefts
+            .iter()
+            .map(|l| find(root, l).unwrap().border_box())
+            .collect();
+        assert!(close(bbs[0].x, h.rect.x) && close(bbs[0].y, h.rect.y));
+        assert!(close(bbs[1].x, bbs[0].x + bbs[0].w), "beside the first");
+        // the third does not fit beside two: below them
+        assert!(
+            close(bbs[2].x, h.rect.x) && close(bbs[2].y, bbs[0].y + 30.0),
+            "{:?}",
+            bbs[2]
+        );
+        // the right one does not fit on the first row either (150 + 150 + 60
+        // is more than the row): below it, at the right edge
+        let rb = right.border_box();
+        assert!(
+            close(rb.x + rb.w, h.rect.x + h.rect.w) && close(rb.y, bbs[0].y + 30.0),
+            "{rb:?}"
+        );
+        // the holder is as tall as the floats reach
+        assert!(close(h.rect.h, 30.0 + 40.0), "{}", h.rect.h);
+    }
+
+    #[test]
+    fn clear_puts_a_box_below_the_floats() {
+        // <div style="overflow: hidden"><div style="float: left; height: 40px"/>
+        //   <div style="clear: both; height: 10px" id="cleared"/></div>
+        let float = el("div", "float: left; height: 40px; width: 30px", "");
+        let cleared = el("div", "clear: both; height: 10px", "");
+        let holder = el("div", "overflow: hidden", "");
+        append_child(&holder, float.clone());
+        append_child(&holder, cleared.clone());
+        let r = lay(std::slice::from_ref(&holder));
+        let root = r.root.as_ref().unwrap();
+        let (h, f, c) = (
+            find(root, &holder).unwrap(),
+            find(root, &float).unwrap(),
+            find(root, &cleared).unwrap(),
+        );
+        assert!(close(c.border_box().y, f.border_box().y + 40.0));
+        assert!(close(h.rect.h, 50.0), "{}", h.rect.h);
+        // without `clear` the box is laid out over the float, from the top
+        let plain = el("div", "height: 10px", "");
+        let holder = el("div", "overflow: hidden", "");
+        append_child(&holder, float.clone());
+        append_child(&holder, plain.clone());
+        let r = lay(std::slice::from_ref(&holder));
+        let root = r.root.as_ref().unwrap();
+        let (h, p) = (find(root, &holder).unwrap(), find(root, &plain).unwrap());
+        assert!(close(p.border_box().y, h.rect.y));
+        assert!(
+            close(h.rect.h, 40.0),
+            "tall as the float that hangs below the box: {}",
+            h.rect.h
+        );
     }
 }
 

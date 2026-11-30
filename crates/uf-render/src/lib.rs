@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use tiny_skia::Pixmap;
-use uf_css::{Color, LinearGradient, Visibility};
+use uf_css::{Color, Display, Float, LinearGradient, Position, Visibility};
 use uf_dom::NodeId;
 use uf_layout::{LayoutBox, LayoutResult, LineBox, Rect, Run};
 use uf_text::{FamilyKind, FontSpec, TextSystem};
@@ -981,32 +981,55 @@ fn paint_box_inner(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, sc
     painter.clip = outer;
 }
 
-/// A box's content: the children that stack below the inline content, then
-/// the lines, then the other children, lower levels first.
+/// A box's content, in the order CSS 2.1's Appendix E paints it: the
+/// children that stack below it by `z-index`, then — at the content's own
+/// level — the in-flow blocks in tree order, the floats, the lines and the
+/// inline-blocks on them, and the positioned boxes; then the levels above.
 fn paint_content(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, scroll_y: f32) {
-    // the usual case: every child at level 0, in tree order
-    if b.children.iter().all(|c| c.z_index == 0) {
-        for line in &b.all_lines {
-            paint_line(painter, line, pixmap, scroll_y);
-        }
-        for child in &b.children {
-            paint_box(painter, child, pixmap, scroll_y);
-        }
-        return;
-    }
     let mut order: Vec<usize> = (0..b.children.len()).collect();
     // a stable sort keeps the children of one level in tree order
     order.sort_by_key(|&i| b.children[i].z_index);
     // `partition_point` counts the elements its predicate is true for, so it
     // must be true for the levels below the content: the negative ones
     let below = order.partition_point(|&i| b.children[i].z_index < 0);
+    let own_end = order.partition_point(|&i| b.children[i].z_index <= 0);
+    let own = &order[below..own_end];
+    let is_float = |c: &LayoutBox| c.style.float != Float::None;
+    let is_inline =
+        |c: &LayoutBox| matches!(c.style.display, Display::InlineBlock | Display::InlineTable);
+    let is_positioned = |c: &LayoutBox| {
+        matches!(
+            c.style.position,
+            Position::Relative | Position::Absolute | Position::Fixed
+        )
+    };
+    fn paint_kept(
+        painter: &mut Painter,
+        b: &LayoutBox,
+        pixmap: &mut Pixmap,
+        scroll_y: f32,
+        own: &[usize],
+        keep: impl Fn(&LayoutBox) -> bool,
+    ) {
+        for &i in own.iter().filter(|&&i| keep(&b.children[i])) {
+            paint_box(painter, &b.children[i], pixmap, scroll_y);
+        }
+    }
     for &i in &order[..below] {
         paint_box(painter, &b.children[i], pixmap, scroll_y);
     }
+    paint_kept(painter, b, pixmap, scroll_y, own, |c| {
+        !is_float(c) && !is_inline(c) && !is_positioned(c)
+    });
+    paint_kept(painter, b, pixmap, scroll_y, own, is_float);
     for line in &b.all_lines {
         paint_line(painter, line, pixmap, scroll_y);
     }
-    for &i in &order[below..] {
+    paint_kept(painter, b, pixmap, scroll_y, own, |c| {
+        is_inline(c) && !is_positioned(c)
+    });
+    paint_kept(painter, b, pixmap, scroll_y, own, is_positioned);
+    for &i in &order[own_end..] {
         paint_box(painter, &b.children[i], pixmap, scroll_y);
     }
 }
