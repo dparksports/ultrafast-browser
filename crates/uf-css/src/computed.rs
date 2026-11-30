@@ -9,6 +9,7 @@
 //! is kept in the `calc` field, in the slot of its property, and the `used_*`
 //! accessors of `ComputedStyle` read the plain field and its shadow as one.
 
+use crate::grid::GridLine;
 use crate::parser::{components, parse_declarations, parse_value};
 use crate::parser::{SelectorTarget, Specificity, Stylesheet};
 use crate::values::{
@@ -27,6 +28,9 @@ pub enum Display {
     InlineBlock,
     ListItem,
     Flex,
+    /// A grid: its items share a grid of tracks. (`inline-grid` computes to
+    /// this too, and lays out in a block of its own.)
+    Grid,
     /// A table: its rows' cells share a grid of columns.
     Table,
     /// A table laid out in a line, like an inline-block.
@@ -475,6 +479,17 @@ pub struct ComputedStyle {
     pub border_spacing: (Length, Length),
     pub float: Float,
     pub clear: Clear,
+    pub grid_template_columns: Vec<crate::grid::TemplatePart>,
+    pub grid_template_rows: Vec<crate::grid::TemplatePart>,
+    pub grid_auto_columns: crate::grid::Track,
+    pub grid_auto_rows: crate::grid::Track,
+    pub grid_auto_flow: crate::grid::GridAutoFlow,
+    /// `grid-column` and `grid-row`: where an item starts and ends.
+    pub grid_column: (crate::grid::GridLine, crate::grid::GridLine),
+    pub grid_row: (crate::grid::GridLine, crate::grid::GridLine),
+    /// `justify-items`: the default for the items along their track.
+    pub justify_items: AlignItems,
+    pub justify_self: Option<AlignItems>,
     pub border_radius: Option<Length>,
     pub background_image: Option<String>,
     pub opacity: f32,
@@ -558,6 +573,21 @@ impl Default for ComputedStyle {
             border_spacing: (zero_px(), zero_px()),
             float: Float::None,
             clear: Clear::None,
+            grid_template_columns: Vec::new(),
+            grid_template_rows: Vec::new(),
+            grid_auto_flow: crate::grid::GridAutoFlow::Row,
+            grid_column: (GridLine::Auto, GridLine::Auto),
+            grid_row: (GridLine::Auto, GridLine::Auto),
+            justify_self: None,
+            grid_auto_columns: crate::grid::Track {
+                min: crate::grid::TrackSize::Auto,
+                max: crate::grid::TrackSize::Auto,
+            },
+            grid_auto_rows: crate::grid::Track {
+                min: crate::grid::TrackSize::Auto,
+                max: crate::grid::TrackSize::Auto,
+            },
+            justify_items: AlignItems::Stretch,
             gap: None,
             border_radius: None,
             background_image: None,
@@ -784,6 +814,17 @@ struct Partial {
     border_spacing: Option<(Length, Length)>,
     float: Option<Float>,
     clear: Option<Clear>,
+    grid_template_columns: Option<Vec<crate::grid::TemplatePart>>,
+    grid_template_rows: Option<Vec<crate::grid::TemplatePart>>,
+    grid_auto_columns: Option<crate::grid::Track>,
+    grid_auto_rows: Option<crate::grid::Track>,
+    grid_auto_flow: Option<crate::grid::GridAutoFlow>,
+    grid_column_start: Option<crate::grid::GridLine>,
+    grid_column_end: Option<crate::grid::GridLine>,
+    grid_row_start: Option<crate::grid::GridLine>,
+    grid_row_end: Option<crate::grid::GridLine>,
+    justify_items: Option<AlignItems>,
+    justify_self: Option<AlignItems>,
     order: Option<i32>,
     gap: Option<Length>,
     border_radius: Option<Length>,
@@ -1254,6 +1295,21 @@ fn finish(
         border_spacing: p.border_spacing.unwrap_or(def.border_spacing),
         float: p.float.unwrap_or(def.float),
         clear: p.clear.unwrap_or(def.clear),
+        grid_template_columns: p.grid_template_columns.unwrap_or_default(),
+        grid_template_rows: p.grid_template_rows.unwrap_or_default(),
+        grid_auto_columns: p.grid_auto_columns.unwrap_or(def.grid_auto_columns),
+        grid_auto_rows: p.grid_auto_rows.unwrap_or(def.grid_auto_rows),
+        grid_auto_flow: p.grid_auto_flow.unwrap_or(def.grid_auto_flow),
+        grid_column: (
+            p.grid_column_start.unwrap_or(GridLine::Auto),
+            p.grid_column_end.unwrap_or(GridLine::Auto),
+        ),
+        grid_row: (
+            p.grid_row_start.unwrap_or(GridLine::Auto),
+            p.grid_row_end.unwrap_or(GridLine::Auto),
+        ),
+        justify_items: p.justify_items.unwrap_or(def.justify_items),
+        justify_self: p.justify_self,
         order: p.order.unwrap_or(def.order),
         gap: p.gap,
         border_radius: p.border_radius,
@@ -1572,12 +1628,27 @@ fn apply(p: &mut Partial, name: &str, v: &Value, env: &Env<'_>) -> bool {
         }
         // `align-items` and `justify-items`; a flex container has no use for
         // the latter (its items are lined up by `justify-content`)
+        // `align-items` and `justify-items`; a flex container has no use for
+        // the latter (its items are lined up by `justify-content`)
         "place-items" => {
             if let Some(parts) = components(v) {
                 if parts.is_empty() || parts.len() > 2 {
                     return false;
                 }
                 apply(p, "align-items", &parts[0], env);
+                if let Some(justify) = parts.get(1) {
+                    apply(p, "justify-items", justify, env);
+                }
+            }
+        }
+        // `align-self` and `justify-self`
+        "place-self" => {
+            if let Some(parts) = components(v) {
+                if parts.is_empty() || parts.len() > 2 {
+                    return false;
+                }
+                apply(p, "align-self", &parts[0], env);
+                apply(p, "justify-self", parts.get(1).unwrap_or(&parts[0]), env);
             }
         }
         "flex-wrap" => {
@@ -1624,6 +1695,63 @@ fn apply(p: &mut Partial, name: &str, v: &Value, env: &Env<'_>) -> bool {
                 _ => None,
             };
         }
+        "grid-template-columns" => {
+            if let Some(t) = crate::grid::parse_template(v) {
+                p.grid_template_columns = Some(t);
+            }
+        }
+        "grid-template-rows" => {
+            if let Some(t) = crate::grid::parse_template(v) {
+                p.grid_template_rows = Some(t);
+            }
+        }
+        "grid-auto-columns" => {
+            if let Some(t) = crate::grid::parse_track(v) {
+                p.grid_auto_columns = Some(t);
+            }
+        }
+        "grid-auto-rows" => {
+            if let Some(t) = crate::grid::parse_track(v) {
+                p.grid_auto_rows = Some(t);
+            }
+        }
+        "grid-auto-flow" => {
+            if let Some(parts) = components(v) {
+                let known = |part: &Value| matches!(part, Value::Keyword(k) if matches!(k.as_str(), "row" | "column" | "dense"));
+                if parts.is_empty() || parts.len() > 2 || !parts.iter().all(known) {
+                    return false;
+                }
+                let says = |word: &str| {
+                    parts
+                        .iter()
+                        .any(|part| matches!(part, Value::Keyword(k) if k == word))
+                };
+                p.grid_auto_flow = Some(match (says("column"), says("dense")) {
+                    (false, false) => crate::grid::GridAutoFlow::Row,
+                    (true, false) => crate::grid::GridAutoFlow::Column,
+                    (false, true) => crate::grid::GridAutoFlow::RowDense,
+                    (true, true) => crate::grid::GridAutoFlow::ColumnDense,
+                });
+            }
+        }
+        "grid-column" => {
+            if let Some((start, end)) = crate::grid::parse_placement(v) {
+                p.grid_column_start = Some(start);
+                p.grid_column_end = Some(end);
+            }
+        }
+        "grid-row" => {
+            if let Some((start, end)) = crate::grid::parse_placement(v) {
+                p.grid_row_start = Some(start);
+                p.grid_row_end = Some(end);
+            }
+        }
+        "grid-column-start" => set_line(v, &mut p.grid_column_start),
+        "grid-column-end" => set_line(v, &mut p.grid_column_end),
+        "grid-row-start" => set_line(v, &mut p.grid_row_start),
+        "grid-row-end" => set_line(v, &mut p.grid_row_end),
+        "justify-items" => p.justify_items = crate::grid::parse_align(v),
+        "justify-self" => p.justify_self = crate::grid::parse_align(v),
         "clear" => {
             if let Value::Keyword(k) = v {
                 p.clear = match k.as_str() {
@@ -1916,6 +2044,25 @@ fn reset(p: &mut Partial, property: &str, s: &ComputedStyle) -> bool {
         "vertical-align" => p.vertical_align = Some(s.vertical_align),
         "float" => p.float = Some(s.float),
         "clear" => p.clear = Some(s.clear),
+        "grid-template-columns" => p.grid_template_columns = Some(s.grid_template_columns.clone()),
+        "grid-template-rows" => p.grid_template_rows = Some(s.grid_template_rows.clone()),
+        "grid-auto-columns" => p.grid_auto_columns = Some(s.grid_auto_columns),
+        "grid-auto-rows" => p.grid_auto_rows = Some(s.grid_auto_rows),
+        "grid-auto-flow" => p.grid_auto_flow = Some(s.grid_auto_flow),
+        "grid-column" => {
+            p.grid_column_start = Some(s.grid_column.0);
+            p.grid_column_end = Some(s.grid_column.1);
+        }
+        "grid-row" => {
+            p.grid_row_start = Some(s.grid_row.0);
+            p.grid_row_end = Some(s.grid_row.1);
+        }
+        "grid-column-start" => p.grid_column_start = Some(s.grid_column.0),
+        "grid-column-end" => p.grid_column_end = Some(s.grid_column.1),
+        "grid-row-start" => p.grid_row_start = Some(s.grid_row.0),
+        "grid-row-end" => p.grid_row_end = Some(s.grid_row.1),
+        "justify-items" => p.justify_items = Some(s.justify_items),
+        "justify-self" => p.justify_self = s.justify_self,
         "text-overflow" => p.text_overflow = Some(s.text_overflow),
         _ => return false,
     }
@@ -1931,6 +2078,7 @@ fn display_from(v: &Value) -> Option<Display> {
             "inline-block" => Display::InlineBlock,
             "list-item" => Display::ListItem,
             "flex" => Display::Flex,
+            "grid" | "inline-grid" => Display::Grid,
             "table" => Display::Table,
             "inline-table" => Display::InlineTable,
             "table-row" => Display::TableRow,
@@ -2205,7 +2353,14 @@ fn apply_flex_shorthand(p: &mut Partial, v: &Value) {
 }
 
 /// `align-items` and `align-self`; `None` for `auto` and anything unknown.
-fn align_from(v: &Value) -> Option<AlignItems> {
+/// `grid-column-start` and friends: one line, when it is one.
+fn set_line(v: &Value, slot: &mut Option<GridLine>) {
+    if let Some((start, _)) = crate::grid::parse_placement(v) {
+        *slot = Some(start);
+    }
+}
+
+pub(crate) fn align_from(v: &Value) -> Option<AlignItems> {
     if let Value::Keyword(k) = v {
         match k.as_str() {
             "stretch" => return Some(AlignItems::Stretch),

@@ -273,6 +273,9 @@ pub(super) fn min_content_width(b: &LayoutBox, containing_w: f32, own: bool, ctx
     if style.display.is_table() {
         return table::intrinsic_width(b, containing_w, false, ctx);
     }
+    if style.display == Display::Grid {
+        return grid::intrinsic_width(b, containing_w, ctx);
+    }
     let font = style.font_size;
     let pad = style.used_padding();
     let frame = (style.border_width.left + style.border_width.right) * ctx.scale

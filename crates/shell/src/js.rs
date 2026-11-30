@@ -2325,6 +2325,7 @@ fn display_css(d: Display) -> &'static str {
         Display::InlineBlock => "inline-block",
         Display::ListItem => "list-item",
         Display::Flex => "flex",
+        Display::Grid => "grid",
         Display::Table => "table",
         Display::InlineTable => "inline-table",
         Display::TableRow => "table-row",
@@ -2604,6 +2605,43 @@ pub fn style_object(style: &ComputedStyle, root_font: f32, used: Option<(f32, f3
                 AlignContent::SpaceEvenly => "space-evenly",
             },
         );
+        // the grid, as it was declared (a browser reports the tracks as laid
+        // out, in pixels)
+        put(
+            "gridTemplateColumns",
+            &uf_css::template_css(&style.grid_template_columns),
+        );
+        put(
+            "gridTemplateRows",
+            &uf_css::template_css(&style.grid_template_rows),
+        );
+        put(
+            "gridAutoFlow",
+            &format!("{:?}{})", style.grid_auto_flow, "").to_lowercase(),
+        );
+        put(
+            "gridAutoColumns",
+            &uf_css::track_css(style.grid_auto_columns),
+        );
+        put("gridAutoRows", &uf_css::track_css(style.grid_auto_rows));
+        put(
+            "gridColumn",
+            &uf_css::placement_css(style.grid_column.0, style.grid_column.1),
+        );
+        put(
+            "gridRow",
+            &uf_css::placement_css(style.grid_row.0, style.grid_row.1),
+        );
+        let align = |a: Option<AlignItems>| match a {
+            None => "auto",
+            Some(AlignItems::Stretch) => "stretch",
+            Some(AlignItems::FlexStart) => "start",
+            Some(AlignItems::Center) => "center",
+            Some(AlignItems::FlexEnd) => "end",
+            Some(AlignItems::Baseline) => "baseline",
+        };
+        put("justifyItems", align(Some(style.justify_items)));
+        put("justifySelf", align(style.justify_self));
         put(
             "gap",
             &style

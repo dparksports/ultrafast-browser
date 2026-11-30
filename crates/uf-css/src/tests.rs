@@ -2613,3 +2613,152 @@ fn fuzz_cascade_does_not_panic() {
         compute_styles(&el, ua_stylesheet(), &[&author], None, 800.0);
     }
 }
+
+#[test]
+fn grid_properties_parse() {
+    use crate::{GridAutoFlow, GridLine, TemplatePart, Track, TrackSize};
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some(
+            "display: grid; grid-template-columns: 100px 1fr repeat(2, minmax(4em, 2fr)); gap: 8px",
+        ),
+    );
+    assert_eq!(s.display, Display::Grid);
+    assert_eq!(s.gap, Some(Length(8.0, LengthUnit::Px)));
+    let columns = &s.grid_template_columns;
+    assert_eq!(columns.len(), 4, "{columns:?}");
+    // a plain length is both the least and the most; `1fr` is `minmax(auto, 1fr)`
+    assert_eq!(
+        columns[0],
+        TemplatePart {
+            track: Track {
+                min: TrackSize::Length(Length(100.0, LengthUnit::Px)),
+                max: TrackSize::Length(Length(100.0, LengthUnit::Px)),
+            },
+            count: Some(1),
+        }
+    );
+    assert_eq!(
+        columns[1],
+        TemplatePart {
+            track: Track {
+                min: TrackSize::Auto,
+                max: TrackSize::Fr(1.0),
+            },
+            count: Some(1),
+        }
+    );
+    assert_eq!(columns[2], columns[3], "`repeat(2, …)` is the track twice");
+    assert_eq!(
+        columns[2].track.min,
+        TrackSize::Length(Length(4.0, LengthUnit::Em))
+    );
+    assert_eq!(columns[2].track.max, TrackSize::Fr(2.0));
+    assert!(s.grid_template_rows.is_empty(), "none, until declared");
+
+    // `auto-fill` repeats by the room: known only at layout
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("grid-template-columns: repeat(auto-fill, minmax(200px, 1fr))"),
+    );
+    assert_eq!(s.grid_template_columns.len(), 1);
+    assert_eq!(s.grid_template_columns[0].count, None);
+    assert_eq!(s.grid_template_columns[0].track.max, TrackSize::Fr(1.0));
+    // what does not parse leaves the last good value alone: a share of the
+    // room is no minimum
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("grid-template-columns: 1fr 1fr; grid-template-columns: minmax(1fr, 2fr)"),
+    );
+    assert_eq!(
+        s.grid_template_columns.len(),
+        2,
+        "{:?}",
+        s.grid_template_columns
+    );
+
+    // placement: a line, a span, both, from the end, and `auto`
+    let place = |css: &str| {
+        let s = cascade_for("div", None, &[], "", Some(css));
+        s.grid_column
+    };
+    assert_eq!(
+        place("grid-column: 2 / span 3"),
+        (GridLine::Line(2), GridLine::Span(3))
+    );
+    assert_eq!(
+        place("grid-column: 1 / -1"),
+        (GridLine::Line(1), GridLine::Line(-1))
+    );
+    assert_eq!(
+        place("grid-column: span 2"),
+        (GridLine::Span(2), GridLine::Auto)
+    );
+    assert_eq!(place("grid-column: 3"), (GridLine::Line(3), GridLine::Auto));
+    assert_eq!(place("grid-column: auto"), (GridLine::Auto, GridLine::Auto));
+    assert_eq!(
+        place("grid-column-end: 4"),
+        (GridLine::Auto, GridLine::Line(4))
+    );
+    assert_eq!(
+        place("grid-column: 1 / -1; grid-column: bogus"),
+        (GridLine::Line(1), GridLine::Line(-1))
+    );
+    let s = cascade_for("div", None, &[], "", Some("grid-row: 2 / 4"));
+    assert_eq!(s.grid_row, (GridLine::Line(2), GridLine::Line(4)));
+
+    // alignment along the track, with grid's own keywords
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("justify-items: start; justify-self: end; place-self: center"),
+    );
+    assert_eq!(s.justify_items, AlignItems::FlexStart);
+    assert_eq!(
+        s.justify_self,
+        Some(AlignItems::Center),
+        "place-self's second keyword"
+    );
+    assert_eq!(s.align_self, Some(AlignItems::Center));
+    let s = cascade_for("div", None, &[], "", Some("place-items: end center"));
+    assert_eq!(s.align_items, AlignItems::FlexEnd);
+    assert_eq!(s.justify_items, AlignItems::Center);
+    // the flow, and the implicit tracks
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("grid-auto-flow: column dense; grid-auto-rows: minmax(20px, auto)"),
+    );
+    assert_eq!(s.grid_auto_flow, GridAutoFlow::ColumnDense);
+    assert_eq!(
+        s.grid_auto_rows.min,
+        TrackSize::Length(Length(20.0, LengthUnit::Px))
+    );
+    assert_eq!(s.grid_auto_rows.max, TrackSize::Auto);
+    // nothing of it is inherited
+    let s = cascade_child("grid-column: 2 / 3; justify-items: center", "span", "");
+    assert_eq!(s.grid_column, (GridLine::Auto, GridLine::Auto));
+    assert_eq!(s.justify_items, AlignItems::Stretch);
+    // and a floated or positioned `inline-grid` lays out as a grid of blocks
+    let s = cascade_for(
+        "span",
+        None,
+        &[],
+        "",
+        Some("display: inline-grid; float: left"),
+    );
+    assert_eq!(s.display, Display::Grid);
+}

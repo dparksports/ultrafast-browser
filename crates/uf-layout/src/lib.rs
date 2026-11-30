@@ -8,6 +8,7 @@
 //! All geometry in device pixels, document coordinates (y grows down).
 
 mod flex;
+mod grid;
 mod table;
 
 use std::collections::HashMap;
@@ -485,6 +486,7 @@ fn establishes_bfc(style: &ComputedStyle) -> bool {
                 | Display::TableCell
                 | Display::TableCaption
                 | Display::Flex
+                | Display::Grid
         )
 }
 
@@ -918,7 +920,8 @@ fn build_tree(
         | Display::TableRow
         | Display::TableRowGroup
         | Display::TableCell
-        | Display::TableCaption => {
+        | Display::TableCaption
+        | Display::Grid => {
             if display == Display::ListItem {
                 lb.marker = Some(marker_for(node));
             }
@@ -1705,6 +1708,11 @@ fn layout_box(
 
     if b.style.display.is_table() {
         let inner_h = table::layout_table(b, width, explicit_h, bx, by, ctx);
+        b.rect.h = inner_h;
+        *y_top +=
+            mt + b.border.top + b.padding.top + inner_h + b.padding.bottom + b.border.bottom + mb;
+    } else if b.style.display == Display::Grid {
+        let inner_h = grid::layout_grid(b, width, explicit_h, bx, by, ctx);
         b.rect.h = inner_h;
         *y_top +=
             mt + b.border.top + b.padding.top + inner_h + b.padding.bottom + b.border.bottom + mb;
@@ -3347,6 +3355,9 @@ fn max_content_width(b: &LayoutBox, containing_w: f32, ctx: &mut Ctx) -> f32 {
     if style.display.is_table() {
         return table::intrinsic_width(b, containing_w, true, ctx);
     }
+    if style.display == Display::Grid {
+        return grid::intrinsic_width(b, containing_w, ctx);
+    }
     let font = style.font_size;
     let pad = style.used_padding();
     let frame = (style.border_width.left + style.border_width.right) * ctx.scale
@@ -4590,6 +4601,237 @@ mod float_tests {
             "tall as the float that hangs below the box: {}",
             h.rect.h
         );
+    }
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::*;
+    use uf_dom::{append_child, append_text, Node, NodeKind};
+
+    fn el(tag: &str, style: &str, text: &str) -> NodeRef {
+        let n = Node::element(tag);
+        if let NodeKind::Element(e) = &mut n.borrow_mut().kind {
+            e.set_attr("style", style);
+        }
+        if !text.is_empty() {
+            append_text(&n, text);
+        }
+        n
+    }
+
+    /// A grid `style`d its own way holding `items`, in a page 400px wide
+    /// (384px of body content).
+    fn lay(style: &str, items: &[NodeRef]) -> (LayoutResult, NodeRef) {
+        let grid = el("div", &format!("display: grid; {style}"), "");
+        for item in items {
+            append_child(&grid, item.clone());
+        }
+        let doc = Node::new(NodeKind::Document);
+        let html = Node::element("html");
+        let body = Node::element("body");
+        append_child(&doc, html.clone());
+        append_child(&html, body.clone());
+        append_child(&body, grid.clone());
+        let mut text = TextSystem::new();
+        let r = layout(&doc, &[], 400.0, 600.0, 1.0, &mut text, &HashMap::new());
+        (r, grid)
+    }
+
+    fn find<'a>(root: &'a LayoutBox, node: &NodeRef) -> Option<&'a LayoutBox> {
+        let id = node.borrow().id;
+        let mut found = None;
+        root.walk(&mut |b| {
+            if b.node_id == id {
+                found = Some(b);
+            }
+        });
+        found
+    }
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.2
+    }
+
+    #[test]
+    fn fr_tracks_share_the_room_by_their_factor() {
+        let (r, grid) = lay(
+            "width: 300px; grid-template-columns: 1fr 2fr; gap: 10px",
+            &[el("div", "", "one"), el("div", "", "two")],
+        );
+        let root = r.root.as_ref().unwrap();
+        let g = find(root, &grid).unwrap();
+        let (a, b) = (&g.children[0].border_box(), &g.children[1].border_box());
+        // 290px to share, 1 : 2, and the items stretch to their tracks
+        assert!(
+            near(a.w, 290.0 / 3.0) && near(b.w, 580.0 / 3.0),
+            "{a:?} {b:?}"
+        );
+        assert!(near(b.x, a.x + a.w + 10.0));
+        assert!(near(a.x, g.rect.x) && near(g.border_box().w, 300.0));
+    }
+
+    #[test]
+    fn items_flow_row_by_row_and_stretch_to_their_row() {
+        // five items in two columns: the second is tall, so the first row is
+        let items = [
+            el("div", "", "a"),
+            el("div", "height: 50px", "b"),
+            el("div", "", "c"),
+            el("div", "", "d"),
+            el("div", "", "e"),
+        ];
+        let (r, grid) = lay("grid-template-columns: 100px 100px; gap: 4px", &items);
+        let root = r.root.as_ref().unwrap();
+        let g = find(root, &grid).unwrap();
+        let bb: Vec<Rect> = g.children.iter().map(LayoutBox::border_box).collect();
+        assert_eq!(bb.len(), 5);
+        assert!(near(bb[0].x, g.rect.x) && near(bb[0].y, g.rect.y));
+        assert!(near(bb[1].x, bb[0].x + 104.0) && near(bb[0].w, 100.0) && near(bb[1].w, 100.0));
+        // the first item stretches to the row the tall one made ...
+        assert!(near(bb[0].h, 50.0), "{}", bb[0].h);
+        // ... the third starts the second row, the fifth the third
+        assert!(
+            near(bb[2].x, bb[0].x) && near(bb[2].y, bb[0].y + 54.0),
+            "{:?}",
+            bb[2]
+        );
+        assert!(near(bb[3].x, bb[1].x) && near(bb[3].y, bb[2].y));
+        assert!(near(bb[4].y, bb[2].y + bb[2].h + 4.0));
+        // and a row of plain text is as tall as its text
+        assert!(
+            near(bb[2].h, bb[2].h) && bb[2].h > 15.0 && bb[2].h < 30.0,
+            "{}",
+            bb[2].h
+        );
+    }
+
+    #[test]
+    fn lines_and_spans_place_items() {
+        // three columns: one item over all of them, one over two, one auto
+        // after it, one on a line of its own
+        let items = [
+            el("div", "grid-column: 1 / -1", "wide"),
+            el("div", "grid-column: span 2", "two"),
+            el("div", "", "three"),
+            el("div", "grid-column: 2; grid-row: 4", "four"),
+        ];
+        let (r, grid) = lay("grid-template-columns: repeat(3, 100px)", &items);
+        let root = r.root.as_ref().unwrap();
+        let g = find(root, &grid).unwrap();
+        let bb: Vec<Rect> = g.children.iter().map(LayoutBox::border_box).collect();
+        assert!(near(bb[0].w, 300.0), "all three columns: {:?}", bb[0]);
+        assert!(
+            near(bb[1].w, 200.0) && near(bb[1].x, bb[0].x),
+            "{:?}",
+            bb[1]
+        );
+        // the auto item goes on after the spanning one, on its row
+        assert!(
+            near(bb[2].x, bb[0].x + 200.0) && near(bb[2].y, bb[1].y) && near(bb[2].w, 100.0),
+            "{bb:?}"
+        );
+        // the empty row before line 4 takes no room: the item follows the
+        // row above it directly
+        assert!(
+            near(bb[3].x, bb[0].x + 100.0) && near(bb[3].y, bb[2].y + bb[2].h),
+            "{bb:?}"
+        );
+    }
+
+    #[test]
+    fn auto_fill_repeats_as_often_as_the_room_allows() {
+        let one = el("div", "", "x");
+        let (r, grid) = lay(
+            "width: 350px; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr))",
+            std::slice::from_ref(&one),
+        );
+        let root = r.root.as_ref().unwrap();
+        let g = find(root, &grid).unwrap();
+        // three of at least 100px fit; being `1fr`, they share the full width
+        assert!(
+            near(g.children[0].border_box().w, 350.0 / 3.0),
+            "{}",
+            g.children[0].border_box().w
+        );
+        let (r, grid) = lay(
+            "width: 250px; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr))",
+            std::slice::from_ref(&one),
+        );
+        let root = r.root.as_ref().unwrap();
+        let g = find(root, &grid).unwrap();
+        assert!(
+            near(g.children[0].border_box().w, 125.0),
+            "{}",
+            g.children[0].border_box().w
+        );
+    }
+
+    #[test]
+    fn items_sit_in_their_area_by_align_and_justify() {
+        // a 100px square cell with an item of 40px in it
+        let items = [
+            el("div", "width: 40px; height: 40px", "s"),
+            el(
+                "div",
+                "width: 40px; height: 40px; justify-self: center; align-self: end",
+                "se",
+            ),
+            el(
+                "div",
+                "width: 40px; height: 40px; justify-self: end; align-self: center",
+                "ec",
+            ),
+        ];
+        let (r, grid) = lay(
+            "grid-template-columns: 100px; grid-template-rows: repeat(3, 100px); width: 100px",
+            &items,
+        );
+        let root = r.root.as_ref().unwrap();
+        let g = find(root, &grid).unwrap();
+        let bb: Vec<Rect> = g.children.iter().map(LayoutBox::border_box).collect();
+        // a sized item keeps its size, at the start of its area
+        assert!(near(bb[0].x, g.rect.x) && near(bb[0].y, g.rect.y) && near(bb[0].w, 40.0));
+        assert!(
+            near(bb[1].x, g.rect.x + 30.0) && near(bb[1].y, g.rect.y + 160.0),
+            "{:?}",
+            bb[1]
+        );
+        assert!(
+            near(bb[2].x, g.rect.x + 60.0) && near(bb[2].y, g.rect.y + 230.0),
+            "{:?}",
+            bb[2]
+        );
+    }
+
+    #[test]
+    fn content_sized_tracks_go_by_their_items() {
+        let long = el("div", "", "mmmmmmmmmmmmmmmm");
+        let (r, grid) = lay(
+            "grid-template-columns: auto 100px; width: 384px",
+            &[long.clone(), el("div", "", "b")],
+        );
+        let root = r.root.as_ref().unwrap();
+        let g = find(root, &grid).unwrap();
+        let (a, b) = (&g.children[0].border_box(), &g.children[1].border_box());
+        assert!(near(b.w, 100.0));
+        let spec = FontSpec {
+            size_px: 16.0,
+            weight: 400,
+            italic: false,
+            family: uf_text::FamilyKind::Sans,
+        };
+        let word = TextSystem::new()
+            .shape_word("mmmmmmmmmmmmmmmm", &spec)
+            .width;
+        assert!(
+            near(a.w, word) && a.w > 150.0,
+            "as wide as its word: {} vs {word}",
+            a.w
+        );
+        assert!(near(b.x, a.x + a.w));
+        // without a width of its own, a grid takes the room there is (block-level)
+        assert!(near(g.border_box().w, 384.0));
     }
 }
 

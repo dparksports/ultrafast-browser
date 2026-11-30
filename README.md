@@ -12,7 +12,7 @@ crates/
 ├── uf-html      HTML5 tokenizer + tree builder (the spec's insertion modes; 87.6% of html5lib)
 ├── uf-css       CSS tokenizer, parser, selectors, cascade, UA stylesheet, custom properties, calc(), media queries
 ├── uf-text      Text shaping via cosmic-text (word-level, cached)
-├── uf-layout    Block + inline layout, inline-block, flexbox, tables, floats, overflow clipping + scroll containers, positioned and sticky boxes
+├── uf-layout    Block + inline layout, inline-block, flexbox, grid, tables, floats, overflow clipping + scroll containers, positioned and sticky boxes
 ├── uf-render    CPU rasterizer (tiny-skia): boxes, borders, gradients, text, images, clipping, stacking
 ├── uf-net       HTTP (reqwest/rustls), file:// and data: URLs, cookie jar, cache, request API, WebSocket codec + transport, storage
 ├── uf-js        ES2020 parser + a tree-walking interpreter (lexer, parser, evaluator)
@@ -104,6 +104,7 @@ committed.
 | M9 | Positioning to the rule (containing block, shrink to fit, scroll range); inline-block; form controls as boxes; scroll containers (`overflow: auto`) | ✅ |
 | M10 | Layout for apps: `text-align: justify`; scroll containers in the window (wheel, hit testing, `scrollTop`); flexbox to the rule; `visibility: hidden` that keeps its room; the static position of absolute boxes | ✅ |
 | M11 | Tables (automatic column sizing, spanning cells, row groups, captions); floats and `clear`; `position: sticky` | ✅ |
+| M12 | Grid: track templates (`fr`, `minmax`, `repeat` incl. `auto-fill`), placement by lines, spans and the flow, `align`/`justify-self` | ✅ |
 
 ## Known limits (by design)
 
