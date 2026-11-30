@@ -239,6 +239,11 @@ pub struct LayoutBox {
     /// box or a flex item, else 0 (`auto`). Among a box's children, lower
     /// paints first and negative paints below the box's own content.
     pub z_index: i32,
+    /// How far the box's content reaches below the top of its content box,
+    /// when the box cuts its overflow off vertically: a scroll container,
+    /// whose content is reached by scrolling up to this less its height.
+    /// `None` for any other box.
+    pub scroll_extent: Option<f32>,
     inline_segments: Vec<Vec<Atom>>,
     flow: Vec<Flow>,
 }
@@ -259,6 +264,7 @@ impl LayoutBox {
             marker: None,
             clip: None,
             z_index: 0,
+            scroll_extent: None,
             inline_segments: Vec::new(),
             flow: Vec::new(),
         }
@@ -309,6 +315,9 @@ pub struct LayoutResult {
     pub content_height: f32,
     pub links: Vec<LinkRect>,
     pub images: Vec<ImageRect>,
+    /// How far each scroll container is scrolled down, in device px, by its
+    /// node id. The host fills it in; painting moves what is inside.
+    pub scrolls: HashMap<NodeId, f32>,
     // position:fixed boxes laid out in viewport coordinates (painted without scroll)
     pub fixed: Vec<LayoutBox>,
     /// device pixels per CSS px: computed styles are CSS px, geometry device px
@@ -561,6 +570,7 @@ pub fn layout(
                 fixed: Vec::new(),
                 links: Vec::new(),
                 images: Vec::new(),
+                scrolls: HashMap::new(),
                 scale,
             }
         }
@@ -612,6 +622,7 @@ pub fn layout(
         links: ctx.links,
         images: ctx.images,
         fixed,
+        scrolls: HashMap::new(),
         scale,
     }
 }
@@ -677,6 +688,7 @@ fn build_tree(
         marker: None,
         clip: None,
         z_index: 0,
+        scroll_extent: None,
         inline_segments: Vec::new(),
         flow: Vec::new(),
     };
@@ -1680,6 +1692,7 @@ fn layout_box(
         let of = padding_box(b);
         place_absolute(b, ctx.absolute.split_off(mark), of, ctx);
     }
+    b.scroll_extent = scroll_extent(b);
 }
 
 /// Register every link and image of a laid-out subtree (its own lines, then
@@ -2924,6 +2937,26 @@ fn holds_absolute(style: &ComputedStyle) -> bool {
         style.position,
         uf_css::Position::Relative | uf_css::Position::Absolute | uf_css::Position::Fixed
     )
+}
+
+/// How far a box's content reaches below the top of its content box, when
+/// the box cuts its overflow off vertically; `None` for any other box.
+/// Lines and in-flow children count (their margin boxes), and so does the
+/// box's bottom padding, as a browser's `scrollHeight` does.
+fn scroll_extent(b: &LayoutBox) -> Option<f32> {
+    // an axis that stays visible spans the unbounded range
+    b.clip.filter(|c| c.h < 2.0 * CLIP_UNBOUNDED).map(|_| {
+        let top = b.rect.y;
+        let mut bottom = top;
+        for line in &b.all_lines {
+            bottom = bottom.max(line.y + line.height);
+        }
+        for child in &b.children {
+            let bb = child.border_box();
+            bottom = bottom.max(bb.y + bb.h + child.margin.bottom);
+        }
+        bottom + b.padding.bottom - top
+    })
 }
 
 /// The padding box of a laid-out box: what its absolutely positioned
@@ -5120,6 +5153,59 @@ mod css_layout_tests {
                 last.x + last.width
             );
         }
+    }
+
+    #[test]
+    fn a_clipping_box_reports_how_far_its_content_reaches() {
+        // <div style="height: 50px; overflow: auto; padding: 4px">
+        //   <div style="height: 200px; margin-bottom: 10px"></div></div>
+        let inner = styled("div", "height: 200px; margin-bottom: 10px");
+        let window = styled("div", "height: 50px; overflow: auto; padding: 4px");
+        append_child(&window, inner.clone());
+        let doc = doc_with(&[&window.clone()]);
+        let mut text = make_text();
+        let r = lay(&doc, 800.0, &mut text, "");
+        let w = box_of(&r, &window).unwrap();
+        assert_eq!(w.rect.h, 50.0, "the declared height, not the content's");
+        // the child's margin box and the box's bottom padding, as scrollHeight
+        assert_eq!(w.scroll_extent, Some(214.0));
+        // a box that shows its content has nothing to scroll to
+        let open = styled("div", "height: 50px");
+        append_child(&open, inner.clone());
+        let doc = doc_with(&[&open.clone()]);
+        let mut text = make_text();
+        let r = lay(&doc, 800.0, &mut text, "");
+        assert_eq!(box_of(&r, &open).unwrap().scroll_extent, None);
+        // an axis left `visible` next to one that clips computes to `auto`,
+        // so it clips (and scrolls) too
+        let sideways = styled(
+            "div",
+            "height: 50px; overflow-x: hidden; overflow-y: visible",
+        );
+        append_child(&sideways, inner.clone());
+        let doc = doc_with(&[&sideways.clone()]);
+        let mut text = make_text();
+        let r = lay(&doc, 800.0, &mut text, "");
+        let s = box_of(&r, &sideways).unwrap();
+        assert!(s.clip.is_some(), "it clips");
+        assert_eq!(
+            s.scroll_extent,
+            Some(210.0),
+            "down as well: no bottom padding"
+        );
+
+        // nested containers each measure their own content
+        let leaf = styled("div", "width: 20px; height: 300px");
+        let nested = styled("div", "height: 60px; overflow: auto; margin: 10px");
+        append_child(&nested, leaf.clone());
+        let outer = styled("div", "height: 60px; overflow: auto");
+        append_child(&outer, nested.clone());
+        let doc = doc_with(&[&outer.clone()]);
+        let mut text = make_text();
+        let r = lay(&doc, 800.0, &mut text, "");
+        let (o, n) = (box_of(&r, &outer).unwrap(), box_of(&r, &nested).unwrap());
+        assert_eq!(o.scroll_extent, Some(80.0), "60 and its 20 of margins");
+        assert_eq!(n.scroll_extent, Some(300.0));
     }
 
     #[test]

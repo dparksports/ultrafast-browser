@@ -3346,6 +3346,9 @@ pub fn element_metrics(b: &Browser, node: &NodeRef) -> BoxMetrics {
         m.scroll_height = m
             .scroll_height
             .max(f64::from(b.content_height() / b.css_scale()));
+    } else if let Some(extent) = b.element_scroll_extent_css(node.borrow().id) {
+        // what a scroll container has to scroll through
+        m.scroll_height = m.scroll_height.max(f64::from(extent));
     }
     m
 }
@@ -3599,11 +3602,14 @@ fn node_get(
             .unwrap_or(Value::Null)),
         "scrollTop" | "scrollLeft" => {
             let page = matches!(tag.as_str(), "html" | "body");
-            let y = if page {
-                with_browser(browser, |b| f64::from(b.scroll_css()))
-            } else {
-                0.0
-            };
+            // the page scroll, or a scroll container's own
+            let y = with_browser(browser, |b| {
+                f64::from(if page {
+                    b.scroll_css()
+                } else {
+                    b.element_scroll_css(node)
+                })
+            });
             Ok(Value::Num(if key == "scrollTop" { y } else { 0.0 }))
         }
 
@@ -4009,9 +4015,16 @@ fn node_set(
         }
         "tabIndex" => set_attr_and_dirty(node, "tabindex", &uf_js::fmt_num(value.num()), js),
         "scrollTop" | "scrollLeft" => {
-            // the page scroll, as `document.documentElement.scrollTop` sees it
-            if matches!(uf_dom::tag_name(node).as_str(), "html" | "body") && key == "scrollTop" {
-                browser.borrow_mut().set_scroll_css(value.num());
+            if key == "scrollTop" {
+                // the page scroll, as `document.documentElement.scrollTop` sees
+                // it, or where a scroll container's content is scrolled to
+                if matches!(uf_dom::tag_name(node).as_str(), "html" | "body") {
+                    browser.borrow_mut().set_scroll_css(value.num());
+                } else {
+                    browser
+                        .borrow_mut()
+                        .set_element_scroll_css(node, value.num());
+                }
                 js.repaint.set(true);
             }
         }
@@ -5595,6 +5608,10 @@ mod tests {
             ),
             ("scrolling tells the page", scrolling_tells_the_page),
             (
+                "scroll containers report their own scroll",
+                scroll_containers_report_their_own_scroll,
+            ),
+            (
                 "timers and animation frames run on later turns",
                 timers_run_on_later_turns,
             ),
@@ -6672,6 +6689,24 @@ mod tests {
         p.eval("window.scrollBy(0, 50); var y = window.scrollY; window.scrollTo(0, 99999); document.documentElement.scrollTop = 20;");
         p.expect("y + '/' + window.scrollY", "250/20");
         p.expect("window.scrollY + '/' + document.body.scrollTop", "20/20");
+    }
+
+    fn scroll_containers_report_their_own_scroll() {
+        let p = Page::new(
+            "<style>body{margin:0}</style>\
+             <div id=\"win\" style=\"height: 100px; overflow: auto\"><div style=\"height: 300px\"></div></div>",
+        );
+        p.expect(
+            "var w = document.getElementById('win'); [w.scrollHeight, w.clientHeight, w.scrollTop].join('/')",
+            "300/100/0",
+        );
+        p.expect("w.scrollTop = 9999; w.scrollTop", "200");
+        p.expect("w.scrollTop = -5; w.scrollTop", "0");
+        p.eval("w.scrollTop = 40;");
+        p.expect("w.scrollTop", "40");
+        // the page itself did not move
+        p.expect("window.scrollY", "0");
+        assert_eq!(p.browser.borrow().scroll, 0.0);
     }
 
     fn timers_run_on_later_turns() {

@@ -588,11 +588,10 @@ impl App {
                 }
             }
         }
-        {
-            let mut b = self.browser.borrow_mut();
-            b.scroll -= dy * scale;
-            b.clamp_scroll();
-        }
+        // the scroll container under the pointer goes first; the page takes
+        // the wheel over when that one is at the end of its range
+        let mut b = self.browser.borrow_mut();
+        b.wheel_scroll(mx, my, -dy * scale);
         self.request_frame();
     }
 

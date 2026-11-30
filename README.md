@@ -12,7 +12,7 @@ crates/
 ├── uf-html      HTML5 tokenizer + tree builder (the spec's insertion modes; 87.6% of html5lib)
 ├── uf-css       CSS tokenizer, parser, selectors, cascade, UA stylesheet, custom properties, calc(), media queries
 ├── uf-text      Text shaping via cosmic-text (word-level, cached)
-├── uf-layout    Block + inline layout, inline-block, flexbox subset, overflow clipping, positioned boxes
+├── uf-layout    Block + inline layout, inline-block, flexbox subset, overflow clipping + scroll containers, positioned boxes
 ├── uf-render    CPU rasterizer (tiny-skia): boxes, borders, gradients, text, images, clipping, stacking
 ├── uf-net       HTTP (reqwest/rustls), file:// and data: URLs, cookie jar, cache, request API, WebSocket codec + transport, storage
 ├── uf-js        ES2020 parser + a tree-walking interpreter (lexer, parser, evaluator)
@@ -101,7 +101,7 @@ committed.
 | M6 | Foundation: document-order scripts, cookies + cache, navigation epochs, script budget, conformance ratchets | ✅ |
 | M7 | Spec HTML tree construction, ES2020 grammar, CSS coverage (custom properties, calc(), media queries, clipping, gradients, stacking), events + focus + DOM API, net groundwork (request API, WebSocket codec, storage) | ✅ |
 | M8 | Network APIs for pages: XMLHttpRequest, WebSocket (its own TLS transport), localStorage + sessionStorage | ✅ |
-| M9 | Positioning to the rule (containing block, shrink to fit, scroll range); inline-block; form controls as boxes | ✅ |
+| M9 | Positioning to the rule (containing block, shrink to fit, scroll range); inline-block; form controls as boxes; scroll containers (`overflow: auto`) | ✅ |
 
 ## Known limits (by design)
 
@@ -117,6 +117,9 @@ picked and connects directly, without a proxy; a synchronous XMLHttpRequest
 blocks the window, as in browsers. An explicit `height`
 acts as a floor when a box shows its overflow. An absolutely positioned box with neither offset
 given sits at the corner of its containing block, not where the flow would
-place it. A form control shows what its markup says: typing into it changes
+place it. A scroll container (`overflow: auto` or `scroll`) scrolls
+vertically only — by the wheel, or `scrollTop` from a script — without a
+scrollbar and without `scroll` events on the element. A form control shows
+what its markup says: typing into it changes
 nothing. This is an engine, not
 a Chrome replacement — the "reading web", not the app web.

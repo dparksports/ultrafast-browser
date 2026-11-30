@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use tiny_skia::Pixmap;
 use uf_css::{Color, LinearGradient, Visibility};
+use uf_dom::NodeId;
 use uf_layout::{LayoutBox, LayoutResult, LineBox, Rect, Run};
 use uf_text::{FamilyKind, FontSpec, TextSystem};
 
@@ -115,6 +116,7 @@ pub fn paint(
         images,
         text,
         clip: UNCLIPPED,
+        scrolls: &result.scrolls,
     };
     paint_box(&mut painter, root, pixmap, scroll_y);
     // position:fixed boxes are viewport-anchored: painted without scroll
@@ -133,6 +135,9 @@ struct Painter<'a> {
     /// What the content being painted may paint into: the padding boxes of
     /// the `overflow` ancestors it is inside, intersected. Viewport coordinates.
     clip: Rect,
+    /// How far each scroll container is scrolled down: what is inside it
+    /// moves up by that.
+    scrolls: &'a HashMap<NodeId, f32>,
 }
 
 impl Painter<'_> {
@@ -494,19 +499,6 @@ pub fn clamp_scroll(scroll: f32, content_height: f32, viewport_h: f32) -> f32 {
     scroll.clamp(0.0, (content_height - viewport_h).max(0.0))
 }
 
-/// Hit-test helper: link under a point (viewport coords, scroll applied).
-pub fn hit_link(
-    links: &[uf_layout::LinkRect],
-    x: f32,
-    y: f32,
-    scroll_y: f32,
-) -> Option<&uf_layout::LinkRect> {
-    let vy = y + scroll_y;
-    links.iter().find(|l| {
-        x >= l.rect.x && x <= l.rect.x + l.rect.w && vy >= l.rect.y && vy <= l.rect.y + l.rect.h
-    })
-}
-
 /// Copy `src` onto `dst` at (x, y), clipped. Both are premultiplied RGBA8.
 pub fn blit_pixmap(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
     let (dw, dh) = (dst.width() as i32, dst.height() as i32);
@@ -536,7 +528,6 @@ mod tests {
     use super::*;
     use uf_css::Color;
     use uf_dom::{append_child, append_text, Node, NodeKind};
-    use uf_layout::Rect;
 
     fn sample_page() -> LayoutResult {
         let doc = Node::new(NodeKind::Document);
@@ -599,23 +590,6 @@ mod tests {
         assert_eq!(clamp_scroll(999.0, 100.0, 300.0), 0.0);
         assert_eq!(clamp_scroll(50.0, 400.0, 300.0), 50.0);
         assert_eq!(clamp_scroll(500.0, 400.0, 300.0), 100.0);
-    }
-
-    #[test]
-    fn hit_test_links() {
-        let links = vec![uf_layout::LinkRect {
-            rect: Rect {
-                x: 10.0,
-                y: 100.0,
-                w: 50.0,
-                h: 20.0,
-            },
-            node_id: 1,
-            href: "https://x".into(),
-        }];
-        let hit = hit_link(&links, 20.0, 15.0, 100.0); // scrolled 100 => doc y 115
-        assert!(hit.is_some());
-        assert!(hit_link(&links, 20.0, 15.0, 0.0).is_none());
     }
 
     #[test]
@@ -952,6 +926,8 @@ fn paint_box_inner(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, sc
             clip,
         );
     }
+    // what is inside a scroll container has moved up by as much as it scrolled
+    let content_scroll = scroll_y + painter.scrolls.get(&b.node_id).copied().unwrap_or(0.0);
     if let Some(m) = &b.marker {
         let spec = FontSpec {
             size_px: b.style.font_size * scale,
@@ -972,7 +948,7 @@ fn paint_box_inner(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, sc
             .first()
             .map(|l| l.y + l.baseline)
             .unwrap_or(first_line_y + shaped.baseline_y);
-        let y0 = baseline - shaped.baseline_y - scroll_y;
+        let y0 = baseline - shaped.baseline_y - content_scroll;
         if visible(y0, shaped.line_height, view_h) {
             for patch in &shaped.patches {
                 blend_patch_in(pixmap, mx, y0, patch, b.style.color, clip);
@@ -992,7 +968,7 @@ fn paint_box_inner(painter: &mut Painter, b: &LayoutBox, pixmap: &mut Pixmap, sc
             },
         );
     }
-    paint_content(painter, b, pixmap, scroll_y);
+    paint_content(painter, b, pixmap, content_scroll);
     painter.clip = outer;
 }
 
@@ -1606,6 +1582,88 @@ mod css_paint_tests {
         append_child(&open, late);
         let (_, pm) = render(&[&open], "", 400, 200);
         assert!(count(&pm, dark) > 10, "without `overflow` it does");
+    }
+
+    #[test]
+    fn a_scroll_container_moves_its_content_and_keeps_it_clipped() {
+        // a 100x40 window on a red half and a blue half, 100 tall each
+        let red = styled("div", "width: 200px; height: 100px; background: red");
+        let blue = styled("div", "width: 200px; height: 100px; background: blue");
+        let win = styled("div", "overflow: auto; width: 100px; height: 40px");
+        append_child(&win, red);
+        append_child(&win, blue);
+        let doc = Node::new(NodeKind::Document);
+        let html = Node::element("html");
+        let body_box = Node::element("body");
+        append_child(&doc, html.clone());
+        append_child(&html, body_box.clone());
+        append_child(&body_box, win.clone());
+        let sheet = uf_css::Stylesheet::parse("");
+        let mut text = TextSystem::new();
+        let mut r = uf_layout::layout(
+            &doc,
+            &[&sheet],
+            400.0,
+            200.0,
+            1.0,
+            &mut text,
+            &HashMap::new(),
+        );
+        let clip = box_of(&r, &win).unwrap().clip.expect("a clip rect");
+        let (x, y, _, bottom) = corners(clip);
+        let win_id = win.borrow().id;
+        let paint_now = |r: &LayoutResult, pm: &mut Pixmap| {
+            paint(
+                r,
+                pm,
+                0.0,
+                Color::WHITE,
+                &ImageStore::new(),
+                &mut TextSystem::new(),
+            );
+        };
+        let top = (clip.y + 5.0) as i32;
+
+        // unscrolled: the red half
+        let mut pm = Pixmap::new(400, 200).unwrap();
+        paint_now(&r, &mut pm);
+        assert_eq!(
+            pixel(&pm, x + 50, top),
+            rgba(RED),
+            "{:?}",
+            pixel(&pm, x + 50, top)
+        );
+        assert_eq!(
+            count(&pm, |px| px == rgba(RED)),
+            100 * 40,
+            "only what the window shows"
+        );
+        assert_eq!(
+            count(&pm, |px| px == rgba(BLUE)),
+            0,
+            "the blue half is below the edge"
+        );
+
+        // scrolled 110: the blue half, moved up into the window
+        r.scrolls.insert(win_id, 110.0);
+        let mut pm = Pixmap::new(400, 200).unwrap();
+        paint_now(&r, &mut pm);
+        assert_eq!(
+            pixel(&pm, x + 50, top),
+            rgba(BLUE),
+            "{:?}",
+            pixel(&pm, x + 50, top)
+        );
+        assert_eq!(pixel(&pm, x + 50, bottom - 2), rgba(BLUE));
+        assert_eq!(
+            count(&pm, |px| px == rgba(BLUE)),
+            100 * 40,
+            "clipped to the window"
+        );
+        assert_eq!(count(&pm, |px| px == rgba(RED)), 0);
+        // and nothing of it outside the window
+        assert_eq!(pixel(&pm, x + 50, bottom + 3), rgba(Color::WHITE));
+        assert_eq!(pixel(&pm, x + 50, y - 2), rgba(Color::WHITE));
     }
 
     #[test]

@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use tiny_skia::Pixmap;
 use uf_css::{Color, ComputedStyle, Position, StyleCtx, Stylesheet};
 use uf_dom::{NodeId, NodeKind, NodeRef};
-use uf_layout::{layout, LayoutBox, LayoutResult, Rect};
-use uf_render::{clamp_scroll, hit_link, paint, ImageStore};
+use uf_layout::{layout, LayoutBox, LayoutResult, Rect, CLIP_UNBOUNDED};
+use uf_render::{clamp_scroll, paint, ImageStore};
 use uf_text::TextSystem;
 
 pub const OMNIBOX_H: f32 = 44.0;
@@ -176,6 +176,9 @@ pub struct Browser {
     pub document_bg: Color,
     /// element holding the keyboard focus (painted with a focus ring)
     pub focus: Option<NodeRef>,
+    /// how far each scroll container (`overflow: auto` or `scroll` with more
+    /// content than room) is scrolled down, in device pixels
+    pub scrolls: HashMap<NodeId, f32>,
 }
 
 #[derive(Debug)]
@@ -353,14 +356,53 @@ pub fn element_for(node: &NodeRef) -> NodeRef {
 }
 
 /// Deepest-last layout node under a document-space point (hit testing).
-pub fn node_at(root: &Option<uf_layout::LayoutBox>, x: f32, y_doc: f32) -> Option<NodeId> {
+/// Content a scroll container moved is found where it was painted to, and
+/// nothing a box's `overflow` cuts off is reachable.
+pub fn node_at(
+    root: &Option<uf_layout::LayoutBox>,
+    x: f32,
+    y_doc: f32,
+    scrolls: &HashMap<NodeId, f32>,
+) -> Option<NodeId> {
     let root = root.as_ref()?;
-    fn walk(b: &uf_layout::LayoutBox, x: f32, y: f32, out: &mut Option<NodeId>) {
+    /// A visible region in document coordinates: left, top, right, bottom
+    type Region = (f32, f32, f32, f32);
+    const ALL: Region = (
+        -CLIP_UNBOUNDED,
+        -CLIP_UNBOUNDED,
+        CLIP_UNBOUNDED,
+        CLIP_UNBOUNDED,
+    );
+    fn walk(
+        b: &uf_layout::LayoutBox,
+        x: f32,
+        y: f32,
+        y_doc: f32,
+        clip: Region,
+        scrolls: &HashMap<NodeId, f32>,
+        out: &mut Option<NodeId>,
+    ) {
+        // children and lines are this box's content, moved up by its scroll,
+        // and its `overflow` cuts them off at its padding box
+        let content_y = y + scrolls.get(&b.node_id).copied().unwrap_or(0.0);
+        let inner = match b.clip {
+            Some(c) => (
+                clip.0.max(c.x),
+                clip.1.max(c.y),
+                clip.2.min(c.x + c.w),
+                clip.3.min(c.y + c.h),
+            ),
+            None => clip,
+        };
         for c in &b.children {
-            walk(c, x, y, out);
+            walk(c, x, content_y, y_doc, inner, scrolls, out);
         }
         for line in &b.all_lines {
-            if y >= line.y && y <= line.y + line.height {
+            if content_y >= line.y
+                && content_y <= line.y + line.height
+                && y_doc >= inner.1
+                && y_doc <= inner.3
+            {
                 for r in &line.runs {
                     if x >= r.x && x <= r.x + r.width {
                         match &r.run {
@@ -372,7 +414,8 @@ pub fn node_at(root: &Option<uf_layout::LayoutBox>, x: f32, y_doc: f32) -> Optio
                 }
             }
         }
-        // box body itself counts (backgrounds/buttons)
+        // box body itself counts (backgrounds/buttons), within the clip of
+        // the boxes around it — which is the one handed in
         let bb = b.border_box();
         if b.tag != "html"
             && b.tag != "body"
@@ -380,13 +423,17 @@ pub fn node_at(root: &Option<uf_layout::LayoutBox>, x: f32, y_doc: f32) -> Optio
             && x <= bb.x + bb.w
             && y >= bb.y
             && y <= bb.y + bb.h
+            && x >= clip.0
+            && x <= clip.2
+            && y_doc >= clip.1
+            && y_doc <= clip.3
             && out.is_none()
         {
             *out = Some(b.node_id);
         }
     }
     let mut out = None;
-    walk(root, x, y_doc, &mut out);
+    walk(root, x, y_doc, y_doc, ALL, scrolls, &mut out);
     out
 }
 
@@ -461,6 +508,7 @@ impl Browser {
             inbox: Arc::new(Mutex::new(VecDeque::new())),
             document_bg: PAGE_BG,
             focus: None,
+            scrolls: HashMap::new(),
         }
     }
 
@@ -517,6 +565,91 @@ impl Browser {
         self.clamp_scroll();
     }
 
+    /// How far a scroll container is scrolled down, in CSS pixels (`0` for
+    /// elements that are not scroll containers).
+    pub fn element_scroll_css(&self, node: &NodeRef) -> f32 {
+        let id = node.borrow().id;
+        self.scrolls.get(&id).copied().unwrap_or(0.0) / self.css_scale()
+    }
+
+    /// Scroll an element's content to `y` CSS pixels. Nothing happens to an
+    /// element that is not a scroll container, or beyond what it has to scroll.
+    pub fn set_element_scroll_css(&mut self, node: &NodeRef, y: f64) {
+        let id = node.borrow().id;
+        if let Some(max) = self.scroll_range(id) {
+            let next = (y as f32 * self.css_scale()).clamp(0.0, max);
+            self.scrolls.insert(id, next);
+        }
+    }
+
+    /// How far the content of the scroll container `id` reaches below its
+    /// top edge, in CSS pixels; `None` for anything that is not one.
+    pub fn element_scroll_extent_css(&self, id: NodeId) -> Option<f32> {
+        self.scrollable_size(id)
+            .map(|(_, extent)| extent / self.css_scale())
+    }
+
+    /// How far a scroll container can be scrolled, in device pixels.
+    fn scroll_range(&self, id: NodeId) -> Option<f32> {
+        let (h, extent) = self.scrollable_size(id)?;
+        Some((extent - h).max(0.0))
+    }
+
+    /// A scroll container's height and the reach of its content, in device
+    /// pixels; `None` when the node does not clip overflowing content.
+    fn scrollable_size(&self, id: NodeId) -> Option<(f32, f32)> {
+        let doc = self.doc.as_ref()?;
+        let b = find_layout_box(doc.layout.root.as_ref(), id)?;
+        Some((b.rect.h, b.scroll_extent?))
+    }
+
+    /// Scroll what is under a window point by `dy` device pixels: the scroll
+    /// container around that point whose range still has room in that
+    /// direction, the innermost first. Whether one moved.
+    pub fn scroll_element_under(&mut self, x: f32, y: f32, dy: f32) -> bool {
+        if y < OMNIBOX_H * self.css_scale() {
+            return false;
+        }
+        let Some(el) = self.element_at(x, y) else {
+            return false;
+        };
+        let around: Vec<NodeId> = std::iter::once(el.clone())
+            .chain(uf_dom::ancestors(&el))
+            .map(|n| n.borrow().id)
+            .collect();
+        for id in around {
+            let Some(max) = self.scroll_range(id) else {
+                continue;
+            };
+            let now = self.scrolls.get(&id).copied().unwrap_or(0.0);
+            let next = (now - dy).clamp(0.0, max);
+            if next != now {
+                self.scrolls.insert(id, next);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// How far the scroll containers around `node` moved it up, in device
+    /// pixels (a container's own scroll does not move the container).
+    fn lifted_by_scrolls(&self, node: &NodeRef) -> f32 {
+        uf_dom::ancestors(node)
+            .filter_map(|a| self.scrolls.get(&a.borrow().id).copied())
+            .sum()
+    }
+
+    /// Scroll what is under a window point by `dy` device pixels: the scroll
+    /// container there, or else the page (which also takes over once every
+    /// container around the point is at the end of its range).
+    pub fn wheel_scroll(&mut self, x: f32, y: f32, dy: f32) {
+        let by_container = self.scroll_element_under(x, y, dy);
+        if !by_container {
+            self.scroll -= dy;
+            self.clamp_scroll();
+        }
+    }
+
     /// True once every script of the document has been executed (failed
     /// ones included): the document is `interactive`.
     pub fn scripts_done(&self) -> bool {
@@ -527,11 +660,11 @@ impl Browser {
     /// node there, as an element; `None` over the chrome or outside the page.
     pub fn element_at(&self, x: f32, y: f32) -> Option<NodeRef> {
         let doc = self.doc.as_ref()?;
-        let page_y = y - OMNIBOX_H * self.scale + self.scroll;
+        let page_y = y - OMNIBOX_H * self.scale;
         if page_y < 0.0 {
             return None;
         }
-        let hit = node_at(&doc.layout.root, x, page_y)?;
+        let hit = node_at(&doc.layout.root, x, page_y + self.scroll, &self.scrolls)?;
         let node = find_node_by_id(&doc.dom, hit)?;
         Some(element_for(&node))
     }
@@ -548,12 +681,14 @@ impl Browser {
     pub fn geometry(&self, node: &NodeRef) -> Option<NodeGeometry> {
         let doc = self.doc.as_ref()?;
         let s = self.css_scale();
+        // the scroll containers around the node painted it moved up
+        let lift = self.lifted_by_scrolls(node);
         let id = node.borrow().id;
         if let Some(b) = find_layout_box(doc.layout.root.as_ref(), id) {
             let c = b.rect;
             let scale = |r: Rect| Rect {
                 x: r.x / s,
-                y: r.y / s,
+                y: (r.y - lift) / s,
                 w: r.w / s,
                 h: r.h / s,
             };
@@ -598,7 +733,7 @@ impl Browser {
                                 &mut union,
                                 Rect {
                                     x: run.x / s,
-                                    y: line.y / s,
+                                    y: (line.y - lift) / s,
                                     w: run.width / s,
                                     h: line.height / s,
                                 },
@@ -749,6 +884,7 @@ impl Browser {
     /// Drop everything that belonged to the previous document.
     fn begin_navigation(&mut self) {
         self.scroll = 0.0;
+        self.scrolls.clear();
         self.hover = None;
         self.cert_blocked = None;
         self.sheets.clear();
@@ -958,8 +1094,30 @@ impl Browser {
             d.layout = new_layout;
         }
         self.clamp_scroll();
+        self.clamp_element_scrolls();
         self.queue_missing_images();
         self.needs_relayout = false;
+    }
+
+    /// After a new layout: containers that no longer overflow forget their
+    /// scroll offset, the others keep it within what they have to scroll.
+    fn clamp_element_scrolls(&mut self) {
+        if self.scrolls.is_empty() {
+            return;
+        }
+        let Some(root) = self.doc.as_ref().and_then(|d| d.layout.root.as_ref()) else {
+            return;
+        };
+        self.scrolls.retain(|id, offset| {
+            match find_layout_box(Some(root), *id).and_then(|b| b.scroll_extent) {
+                Some(extent) => {
+                    let h = find_layout_box(Some(root), *id).map_or(0.0, |b| b.rect.h);
+                    *offset = offset.clamp(0.0, (extent - h).max(0.0));
+                    true
+                }
+                None => false,
+            }
+        });
     }
 
     /// True when something invalidated the layout since the last paint.
@@ -1168,23 +1326,60 @@ impl Browser {
                 .all(|s| s.href.is_none() || s.sheet.is_some() || s.failed)
     }
 
-    /// Link under viewport point (chrome offset + scroll applied).
+    /// Link under a window point: the `<a href>` what is there belongs to.
     pub fn link_at(&self, x: f32, y: f32) -> Option<uf_layout::LinkRect> {
         let doc = self.doc.as_ref()?;
         let page_y = y - OMNIBOX_H * self.scale;
-        hit_link(&doc.layout.links, x, page_y, self.scroll).cloned()
+        if page_y < 0.0 {
+            return None;
+        }
+        let y_doc = page_y + self.scroll;
+        let hit = node_at(&doc.layout.root, x, y_doc, &self.scrolls)?;
+        let node = find_node_by_id(&doc.dom, hit)?;
+        // the link is painted moved up by the scroll containers it is in
+        let lift = self.lifted_by_scrolls(&node);
+        if let Some(l) = doc.layout.links.iter().find(|l| l.node_id == hit) {
+            let mut l = l.clone();
+            l.rect.y -= lift;
+            return Some(l);
+        }
+        // an image or a box inside a link has no run of its own
+        let el = element_for(&node);
+        let a = std::iter::once(el.clone())
+            .chain(uf_dom::ancestors(&el))
+            .find(|n| uf_dom::tag_name(n) == "a" && uf_dom::attr(n, "href").is_some())?;
+        let href = uf_dom::attr(&a, "href")?;
+        let s = self.css_scale();
+        let css = self.geometry(&a)?.border;
+        Some(uf_layout::LinkRect {
+            rect: Rect {
+                x: css.x * s,
+                y: css.y * s,
+                w: css.w * s,
+                h: css.h * s,
+            },
+            node_id: hit,
+            href,
+        })
     }
 
     // ---------------------------------------------------------------- paint
 
     pub fn paint(&mut self, pixmap: &mut Pixmap) {
+        let scale = self.scale;
+        // containers that stopped overflowing forget their scroll offset
+        self.clamp_element_scrolls();
+        if let Some(d) = self.doc.as_mut() {
+            d.layout.scrolls.clone_from(&self.scrolls);
+        }
         let empty = LayoutResult {
             fixed: Vec::new(),
             root: None,
             content_height: 0.0,
             links: Vec::new(),
             images: Vec::new(),
-            scale: self.scale,
+            scale,
+            scrolls: HashMap::new(),
         };
         let doc_layout = self.doc.as_ref().map(|d| &d.layout).unwrap_or(&empty);
         // page paints into the content region below the chrome bar
@@ -1629,6 +1824,14 @@ mod tests {
                 offset_parent_is_positioned_ancestor,
             ),
             (
+                "a scroll container scrolls before the page does",
+                a_scroll_container_scrolls_before_the_page_does,
+            ),
+            (
+                "links inside a scroll container follow their content",
+                links_inside_a_scroll_container_follow_their_content,
+            ),
+            (
                 "computed styles come from layout or the cascade",
                 computed_styles_come_from_layout,
             ),
@@ -1678,6 +1881,86 @@ mod tests {
         );
     }
 
+    /// A 100px window over three stacked 100px blocks, at the top of the page.
+    const SCROLLER: &str = "<style>body{margin:0}</style>\
+        <div id=\"win\" style=\"width: 200px; height: 100px; overflow: auto\">\
+        <div id=\"a\" style=\"height: 100px\"></div><div id=\"b\" style=\"height: 100px\"></div>\
+        <div id=\"c\" style=\"height: 100px\"></div></div><div id=\"after\" style=\"height: 40px\"></div>";
+
+    fn a_scroll_container_scrolls_before_the_page_does() {
+        let mut b = page(&format!("{SCROLLER}<div style=\"height: 3000px\"></div>"));
+        let win = by_id(&b, "win");
+        let name = |n: Option<NodeRef>| n.map(|n| uf_dom::attr(&n, "id").unwrap_or_default());
+        assert!(near(
+            b.element_scroll_extent_css(win.borrow().id).unwrap(),
+            300.0
+        ));
+        // 60px down the window (below the 44px omnibox): the first block
+        assert_eq!(name(b.element_at(50.0, 104.0)).as_deref(), Some("a"));
+        // the block past the window is cut off: the page below is reached
+        assert_eq!(name(b.element_at(50.0, 294.0)).as_deref(), Some(""));
+        assert_eq!(name(b.element_at(50.0, 164.0)).as_deref(), Some("after"));
+        // the wheel over the window scrolls the window, not the page
+        b.wheel_scroll(50.0, 104.0, -140.0);
+        assert!(near(b.element_scroll_css(&win), 140.0));
+        assert!(near(b.scroll, 0.0));
+        // the pointer finds what moved into the window
+        assert_eq!(name(b.element_at(50.0, 100.0)).as_deref(), Some("b"));
+        assert_eq!(name(b.element_at(50.0, 110.0)).as_deref(), Some("c"));
+        // and a script measures the content where it is painted
+        assert!(near(b.geometry(&by_id(&b, "c")).unwrap().border.y, 60.0));
+        // the range ends at 200: 300 of content in a 100px window
+        b.wheel_scroll(50.0, 104.0, -400.0);
+        assert!(near(b.element_scroll_css(&win), 200.0));
+        assert!(near(b.scroll, 0.0), "still the window that moved");
+        // past that, the wheel goes to the page
+        b.wheel_scroll(50.0, 104.0, -400.0);
+        assert!(near(b.element_scroll_css(&win), 200.0));
+        assert!(near(b.scroll, 400.0));
+        // back up: the page first (the window is off screen by now)
+        b.wheel_scroll(50.0, 104.0, 400.0);
+        assert!(near(b.scroll, 0.0));
+        assert!(near(b.element_scroll_css(&win), 200.0));
+        b.wheel_scroll(50.0, 104.0, 400.0);
+        assert!(near(b.element_scroll_css(&win), 0.0));
+        // a script's scroll stays within range; other elements are left alone
+        b.set_element_scroll_css(&win, 50.0);
+        assert!(near(b.element_scroll_css(&win), 50.0));
+        b.set_element_scroll_css(&win, 9999.0);
+        assert!(near(b.element_scroll_css(&win), 200.0));
+        let a = by_id(&b, "a");
+        b.set_element_scroll_css(&a, 50.0);
+        assert!(near(b.element_scroll_css(&a), 0.0));
+    }
+
+    fn links_inside_a_scroll_container_follow_their_content() {
+        let mut b = page(
+            "<style>body{margin:0} a{display:block; height:100px}</style>\
+             <div id=\"win\" style=\"height: 100px; overflow: auto\">\
+             <a id=\"l1\" href=\"/one\">one</a><a id=\"l2\" href=\"/two\">two</a></div>\
+             <a id=\"l3\" href=\"/three\">three</a>",
+        );
+        let win = by_id(&b, "win");
+        assert_eq!(b.link_at(50.0, 94.0).map(|l| l.href), Some("/one".into()));
+        // a block past the window, without text of its own in the link list
+        assert_eq!(
+            b.link_at(50.0, 164.0).map(|l| l.href),
+            Some("/three".into())
+        );
+        b.set_element_scroll_css(&win, 100.0);
+        // the second link moved up into the window, the first one out of it
+        assert_eq!(b.link_at(50.0, 49.0).map(|l| l.href), Some("/two".into()));
+        // its rect is where it is painted now: the top of the page area
+        let l2 = b.link_at(50.0, 94.0).expect("the second link");
+        assert_eq!(l2.href, "/two");
+        assert!(near(l2.rect.y, 0.0), "{:?}", l2.rect);
+        assert_eq!(
+            b.link_at(50.0, 194.0).map(|l| l.href),
+            Some("/three".into())
+        );
+    }
+
+    #[test]
     fn element_at_finds_elements() {
         let mut b = page(
             "<div id=\"a\" style=\"margin: 0; height: 40px; width: 200px\">alpha</div>\
