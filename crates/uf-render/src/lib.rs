@@ -299,6 +299,9 @@ fn paint_line(painter: &Painter, line: &LineBox, pixmap: &mut Pixmap, scroll_y: 
                     painter.fill(pixmap, run.x, y, *w, *h, Color::rgba(192, 192, 210, 255));
                 }
             }
+            // an inline-block is painted as the child box it is, with the
+            // block's other children
+            Run::Box { .. } => {}
         }
     }
 }

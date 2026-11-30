@@ -12,7 +12,7 @@ crates/
 ├── uf-html      HTML5 tokenizer + tree builder (the spec's insertion modes; 87.6% of html5lib)
 ├── uf-css       CSS tokenizer, parser, selectors, cascade, UA stylesheet, custom properties, calc(), media queries
 ├── uf-text      Text shaping via cosmic-text (word-level, cached)
-├── uf-layout    Block + inline layout, flexbox subset, overflow clipping, positioned boxes
+├── uf-layout    Block + inline layout, inline-block, flexbox subset, overflow clipping, positioned boxes
 ├── uf-render    CPU rasterizer (tiny-skia): boxes, borders, gradients, text, images, clipping, stacking
 ├── uf-net       HTTP (reqwest/rustls), file:// and data: URLs, cookie jar, cache, request API, WebSocket codec + transport, storage
 ├── uf-js        ES2020 parser + a tree-walking interpreter (lexer, parser, evaluator)

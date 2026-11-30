@@ -1889,14 +1889,23 @@ fn ua_sheet_sup_sub_mark_and_th() {
         cascade_for("td", None, &[], "", None).text_align,
         TextAlign::Left
     );
-    // form controls keep the display they had
+    // form controls are inline-blocks, as in browsers (buttons with a look
+    // of their own)
     for tag in ["input", "button", "select", "textarea"] {
         assert_eq!(
             cascade_for(tag, None, &[], "", None).display,
-            Display::Block,
+            Display::InlineBlock,
             "{tag}"
         );
     }
+    let button = cascade_for("button", None, &[], "", None);
+    assert_eq!(button.border_width.top, 1.0);
+    assert_ne!(button.background_color.a, 0);
+    assert_eq!(button.color, Color::BLACK);
+    assert_eq!(
+        cascade_for("span", None, &[], "", Some("display: inline-block")).display,
+        Display::InlineBlock
+    );
 }
 
 // -------------------------------------------------------------- gradients

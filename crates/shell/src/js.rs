@@ -2322,6 +2322,7 @@ fn display_css(d: Display) -> &'static str {
     match d {
         Display::Block => "block",
         Display::Inline => "inline",
+        Display::InlineBlock => "inline-block",
         Display::ListItem => "list-item",
         Display::Flex => "flex",
         Display::None => "none",

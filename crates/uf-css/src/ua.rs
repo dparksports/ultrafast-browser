@@ -62,6 +62,12 @@ caption { display: block; text-align: center; }
 
 form, fieldset, legend { display: block; }
 button, input, select, textarea { display: inline-block; }
+button { color: black; background-color: rgb(239, 239, 239); border: 1px solid rgb(118, 118, 118); padding: 2px 6px; }
+input, select, textarea { background-color: rgb(255, 255, 255); border: 1px solid rgb(118, 118, 118); }
+input { padding: 1px 3px; width: 150px; }
+input[type="checkbox"], input[type="radio"], input[type="hidden"], input[type="submit"], input[type="button"], input[type="reset"] { width: auto; }
+input[type="submit"], input[type="button"], input[type="reset"] { color: black; background-color: rgb(239, 239, 239); padding: 2px 6px; }
+input[type="hidden"] { display: none; }
 option { display: block; }
 "#;
 

@@ -366,6 +366,7 @@ pub fn node_at(root: &Option<uf_layout::LayoutBox>, x: f32, y_doc: f32) -> Optio
                         match &r.run {
                             uf_layout::Run::Text { node_id, .. } => *out = Some(*node_id),
                             uf_layout::Run::Image { node_id, .. } => *out = Some(*node_id),
+                            uf_layout::Run::Box { node_id, .. } => *out = Some(*node_id),
                         }
                     }
                 }
@@ -590,6 +591,7 @@ impl Browser {
                         let run_node = match &run.run {
                             uf_layout::Run::Text { node_id, .. } => *node_id,
                             uf_layout::Run::Image { node_id, .. } => *node_id,
+                            uf_layout::Run::Box { node_id, .. } => *node_id,
                         };
                         if ids.contains(&run_node) {
                             add(
@@ -1481,6 +1483,7 @@ fn dump_lines(b: &uf_layout::LayoutBox, depth: usize) {
             .map(|r| match &r.run {
                 uf_layout::Run::Text { .. } => "<w>",
                 uf_layout::Run::Image { .. } => "<img>",
+                uf_layout::Run::Box { .. } => "<box>",
             })
             .collect();
         eprintln!(

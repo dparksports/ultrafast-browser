@@ -23,6 +23,8 @@ use uf_dom::{ancestors, NodeRef};
 pub enum Display {
     Block,
     Inline,
+    /// A block of its own, laid out in a line like one big character.
+    InlineBlock,
     ListItem,
     Flex,
     None,
@@ -1592,6 +1594,7 @@ fn display_from(v: &Value) -> Option<Display> {
         Value::Keyword(k) => match k.as_str() {
             "block" => Display::Block,
             "inline" => Display::Inline,
+            "inline-block" => Display::InlineBlock,
             "list-item" => Display::ListItem,
             "flex" => Display::Flex,
             "none" => Display::None,

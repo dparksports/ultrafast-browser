@@ -100,13 +100,28 @@ pub enum Run {
         h: f32,
         inline: InlinePaint,
     },
+    /// An inline-block taking its room on the line. It paints nothing here:
+    /// the box itself is one of the containing block's children, at the
+    /// place this run says.
+    Box {
+        node_id: NodeId,
+        /// Size of the border box.
+        w: f32,
+        h: f32,
+        /// Its baseline, from the top of the border box: the last line's,
+        /// or the bottom edge when there is no line or the box clips.
+        baseline: f32,
+        inline: InlinePaint,
+    },
 }
 
 impl Run {
     /// How the inline element the run belongs to is painted behind it.
     pub fn inline(&self) -> &InlinePaint {
         match self {
-            Run::Text { inline, .. } | Run::Image { inline, .. } => inline,
+            Run::Text { inline, .. } | Run::Image { inline, .. } | Run::Box { inline, .. } => {
+                inline
+            }
         }
     }
 }
@@ -137,6 +152,19 @@ enum Atom {
         align: VAlign,
         /// The inline element it belongs to: the one a space extends.
         owner: NodeId,
+    },
+    /// An inline-block, laid out as a block of its own when the line it sits
+    /// on is built (see `build_lines`).
+    InlineBox {
+        node: NodeRef,
+        /// Its computed style, boxed to keep the atom small: what its box
+        /// is built and placed with.
+        style: Box<ComputedStyle>,
+        /// How far down the tree it is, for the depth cap.
+        depth: u32,
+        /// How its own `vertical-align` places it on the line.
+        align: VAlign,
+        shift: f32,
     },
     Break,
     /// `count` spaces of the inline element `owner`. Collapsible ones merge
@@ -670,7 +698,11 @@ fn build_tree(
 
     match display {
         Display::None => unreachable!("pruned above"),
-        Display::Block | Display::ListItem | Display::Inline | Display::Flex => {
+        Display::Block
+        | Display::ListItem
+        | Display::Inline
+        | Display::InlineBlock
+        | Display::Flex => {
             if display == Display::ListItem {
                 lb.marker = Some(marker_for(node));
             }
@@ -682,6 +714,26 @@ fn build_tree(
             let is_flex = display == Display::Flex;
             let box_style = lb.style.clone();
             let mut cur: Vec<Atom> = Vec::new();
+            // an <input> has no text of its own: its value (a button's label,
+            // a text field's content) stands in for it. A box to tick or
+            // choose shows nothing.
+            if lb.tag == "input" {
+                let kind = uf_dom::attr(node, "type")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if kind != "checkbox" && kind != "radio" && kind != "hidden" {
+                    let value = uf_dom::attr(node, "value").unwrap_or_default();
+                    append_words(
+                        &mut cur,
+                        &value,
+                        &box_style,
+                        node_id,
+                        ctx,
+                        false,
+                        InlineCtx::none(node_id),
+                    );
+                }
+            }
             for c in node.borrow().children.iter() {
                 let kind = c.borrow().kind.clone();
                 match kind {
@@ -718,6 +770,20 @@ fn build_tree(
                             Display::Inline
                                 if !is_flex && !element_has_block_child(c, &box_style, ctx) =>
                             {
+                                append_atom(
+                                    &mut cur,
+                                    c,
+                                    &box_style,
+                                    ctx,
+                                    false,
+                                    depth,
+                                    InlineCtx::none(node_id),
+                                );
+                            }
+                            // an inline-block takes its room on the line it
+                            // sits on (in a flex container it is an item, like
+                            // any block)
+                            Display::InlineBlock if !is_flex => {
                                 append_atom(
                                     &mut cur,
                                     c,
@@ -1199,6 +1265,18 @@ fn append_atom(
                 atoms.push(Atom::Break);
                 return;
             }
+            // an inline-block is laid out as a whole when its line is built
+            if child_style.display == Display::InlineBlock {
+                let (align, shift) = valign(&child_style, ctx);
+                atoms.push(Atom::InlineBox {
+                    node: node.clone(),
+                    style: Box::new(child_style),
+                    depth,
+                    align,
+                    shift,
+                });
+                return;
+            }
             // from here on the content is inside this element
             let inside = inline.inside(&child_style, node.borrow().id, ctx);
             if tag == "img" {
@@ -1536,17 +1614,23 @@ fn layout_box(
         let mut children = std::mem::take(&mut b.children);
         let mut inner_y = by;
         let mut all_lines: Vec<LineBox> = Vec::new();
+        let mut inline_blocks: Vec<LayoutBox> = Vec::new();
         for item in &b.flow {
             match item {
                 Flow::Inline(seg) => {
                     let atoms = &b.inline_segments[*seg];
-                    let (mut lines, lines_h) =
+                    let (mut lines, lines_h, mut inline_boxes) =
                         build_lines(atoms, width - marker_w, bx + marker_w, &b.style, ctx);
                     for line in &mut lines {
                         line.y += inner_y;
                     }
+                    // the inline-blocks of the segment come down with its lines
+                    for r#box in &mut inline_boxes {
+                        shift_box(r#box, 0.0, inner_y);
+                    }
                     inner_y += lines_h;
                     all_lines.extend(lines);
+                    inline_blocks.extend(inline_boxes);
                 }
                 Flow::Block(ci) => {
                     layout_box(
@@ -1562,6 +1646,8 @@ fn layout_box(
             }
         }
         b.children = children;
+        // after the blocks of the flow: painted with them, at their level
+        b.children.extend(inline_blocks);
         b.all_lines = all_lines;
         let inner_h = ctx.clamp_height(b, inner_y - by, explicit_h, width, containing_h);
         b.rect.h = inner_h;
@@ -1635,6 +1721,8 @@ fn collect_paintables(b: &LayoutBox, ctx: &mut Ctx) {
                         src: src.clone(),
                     });
                 }
+                // an inline-block's own lines and children speak for it
+                Run::Box { .. } => {}
             }
         }
     }
@@ -1764,6 +1852,7 @@ fn run_box(run: &PositionedRun) -> (f32, f32) {
     match &run.run {
         Run::Text { shaped, .. } => (shaped.baseline_y, shaped.line_height),
         Run::Image { h, .. } => (*h, *h),
+        Run::Box { baseline, h, .. } => (*baseline, *h),
     }
 }
 
@@ -1776,19 +1865,20 @@ fn run_extent(run: &PositionedRun) -> (f32, f32) {
 
 fn run_inline_mut(run: &mut PositionedRun) -> &mut InlinePaint {
     match &mut run.run {
-        Run::Text { inline, .. } | Run::Image { inline, .. } => inline,
+        Run::Text { inline, .. } | Run::Image { inline, .. } | Run::Box { inline, .. } => inline,
     }
 }
 
 /// Pack atoms into lines of `line_width` that start at `x_start`; returns the
-/// lines and their total height.
+/// lines, their total height, and the inline-blocks on them, in the order
+/// their runs come, placed where those runs are (from a top of 0).
 fn build_lines(
     atoms: &[Atom],
     line_width: f32,
     x_start: f32,
     style: &ComputedStyle,
     ctx: &mut Ctx,
-) -> (Vec<LineBox>, f32) {
+) -> (Vec<LineBox>, f32, Vec<LayoutBox>) {
     // author line-height: minimum line-box height (Number × font, or Length)
     let lh_min = match &style.line_height {
         uf_css::LineHeight::Normal => 0.0,
@@ -1802,6 +1892,7 @@ fn build_lines(
     let wraps = style.white_space.wraps();
     let mut pending = Pending::default();
     let mut lines: Vec<LineBox> = Vec::new();
+    let mut boxes: Vec<LayoutBox> = Vec::new();
     let mut y = 0.0f32;
     for atom in atoms {
         match atom {
@@ -1943,6 +2034,62 @@ fn build_lines(
                 pending.nowrap_tail = *nowrap;
                 pending.cur_x += *w;
             }
+            Atom::InlineBox {
+                node,
+                style: box_style,
+                depth,
+                align,
+                shift,
+            } => {
+                let Some(laid) = layout_inline_box(node, box_style, *depth, line_width, ctx) else {
+                    continue;
+                };
+                // its side margins take room on the line too
+                let bb = laid.border_box();
+                let advance = laid.margin.left + bb.w + laid.margin.right;
+                if must_break(&pending, wraps, false, advance, line_width) {
+                    flush_into(
+                        &mut pending,
+                        &mut lines,
+                        &mut y,
+                        line_width,
+                        lh_min,
+                        x_height,
+                        style.text_align,
+                    );
+                }
+                // after the break, if there was one: where the line starts now
+                let x = x_start + pending.cur_x;
+                // its baseline sits on the line's, raised or lowered as it says
+                let (h, baseline, shift) = (bb.h, inline_baseline(&laid), *shift);
+                pending.ascent = pending.ascent.max(baseline + shift);
+                pending.descent = pending.descent.max(h - baseline - shift);
+                pending.tallest = pending.tallest.max(h);
+                let inline = InlinePaint {
+                    background: Color::TRANSPARENT,
+                    bg_w: 0.0,
+                    line_through: false,
+                    shift,
+                    font_px: 0.0,
+                };
+                pending.runs.push(PositionedRun {
+                    x,
+                    width: advance,
+                    run: Run::Box {
+                        node_id: node.borrow().id,
+                        w: bb.w,
+                        h,
+                        baseline,
+                        inline,
+                    },
+                });
+                pending.aligns.push(*align);
+                // a space after it is nobody's to extend
+                pending.last = None;
+                pending.nowrap_tail = false;
+                pending.cur_x += advance;
+                boxes.push(laid);
+            }
         }
     }
     flush_into(
@@ -1954,7 +2101,58 @@ fn build_lines(
         x_height,
         style.text_align,
     );
-    (lines, y)
+    // each inline-block goes where its run is: its border box's left past
+    // its margin, its baseline (shift applied) on the line's
+    let mut boxes = boxes.into_iter();
+    let mut placed = Vec::new();
+    for line in &lines {
+        for run in &line.runs {
+            if let Run::Box {
+                baseline, inline, ..
+            } = &run.run
+            {
+                let Some(mut r#box) = boxes.next() else {
+                    break;
+                };
+                let bb = r#box.border_box();
+                let left = run.x + r#box.margin.left;
+                let top = line.y + line.baseline - inline.shift - baseline;
+                shift_box(&mut r#box, left - bb.x, top - bb.y);
+                placed.push(r#box);
+            }
+        }
+    }
+    (lines, y, placed)
+}
+
+/// Lay an inline-block out as a block of its own: as wide as it says, or as
+/// wide as its content needs within `avail` (it shrinks to fit, as an absolute
+/// box with no offsets does), from the containing block's left edge and a
+/// top of 0; where its line puts it is decided afterwards. `None` when there
+/// is no box to lay out.
+fn layout_inline_box(
+    node: &NodeRef,
+    style: &ComputedStyle,
+    depth: u32,
+    avail: f32,
+    ctx: &mut Ctx,
+) -> Option<LayoutBox> {
+    let mut b = build_tree(node, Some(style), depth, ctx)?;
+    let fit = fitted_width(&b, avail, ctx);
+    let mut y = 0.0;
+    layout_box(&mut b, avail, None, fit, 0.0, &mut y, ctx);
+    Some(b)
+}
+
+/// Where the baseline of an inline-block is, from the top of its border box:
+/// the baseline of its last line, when it shows its overflow and has a line;
+/// otherwise its bottom edge.
+fn inline_baseline(b: &LayoutBox) -> f32 {
+    let bb = b.border_box();
+    match (&b.all_lines.last(), &b.clip) {
+        (Some(line), None) => line.y + line.baseline - bb.y,
+        _ => bb.h,
+    }
 }
 
 /// Whether the next atom, `width` wide, has to start a new line: the text
@@ -2376,7 +2574,9 @@ mod tests {
     fn text_color(run: &PositionedRun) -> Color {
         match &run.run {
             Run::Text { color, .. } => *color,
-            Run::Image { .. } => panic!("expected a text run, got an image"),
+            Run::Image { .. } | Run::Box { .. } => {
+                panic!("expected a text run, got an image")
+            }
         }
     }
 
@@ -2821,6 +3021,9 @@ fn max_content_width(b: &LayoutBox, containing_w: f32, ctx: &mut Ctx) -> f32 {
             match atom {
                 Atom::Word(word) => line += word.shaped.width,
                 Atom::Image { w, .. } => line += *w,
+                // what an inline-block needs is only known once it is laid
+                // out, which this is ahead of: it is not counted here
+                Atom::InlineBox { .. } => {}
                 Atom::Space {
                     spec,
                     count,
@@ -4074,7 +4277,7 @@ mod css_layout_tests {
             .flat_map(|line| line.runs.iter())
             .filter_map(|run| match &run.run {
                 Run::Text { .. } => Some((run.x, run.width, *run.run.inline())),
-                Run::Image { .. } => None,
+                Run::Image { .. } | Run::Box { .. } => None,
             })
             .collect()
     }
@@ -4551,7 +4754,7 @@ mod css_layout_tests {
             Run::Text {
                 underline, inline, ..
             } => (*underline, inline.background, inline.font_px),
-            Run::Image { .. } => panic!("text expected"),
+            Run::Image { .. } | Run::Box { .. } => panic!("text expected"),
         };
         assert_eq!(runs.len(), 3, "link, comma, code");
         assert_eq!(of(0), (true, Color::TRANSPARENT, 16.0), "the link");
@@ -4583,7 +4786,7 @@ mod css_layout_tests {
             Run::Text {
                 underline, inline, ..
             } => (*underline, inline.background, inline.font_px),
-            Run::Image { .. } => panic!("text expected"),
+            Run::Image { .. } | Run::Box { .. } => panic!("text expected"),
         };
         let last = runs.len() - 1;
         assert_eq!(
@@ -4591,6 +4794,278 @@ mod css_layout_tests {
             (false, Color::rgb(255, 255, 0), 24.0),
             "the code keeps its style: {last} runs"
         );
+    }
+
+    /// The inline-block run and the box laid out for it, on `node`.
+    fn inline_box<'a>(
+        r: &'a LayoutResult,
+        line: &'a LineBox,
+        node: &NodeRef,
+    ) -> (&'a PositionedRun, &'a LayoutBox) {
+        let id = node.borrow().id;
+        let run = line
+            .runs
+            .iter()
+            .find(|run| matches!(&run.run, Run::Box { node_id, .. } if *node_id == id))
+            .unwrap_or_else(|| panic!("no inline-block run for {:?}", node.borrow().id));
+        (run, box_of(r, node).unwrap())
+    }
+
+    /// The border box of the inline-block `run`, where the line puts it.
+    fn placed(run: &PositionedRun, line: &LineBox) -> Rect {
+        let Run::Box {
+            w,
+            h,
+            baseline,
+            inline,
+            ..
+        } = &run.run
+        else {
+            panic!("not an inline-block run");
+        };
+        Rect {
+            x: run.x,
+            y: line.y + line.baseline - inline.shift - baseline,
+            w: *w,
+            h: *h,
+        }
+    }
+
+    #[test]
+    fn an_inline_block_is_a_box_on_the_line() {
+        // <p>before <span style="display: inline-block; width: 60px; height: 30px; border: 2px solid">in</span> after</p>
+        let span = with_text(
+            &styled(
+                "span",
+                "display: inline-block; width: 60px; height: 30px; border: 2px solid black",
+            ),
+            "in",
+        );
+        let p = Node::element("p");
+        append_text(&p, "before ");
+        append_child(&p, span.clone());
+        append_text(&p, " after");
+        let mut text = make_text();
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let para = box_of(&r, &p).unwrap();
+        assert_eq!(para.all_lines.len(), 1, "it stays in the line");
+        let line = &para.all_lines[0];
+        assert_eq!(line.runs.len(), 3, "before, the box, after");
+        let (run, laid) = inline_box(&r, line, &span);
+        // content 60x30 and a 2px border all round
+        assert!(
+            close(run.width, 64.0) && close(run.width, 64.0),
+            "{}",
+            run.width
+        );
+        assert_eq!((laid.border.top, laid.border.left), (2.0, 2.0));
+        // the box is where its run is, and is the paragraph's child
+        let at = placed(run, line);
+        assert!(
+            close(laid.border_box().x, at.x) && close(laid.border_box().y, at.y),
+            "{:?} vs {at:?}",
+            laid.border_box()
+        );
+        assert!(para.children.iter().any(|c| c.node_id == span.borrow().id));
+        // what follows starts after it (and the space between them), and the
+        // line grew to hold it
+        let after = line.runs[2].x;
+        assert!(
+            after >= run.x + run.width && after < run.x + run.width + 6.0,
+            "{after}"
+        );
+        assert!(close(line.height, 34.0), "{}", line.height);
+        assert!(close(para.rect.h, 34.0), "{}", para.rect.h);
+        // its own content is laid out inside it
+        assert_eq!(laid.all_lines.len(), 1);
+        assert!(laid.all_lines[0].runs[0].x >= laid.rect.x);
+    }
+
+    #[test]
+    fn an_inline_block_fits_its_content_unless_it_says_how_wide() {
+        // <span style="display: inline-block; padding: 4px 8px; border: 1px solid">Label</span>
+        let span = with_text(
+            &styled(
+                "span",
+                "display: inline-block; padding: 4px 8px; border: 1px solid black",
+            ),
+            "Label",
+        );
+        let fixed = with_text(
+            &styled(
+                "span",
+                "display: inline-block; width: 120px; margin: 3px 5px",
+            ),
+            "Label",
+        );
+        let p = Node::element("p");
+        append_child(&p, span.clone());
+        append_child(&p, fixed.clone());
+        let mut text = make_text();
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let para = box_of(&r, &p).unwrap();
+        assert_eq!(para.all_lines.len(), 1);
+        let line = &para.all_lines[0];
+        let (run, laid) = inline_box(&r, line, &span);
+        let bb = laid.border_box();
+        let last = laid.all_lines[0].runs.last().unwrap();
+        let extent = last.x + last.width - laid.rect.x;
+        // as wide as its text and its frame, and no wider
+        assert!(close(bb.w, extent + 18.0), "{bb:?} vs {extent}");
+        assert!(bb.w < 100.0, "{bb:?}");
+        assert!(bb.h > 20.0, "{bb:?}");
+        assert_eq!(run.width, bb.w);
+        // a declared width is kept, and its margins take room on the line
+        let (run, laid) = inline_box(&r, line, &fixed);
+        assert!(close(laid.border_box().w, 120.0), "{:?}", laid.border_box());
+        assert!(close(run.width, 120.0 + 10.0), "{}", run.width);
+        assert!(close(laid.border_box().x, run.x + 5.0));
+    }
+
+    #[test]
+    fn a_button_is_an_inline_block_with_a_look_of_its_own() {
+        // <p>a <button>Go</button> b</p>, with only the UA sheet
+        let button = with_text(&Node::element("button"), "Go");
+        let p = Node::element("p");
+        append_text(&p, "a ");
+        append_child(&p, button.clone());
+        append_text(&p, " b");
+        let mut text = make_text();
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let para = box_of(&r, &p).unwrap();
+        assert_eq!(
+            para.all_lines.len(),
+            1,
+            "in the line, not a block of its own"
+        );
+        let (_, laid) = inline_box(&r, &para.all_lines[0], &button);
+        assert_eq!(laid.border.top, 1.0);
+        assert_eq!(laid.padding.left, 6.0);
+        assert_ne!(laid.style.background_color.a, 0);
+        assert_eq!(laid.style.color, Color::BLACK);
+        assert_eq!(laid.all_lines.len(), 1);
+    }
+
+    #[test]
+    fn inline_blocks_wrap_like_words() {
+        // two boxes of 60px in a 100px paragraph: one to a line
+        let first = styled("span", "display: inline-block; width: 60px; height: 10px");
+        let second = styled("span", "display: inline-block; width: 60px; height: 10px");
+        let p = styled("p", "width: 100px");
+        append_child(&p, first.clone());
+        append_text(&p, " ");
+        append_child(&p, second.clone());
+        let mut text = make_text();
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let para = box_of(&r, &p).unwrap();
+        assert_eq!(para.all_lines.len(), 2, "one box per line");
+        let (one, _) = inline_box(&r, &para.all_lines[0], &first);
+        let (two, two_box) = inline_box(&r, &para.all_lines[1], &second);
+        // each starts its line at the paragraph's left edge
+        assert!(close(one.x, two.x) && close(one.x, 8.0), "{one:?}");
+        assert!(two_box.border_box().y >= para.all_lines[1].y);
+        assert!(close(para.rect.h, 20.0), "{}", para.rect.h);
+    }
+
+    #[test]
+    fn the_baseline_of_an_inline_block_is_its_last_line() {
+        // two lines of text in a 40px-wide box: the second line's baseline
+        // is the box's
+        let tall = with_text(
+            &styled("span", "display: inline-block; width: 40px"),
+            "one two",
+        );
+        let p = Node::element("p");
+        append_child(&p, tall.clone());
+        let mut text = make_text();
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let para = box_of(&r, &p).unwrap();
+        let (run, laid) = inline_box(&r, &para.all_lines[0], &tall);
+        assert_eq!(laid.all_lines.len(), 2, "it wraps inside");
+        let last = laid.all_lines.last().unwrap();
+        let Run::Box { baseline, .. } = &run.run else {
+            unreachable!();
+        };
+        let expected = last.y + last.baseline - laid.border_box().y;
+        assert!(close(*baseline, expected), "{baseline} vs {expected}");
+        // a box that clips its content, or has no line, sits on its bottom
+        let clipped = with_text(
+            &styled(
+                "span",
+                "display: inline-block; width: 40px; height: 8px; overflow: hidden",
+            ),
+            "one two",
+        );
+        let p = Node::element("p");
+        append_child(&p, clipped.clone());
+        let mut text = make_text();
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let para = box_of(&r, &p).unwrap();
+        let (run, _) = inline_box(&r, &para.all_lines[0], &clipped);
+        let Run::Box { baseline, h, .. } = &run.run else {
+            unreachable!();
+        };
+        assert!(close(*baseline, *h) && close(*h, 8.0), "{baseline} {h}");
+    }
+
+    #[test]
+    fn an_inline_block_holds_blocks_of_its_own() {
+        // <span style="display: inline-block"><div>one</div><div>two</div></span>
+        let span = styled("span", "display: inline-block");
+        let one = with_text(&Node::element("div"), "one");
+        let two = with_text(&Node::element("div"), "two");
+        append_child(&span, one.clone());
+        append_child(&span, two.clone());
+        let p = Node::element("p");
+        append_text(&p, "x ");
+        append_child(&p, span.clone());
+        let mut text = make_text();
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let para = box_of(&r, &p).unwrap();
+        let (_, laid) = inline_box(&r, &para.all_lines[0], &span);
+        assert_eq!(laid.children.len(), 2, "the blocks are stacked in it");
+        assert_eq!(laid.all_lines.len(), 0, "and are not part of the line");
+        let (a, b) = (box_of(&r, &one).unwrap(), box_of(&r, &two).unwrap());
+        assert!(close(a.rect.x, b.rect.x) && b.rect.y > a.rect.y);
+        // narrow as the wider of the two
+        let wider = a.rect.w.max(b.rect.w);
+        assert!(close(laid.rect.w, wider), "{} vs {wider}", laid.rect.w);
+    }
+
+    #[test]
+    fn an_input_shows_its_value() {
+        // <p><input value="hi"> <input type="submit" value="Go"> <input type="checkbox"></p>
+        let field = el("input", &[("value", "hi")]);
+        let submit = el("input", &[("type", "submit"), ("value", "Go")]);
+        let tick = el("input", &[("type", "checkbox"), ("value", "on")]);
+        let p = Node::element("p");
+        append_child(&p, field.clone());
+        append_text(&p, " ");
+        append_child(&p, submit.clone());
+        append_text(&p, " ");
+        append_child(&p, tick.clone());
+        let mut text = make_text();
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let para = box_of(&r, &p).unwrap();
+        assert_eq!(para.all_lines.len(), 1, "all three in one line");
+        let line = &para.all_lines[0];
+        let (_, field_box) = inline_box(&r, line, &field);
+        // the text field: its value inside, the UA sheet's width and frame
+        assert_eq!(field_box.all_lines.len(), 1);
+        assert!(close(field_box.rect.w, 150.0), "{}", field_box.rect.w);
+        assert_eq!((field_box.border.left, field_box.padding.left), (1.0, 3.0));
+        let (_, submit_box) = inline_box(&r, line, &submit);
+        // a submit button: as wide as its label, with a button's padding
+        assert_eq!(submit_box.all_lines.len(), 1);
+        assert_eq!(submit_box.padding.left, 6.0);
+        assert!(
+            submit_box.border_box().w < 60.0,
+            "{:?}",
+            submit_box.border_box()
+        );
+        // a box to tick shows no value
+        let (_, tick_box) = inline_box(&r, line, &tick);
+        assert!(tick_box.all_lines.is_empty());
     }
 
     #[test]
