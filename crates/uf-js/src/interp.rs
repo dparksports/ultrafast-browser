@@ -19,18 +19,19 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::ops::Deref;
 use std::rc::{Rc, Weak};
 
 use crate::intrinsics::Intrinsics;
-use crate::object::{Accessor, Attrs, Desc, ErrKind, Extra, Hint, Internal, PKey, Slot, Symbol, WK_ITERATOR};
-use crate::number::fmt_num;
+use crate::object::{
+    is_callable, Accessor, Attrs, Desc, ErrKind, Extra, Hint, Internal, PKey, Symbol, WK_ITERATOR,
+};
+use crate::number::{fmt_num, string_to_number};
 use crate::parser::{
     Arg, ArrayElem, AssignOp, ChainStep, ClassDef, ClassMember, Expr, FnKind, ForInit, ForTarget,
     FuncDef, OptChain, Param, PatElem, Pattern, Prop, PropDef, PropKey, Stmt, VarKind,
 };
-use crate::props::{is_callable, is_constructor, same_object};
+use crate::props::{is_constructor, same_object};
 use uf_dom::NodeRef;
 
 // ---------------------------------------------------------------- values
@@ -355,7 +356,7 @@ impl Arr {
         word < self.holes.len() && (self.holes[word] >> (i % 64)) & 1 == 1
     }
 
-    fn set_hole(&mut self, i: usize, on: bool) {
+    pub(crate) fn set_hole(&mut self, i: usize, on: bool) {
         let word = i / 64;
         if on {
             if word >= self.holes.len() {
@@ -486,6 +487,7 @@ pub struct ClassInfo {
 
 /// One instance field: its key, evaluated as the class was defined, and its
 /// initializer, evaluated per instance.
+#[derive(Clone)]
 pub struct FieldInit {
     pub(crate) key: PKey,
     pub(crate) init: Option<Expr>,
@@ -566,7 +568,7 @@ impl FuncObj {
                 s.push_str(&match target {
                     Value::Function(f) => f.borrow().name(),
                     Value::Native(n) => n.name.clone(),
-                    Value::Class(c) => c.borrow().name.clone(),
+                    Value::Class(c) => c.name.clone(),
                     _ => String::new(),
                 });
                 s
@@ -900,7 +902,7 @@ const MAX_RECURSION: usize = 3000;
 
 /// Most elements a single indexed write may add to a dense array.
 /// `a[1e9] = x` must fail as a script error instead of allocating them.
-const MAX_ARRAY_GAP: usize = 1_000_000;
+pub(crate) const MAX_ARRAY_GAP: usize = 1_000_000;
 
 /// Longest string a script may build, in bytes: the order of the major
 /// engines' limit. Without one, `s += s` in a loop ends in an allocation
@@ -933,8 +935,8 @@ pub struct Interp {
     fuel: Option<u64>,
     /// Longest string a script may build, in bytes.
     max_string_len: usize,
-    dom_member: DomMemberFn,
-    dom_set_member: DomSetMemberFn,
+    pub(crate) dom_member: DomMemberFn,
+    pub(crate) dom_set_member: DomSetMemberFn,
     /// The prototypes and constructors every interpreter has.
     pub(crate) intr: Intrinsics,
     /// The receiver of the built-in function being called.
@@ -1005,7 +1007,7 @@ impl Interp {
     }
 
     /// Charge one unit of the execution budget, if one is set.
-    fn burn(&mut self) -> Result<(), String> {
+    pub(crate) fn burn(&mut self) -> Result<(), String> {
         if let Some(f) = self.fuel.as_mut() {
             if *f == 0 {
                 return Err("script execution budget exhausted".into());
@@ -1016,7 +1018,7 @@ impl Interp {
     }
 
     /// Charge one level of evaluator recursion; the caller releases it.
-    fn enter(&mut self) -> Result<(), String> {
+    pub(crate) fn enter(&mut self) -> Result<(), String> {
         if self.depth >= MAX_RECURSION {
             return Err(self.error(ErrKind::Range, "maximum call depth exceeded"));
         }
@@ -1031,7 +1033,7 @@ impl Interp {
 
     /// `s` in upper (`upper`) or lower case, within the length limit: a
     /// mapping that grows the string past it is refused, not allocated.
-    fn change_case(&self, s: &str, upper: bool) -> Result<String, String> {
+    pub(crate) fn change_case(&self, s: &str, upper: bool) -> Result<String, String> {
         let max_len = self.max_string_len;
         // ASCII letters map one to one: the result is as long as the input
         if s.is_ascii() {
@@ -1564,7 +1566,8 @@ impl Interp {
             // `++` and `--` read their target once and write it once
             Expr::Update { op, post, target } => {
                 let place = self.place(target, env)?;
-                let old = self.to_number(&self.read_place(&place, target, env)?)?;
+                let current = self.read_place(&place, target, env)?;
+                let old = self.to_number(&current)?;
                 let new = if *op == "++" { old + 1.0 } else { old - 1.0 };
                 self.write_place(&place, target, Value::Num(new), env)?;
                 Ok(if *post {
@@ -1632,7 +1635,7 @@ impl Interp {
             Some(s) => s,
             None => self.eval(obj, env)?,
         };
-        let key = self.eval_key(prop, env)?;
+        let key = self.eval_prop(prop, env)?;
         match this {
             Some(this) => self.get_from(&base, key.as_key(), &this),
             None => match key {
@@ -1642,7 +1645,19 @@ impl Interp {
         }
     }
 
-    /// The key a property access names; a computed key is evaluated.
+    /// The key a member access names; a computed key is evaluated.
+    fn eval_prop(&mut self, prop: &Prop, env: &Rc<Env>) -> Result<PKey, String> {
+        match prop {
+            Prop::Ident(name) => Ok(PKey::Str(name.clone())),
+            Prop::Computed(e) => {
+                let v = self.eval(e, env)?;
+                self.to_property_key(&v)
+            }
+            Prop::Private(name) => Ok(PKey::Sym(self.private_name(name, env)?)),
+        }
+    }
+
+    /// The key a property definition names; a computed key is evaluated.
     fn eval_key(&mut self, key: &PropKey, env: &Rc<Env>) -> Result<PKey, String> {
         match key {
             PropKey::Name(name) => Ok(PKey::Str(name.clone())),
@@ -1794,7 +1809,7 @@ impl Interp {
         match e {
             Expr::Member { obj, prop } => {
                 let ov = self.eval(obj, env)?;
-                let key = self.eval_key(prop, env)?;
+                let key = self.eval_prop(prop, env)?;
                 Ok(Value::Bool(self.delete_key(&ov, key.as_key())?))
             }
             _ => {
@@ -1823,7 +1838,7 @@ impl Interp {
             Expr::Ident(name) => self.assign_ident(name, value, env),
             Expr::Member { obj, prop } => {
                 let ov = self.eval(obj, env)?;
-                let key = self.eval_key(prop, env)?;
+                let key = self.eval_prop(prop, env)?;
                 self.set_key(&ov, key.as_key(), value)
             }
             _ => Err("invalid assignment target".into()),
@@ -1850,7 +1865,7 @@ impl Interp {
         let Expr::Member { obj, prop } = target else {
             return Ok(Place::Local);
         };
-        let key = self.eval_key(prop, env)?;
+        let key = self.eval_prop(prop, env)?;
         if matches!(&**obj, Expr::Super) {
             return Ok(Place::Super(key));
         }
@@ -1953,14 +1968,14 @@ impl Interp {
         if let Expr::Member { obj, prop } = callee {
             // the key, then the arguments, then the function
             if matches!(&**obj, Expr::Super) {
-                let key = self.eval_key(prop, env)?;
+                let key = self.eval_prop(prop, env)?;
                 let vals = self.eval_args(args, env)?;
                 let (start, this) = self.super_start(env)?;
                 let f = self.get_from(&start, key.as_key(), &this)?;
                 return self.call_value(&f, vals, Some(this));
             }
             let ov = self.eval(obj, env)?;
-            let key = self.eval_key(prop, env)?;
+            let key = self.eval_prop(prop, env)?;
             let vals = self.eval_args(args, env)?;
             let f = match &key {
                 PKey::Sym(s) if s.private => self.get_private(&ov, s)?,
@@ -1995,7 +2010,7 @@ impl Interp {
         let (mut v, mut this) = match &*oc.base {
             Expr::Member { obj, prop } => {
                 let ov = self.eval(obj, env)?;
-                let key = self.eval_key(prop, env)?;
+                let key = self.eval_prop(prop, env)?;
                 let f = self.get_key(&ov, key.as_key())?;
                 (f, Some(ov))
             }
@@ -2007,7 +2022,7 @@ impl Interp {
         for st in &oc.steps {
             match st {
                 ChainStep::Member(prop) => {
-                    let key = self.eval_key(prop, env)?;
+                    let key = self.eval_prop(prop, env)?;
                     let next = match &key {
                         PKey::Sym(s) if s.private => self.get_private(&v, s)?,
                         _ => self.get_key(&v, key.as_key())?,
@@ -2287,7 +2302,7 @@ impl Interp {
     fn run_function(
         &mut self,
         f: &Function,
-        mut args: Vec<Value>,
+        args: Vec<Value>,
         this: Option<Value>,
         new_target: Option<Value>,
     ) -> Result<Value, String> {
@@ -2308,7 +2323,7 @@ impl Interp {
                 }
                 let call = Rc::clone(&n.f);
                 self.native_this = this;
-                let saved = self.constructing.replace(new_target);
+                let saved = std::mem::replace(&mut self.constructing, new_target);
                 let out = call(self, args);
                 self.constructing = saved;
                 return out;
@@ -2415,6 +2430,30 @@ impl Interp {
             (_, _, Some(f)) => f,
             _ => v,
         })
+    }
+
+    /// Bind arguments and default values to a closure's parameters.
+    fn bind_params(&mut self, cl: &Closure, args: &[Value], env: &Rc<Env>) -> Result<(), String> {
+        for (i, p) in cl.def.params.iter().enumerate() {
+            if p.rest {
+                // the remaining arguments, as an array
+                let rest: Vec<Value> = args.iter().skip(i).cloned().collect();
+                self.bind(&p.pattern, Value::Array(Array::new(rest)), VarKind::Var, env)?;
+                break;
+            }
+            // a missing argument, or an undefined one, takes the default value
+            let given = match args.get(i) {
+                Some(v) if !matches!(v, Value::Undefined) => Some(v.clone()),
+                _ => None,
+            };
+            let v = match (given, &p.default) {
+                (Some(v), _) => v,
+                (None, Some(d)) => self.eval(d, env)?,
+                (None, None) => Value::Undefined,
+            };
+            self.bind(&p.pattern, v, VarKind::Var, env)?;
+        }
+        Ok(())
     }
 
     /// Bind parameters, `this`, `new.target`, `super`'s home and
@@ -2568,7 +2607,7 @@ impl Interp {
 
     /// Initialize the instance fields of a class on `this`, in order.
     fn init_fields(&mut self, class: &Rc<ClassInfo>, this: &Value, scope: &Rc<Env>) -> Result<(), String> {
-        let fields = class.fields.borrow().clone();
+        let fields: Vec<FieldInit> = class.fields.borrow().iter().cloned().collect();
         for field in &fields {
             let v = match &field.init {
                 Some(e) => self.eval_field(e, this, &class.home, scope)?,
@@ -2670,12 +2709,6 @@ impl Interp {
             derived: def.heritage.is_some(),
             home: Some(proto.clone()),
         }));
-```
-Hmm: ClassInfo.home must be set to proto: create ClassInfo after proto? But ctor_obj needs `fields` Rc before proto exists (ctor created before proto since proto needs weak ref to ctor). Use two-phase: create ClassInfo with home None, later set home via `Rc::get_mut` (unique at that time? `ctor_obj.class = Some(fields.clone())` holds a clone → Rc::get_mut fails if we hold another clone). Order: create `fields` Rc (no clones yet) → ctor_obj.class = Some(fields.clone()) [2 strong: `fields` var + class] → then `let _ = Rc::get_mut(&mut fields)` fails due to 2 refs. Fix: don't keep the `fields` variable: after creating, move it: `let fields = Rc::new(ClassInfo{ home: None, ...}); ctor_obj.class = Some(fields);` → only one strong (inside ctor_obj) → `let info = ctor.borrow().class.clone().unwrap(); Rc::get_mut(&mut {info})` → still 1 strong (the borrowed clone dropped) ✓ works. Clunky but OK. Alternative: make `home` a `RefCell<Option<Value>>`... or restructure: create proto BEFORE ctor, with owner set later: `proto.owner = Some(Rc::downgrade(&ctor))` requires ctor to exist. Could do: create ctor with class=None, create proto, set owner, then set `ctor.borrow_mut().class = Some(Rc::new(ClassInfo{ home: Some(proto), ...}))` ✓✓ simpler. Do that.
-
-Continue:
-
-```rust
         let mut accessors: Vec<(bool, PKey, Accessor)> = Vec::new();
         for m in &def.members {
             match m {
@@ -2687,8 +2720,20 @@ Continue:
                     let attrs = if k.as_str().is_some() { Attrs::HIDDEN } else { Attrs::DATA };
                     self.define_prop(target, k.as_key(), &Desc::data(func, attrs), true)?;
                 }
-                ClassMember::Get { key, def: f, is_static } => { let k = self.eval_key(key, &scope)?; let func = self.new_function(f.clone(), &scope, Some(format!("get {}", Self::key_display(&k))), Some(if *is_static { class.clone() } else { proto.clone() })); upsert get }
-                ClassMember::Set { ... } => same with set
+                ClassMember::Get { key, def: f, is_static } => {
+                    let k = self.eval_key(key, &scope)?;
+                    let home = if *is_static { class.clone() } else { proto.clone() };
+                    let name = format!("get {}", Self::key_display(&k));
+                    let func = self.new_function(f.clone(), &scope, Some(name), Some(home));
+                    upsert_accessor(&mut accessors, *is_static, k, Some(func), None);
+                }
+                ClassMember::Set { key, def: f, is_static } => {
+                    let k = self.eval_key(key, &scope)?;
+                    let home = if *is_static { class.clone() } else { proto.clone() };
+                    let name = format!("set {}", Self::key_display(&k));
+                    let func = self.new_function(f.clone(), &scope, Some(name), Some(home));
+                    upsert_accessor(&mut accessors, *is_static, k, None, Some(func));
+                }
                 ClassMember::Field { key, init, is_static } => {
                     let k = self.eval_key(key, &scope)?;
                     if *is_static {
@@ -2709,9 +2754,16 @@ Continue:
             }
         }
         for (is_static, k, acc) in accessors {
+            // a getter and a setter of one key make one property
             let target = if is_static { &class } else { &proto };
             let enumerable = k.as_str().is_none();
-            let desc = Desc { get: acc.get, set: acc.set, enumerable: Some(enumerable), configurable: Some(true), ..Desc::default() };
+            let desc = Desc {
+                get: acc.get,
+                set: acc.set,
+                enumerable: Some(enumerable),
+                configurable: Some(true),
+                ..Desc::default()
+            };
             self.define_prop(target, k.as_key(), &desc, true)?;
         }
         Ok(class)
@@ -2763,7 +2815,7 @@ Continue:
             // an assignment to a member expression
             Pattern::Member { obj, prop } => {
                 let ov = self.eval(obj, env)?;
-                let key = self.eval_key(prop, env)?;
+                let key = self.eval_prop(prop, env)?;
                 self.set_key(&ov, key.as_key(), value)
             }
             Pattern::Object { props, rest } => {
@@ -2866,7 +2918,7 @@ Continue:
     /// through the iterator protocol (`Symbol.iterator`), with the
     /// leniency the engine always had: an object with a `next` method is
     /// its own iterator, and one with a `length` is read like an array.
-    fn make_iter(&mut self, v: &Value) -> Result<Items, String> {
+    pub(crate) fn make_iter(&mut self, v: &Value) -> Result<Items, String> {
         match v {
             Value::Array(a) => Ok(Items::Array(Elements {
                 arr: a.clone(),
@@ -2930,6 +2982,31 @@ enum Place {
     Member(Value, PKey),
     Super(PKey),
     Local,
+}
+
+/// Put a getter or a setter with the class accessors of its key: a getter
+/// and a setter declared apart make one property.
+fn upsert_accessor(
+    accessors: &mut Vec<(bool, PKey, Accessor)>,
+    is_static: bool,
+    key: PKey,
+    get: Option<Value>,
+    set: Option<Value>,
+) {
+    match accessors
+        .iter_mut()
+        .find(|(static_, have, _)| *static_ == is_static && pkey_eq(have, &key))
+    {
+        Some((_, _, acc)) => {
+            if get.is_some() {
+                acc.get = get;
+            }
+            if set.is_some() {
+                acc.set = set;
+            }
+        }
+        None => accessors.push((is_static, key, Accessor { get, set })),
+    }
 }
 
 /// Whether two keys are the same one.
@@ -3055,8 +3132,8 @@ fn stmt_use(s: &Stmt) -> bool {
         } => {
             stmts_use(body)
                 || param.as_ref().is_some_and(pattern_use)
-                || catch.as_ref().is_some_and(stmts_use)
-                || final_.as_ref().is_some_and(stmts_use)
+                || catch.as_ref().is_some_and(|c| stmts_use(c))
+                || final_.as_ref().is_some_and(|c| stmts_use(c))
         }
         Stmt::Labeled { body, .. } => stmt_use(body),
         Stmt::With { obj, body } => expr_use(obj) || stmt_use(body),
@@ -3067,7 +3144,8 @@ fn stmt_use(s: &Stmt) -> bool {
 
 fn target_use(t: &ForTarget) -> bool {
     match t {
-        ForTarget::Decl(p, _) | ForTarget::Pattern(p) => pattern_use(p),
+        ForTarget::Decl(p, _) => pattern_use(p),
+        ForTarget::Pattern(p) => pattern_use(p),
         ForTarget::Expr(e) => expr_use(e),
     }
 }
@@ -3090,10 +3168,10 @@ fn pattern_use(p: &Pattern) -> bool {
             props
                 .iter()
                 .any(|(k, e)| propkey_use(k) || elem_use(e))
-                || rest.as_ref().is_some_and(elem_use)
+                || rest.as_ref().is_some_and(|r| elem_use(r))
         }
         Pattern::Array { elems, rest } => {
-            elems.iter().flatten().any(elem_use) || rest.as_ref().is_some_and(elem_use)
+            elems.iter().flatten().any(elem_use) || rest.as_ref().is_some_and(|r| elem_use(r))
         }
     }
 }
@@ -3235,7 +3313,7 @@ where
 }
 
 /// The items of an iterable, one at a time.
-enum Items {
+pub(crate) enum Items {
     /// An array's elements, each read as it is reached.
     Array(Elements),
     Chars(std::vec::IntoIter<char>),
@@ -3260,7 +3338,7 @@ struct Elements {
 impl Items {
     /// The next item, or None once the iterable is exhausted. `it` runs the
     /// code an iterator object executes.
-    fn next(&mut self, it: &mut Interp) -> Result<Option<Value>, String> {
+    pub(crate) fn next(&mut self, it: &mut Interp) -> Result<Option<Value>, String> {
         match self {
             Items::Array(e) => {
                 let a = e.arr.borrow();

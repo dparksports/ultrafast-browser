@@ -20,6 +20,14 @@ use crate::object::{
 /// How far a prototype chain is walked: see `object::MAX_CHAIN`.
 use crate::object::MAX_CHAIN;
 
+/// Most elements an array keeps densely stored. A sparse array (one made
+/// with a huge length, or `push`ed past this) is refused rather than
+/// allocated: `new Array(1e9).push(x)` must not ask for 24 GB.
+pub(crate) const MAX_DENSE: usize = 4_000_000;
+
+/// What a string longer than the engine's limit is refused with.
+pub(crate) const INVALID_LENGTH: &str = crate::interp::INVALID_STRING_LENGTH;
+
 /// Whether `new v` can be written.
 pub(crate) fn is_constructor(v: &Value) -> bool {
     match v {
@@ -540,7 +548,7 @@ impl Interp {
                 Ok(false)
             };
         }
-        if (i + 1).saturating_sub(len) > MAX_ARRAY_GAP {
+        if (i + 1).saturating_sub(len) > MAX_ARRAY_GAP || i >= MAX_DENSE {
             return Err(self.range_error("array index too far past the end"));
         }
         a.borrow_mut().grow_to(i + 1);
@@ -561,6 +569,9 @@ impl Interp {
 
     /// Write the element `i` of an array-like `obj`, however it is stored.
     pub(crate) fn set_element(&mut self, obj: &Value, i: usize, v: Value) -> Result<(), String> {
+        if let Value::Array(a) = obj {
+            return self.arr_set(a, i, v, true);
+        }
         self.set_key(obj, Key::Str(&i.to_string()), v)
     }
 
@@ -578,9 +589,9 @@ impl Interp {
         match obj {
             Value::Undefined | Value::Null => {
                 let name = if matches!(obj, Value::Undefined) { "undefined" } else { "null" };
-                Err(self.type_error(format!("Cannot convert {name} to object")))
+                return Err(self.type_error(format!("Cannot convert {name} to object")));
             }
-            Value::DomNode(_) | Value::StyleProxy(_) => Ok(true),
+            Value::DomNode(_) | Value::StyleProxy(_) => return Ok(true),
             Value::Array(a) if matches!(key, Key::Str(_)) => {
                 let Key::Str(k) = key else {
                     unreachable!("a string key")
@@ -1166,7 +1177,7 @@ impl Interp {
         }
         let mut cur = v.clone();
         for _ in 0..MAX_CHAIN {
-            for k in self.own_strings(&cur)? {
+            for k in self.own_strings(&cur) {
                 if !seen.insert(k.clone()) {
                     continue;
                 }

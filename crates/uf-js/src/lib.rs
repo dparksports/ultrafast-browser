@@ -1,21 +1,41 @@
 //! Hand-rolled JavaScript interpreter for the ES2020 grammar: lexer,
-//! recursive-descent parser, tree-walking evaluator with closures, objects,
-//! arrays, try/catch. DOM bindings are injected by the host via
-//! `Interp::set_dom_hooks`.
+//! recursive-descent parser, tree-walking evaluator with closures, objects
+//! on prototype chains, accessors, classes, try/catch. DOM bindings are
+//! injected by the host via `Interp::set_dom_hooks`.
 //!
 //! The parser reads the whole grammar. What the evaluator cannot run yet is
 //! listed in `interp`'s module notes: each of it parses, and is a runtime
 //! error naming the feature instead.
+//!
+//! Values and the evaluator are in `interp`; properties in `object` and
+//! `props`; numbers as text in `number`; the built-ins in `intrinsics` and
+//! the `builtins_*` modules.
 
+pub mod builtins_array;
+pub mod builtins_collection;
+pub mod builtins_core;
+pub mod builtins_date;
+pub mod builtins_error;
+pub mod builtins_json;
+pub mod builtins_number;
+pub mod builtins_object;
+pub mod builtins_string;
+pub mod builtins_symbol;
 pub mod interp;
+pub mod intrinsics;
 pub mod lexer;
+pub mod number;
+pub mod object;
 pub mod parser;
+pub mod props;
 
 pub use interp::{
-    fmt_num, strict_eq, Array, Class, Closure, DomMemberFn, DomSetMemberFn, Function, Interp,
-    NativeFn, NativeVal, Obj, Object, Value, INVALID_STRING_LENGTH, MAX_STRING_LEN,
+    strict_eq, Array, Class, Closure, DomMemberFn, DomSetMemberFn, Function, Interp, NativeFn,
+    NativeVal, Obj, Object, Value, INVALID_STRING_LENGTH, MAX_STRING_LEN,
 };
 pub use lexer::{Tok, Token};
+pub use number::fmt_num;
+pub use object::SymbolVal;
 pub use parser::{parse, parse_module, Expr, FuncDef, Prop, Stmt};
 
 use interp::push_str_limited;

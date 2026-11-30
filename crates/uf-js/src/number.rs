@@ -109,14 +109,14 @@ pub(crate) fn to_string_radix(n: f64, radix: u32) -> String {
         // fraction that does not terminate in this radix is cut off after
         // as many digits as any double can need, rather than shortened to
         // the fewest that still read back exactly.)
-        let mut f = frac.to_string();
+        let mut f: Vec<u8> = frac.bytes().map(|b| b - b'0').collect();
         let limit = (1100.0 / f64::from(radix).log2()) as usize + 2;
         let mut count = 0;
-        while count < limit && f.bytes().any(|b| b != b'0') {
+        while count < limit && f.iter().any(|&d| d != 0) {
             let mut carry = 0u32;
-            for b in f.bytes_mut().rev() {
-                let v = u32::from(b - b'0') * radix + carry;
-                *b = b'0' + (v % 10) as u8;
+            for d in f.iter_mut().rev() {
+                let v = u32::from(*d) * radix + carry;
+                *d = (v % 10) as u8;
                 carry = v / 10;
             }
             out.push(digit_char(carry));

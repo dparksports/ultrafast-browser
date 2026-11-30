@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use crate::interp::{Arr, FuncObj, Interp, NativeVal, Obj, Object, Value};
-use crate::number::{number_to_string, string_to_number};
+use crate::number::{fmt_num, string_to_number};
 use crate::props::{same_object, INVALID_LENGTH};
 
 // ---------------------------------------------------------------- symbols
@@ -213,6 +213,12 @@ impl Attrs {
         enumerable: false,
         configurable: false,
     };
+    /// A class's `prototype`: not writable either.
+    pub(crate) const CLASS_PROTOTYPE: Attrs = Attrs {
+        writable: false,
+        enumerable: false,
+        configurable: false,
+    };
 }
 
 impl Default for Attrs {
@@ -288,6 +294,8 @@ pub(crate) enum IterKind {
     ArrayKey,
     ArrayValue,
     ArrayEntry,
+    /// The characters of a string, one at a time.
+    String,
     MapKey,
     MapValue,
     MapEntry,
@@ -594,32 +602,33 @@ pub(crate) fn find_own(o: &Obj, key: Key<'_>) -> Option<Slot> {
                 return Some(Slot::Data(v.clone(), o.attrs(k)));
             }
             let extra = o.extra.as_ref()?;
+            // an accessor is enumerable and configurable unless told otherwise
+            let attrs = extra.attrs.get(k).copied().unwrap_or(Attrs::ACCESSOR);
             extra
                 .accessors
                 .get(k)
-                .map(|a| Slot::Accessor(a.clone(), extra.attrs(k)))
-        }
+                .map(|a| Slot::Accessor(a.clone(), attrs))        }
         Key::Sym(s) => o.find_sym(s),
     }
 }
 
 /// The named properties of a value: those of an object, of an array (what
 /// is not an index or `length`) or of a function object.
-pub(crate) fn with_named<T>(v: &Value, f: impl FnOnce(&Obj) -> T) -> Option<T> {
+pub(crate) fn with_named<T>(v: &Value, with: impl FnOnce(&Obj) -> T) -> Option<T> {
     match v {
-        Value::Object(o) => Some(f(&o.borrow())),
-        Value::Array(a) => Some(f(&a.borrow().obj)),
-        Value::Function(f) => Some(f(&f.borrow().obj)),
+        Value::Object(o) => Some(with(&o.borrow())),
+        Value::Array(a) => Some(with(&a.borrow().obj)),
+        Value::Function(f) => Some(with(&f.borrow().obj)),
         _ => None,
     }
 }
 
 /// The same, for changing them.
-pub(crate) fn with_named_mut<T>(v: &Value, f: impl FnOnce(&mut Obj) -> T) -> Option<T> {
+pub(crate) fn with_named_mut<T>(v: &Value, with: impl FnOnce(&mut Obj) -> T) -> Option<T> {
     match v {
-        Value::Object(o) => Some(f(&mut o.borrow_mut())),
-        Value::Array(a) => Some(f(&mut a.borrow_mut().obj)),
-        Value::Function(f) => Some(f(&mut f.borrow_mut().obj)),
+        Value::Object(o) => Some(with(&mut o.borrow_mut())),
+        Value::Array(a) => Some(with(&mut a.borrow_mut().obj)),
+        Value::Function(f) => Some(with(&mut f.borrow_mut().obj)),
         _ => None,
     }
 }
@@ -867,7 +876,7 @@ impl Interp {
     /// The method `v[Symbol.<well-known>]`, when it is callable.
     pub(crate) fn sym_method(&mut self, v: &Value, wk: u8) -> Result<Option<Value>, String> {
         let sym = self.intr.wk(wk);
-        match self.get_key(v, &Key::Sym(&sym))? {
+        match self.get_key(v, Key::Sym(&sym))? {
             m if is_callable(&m) => Ok(Some(m)),
             _ => Ok(None),
         }
@@ -899,8 +908,8 @@ impl Interp {
         match v {
             Value::Str(s) => Ok(s.clone()),
             Value::Num(n) => {
-                let s = number_to_string(*n);
-                if s.len() > self.max_string_len {
+                let s = fmt_num(*n);
+                if s.len() > self.max_string_len() {
                     return Err(self.range_error(INVALID_LENGTH));
                 }
                 Ok(s)
@@ -910,7 +919,7 @@ impl Interp {
             Value::Null => Ok("null".to_string()),
             Value::Symbol(_) => Err(self.type_error("Cannot convert a Symbol value to a string")),
             Value::DomNode(_) | Value::StyleProxy(_) => {
-                v.str_value_limited(self.max_string_len)
+                v.str_value_limited(self.max_string_len())
             }
             other => match self.to_primitive(other, Hint::String)? {
                 Value::Symbol(_) => {
@@ -943,7 +952,7 @@ impl Interp {
         match v {
             Value::Symbol(s) => Ok(PKey::Sym(s.clone())),
             Value::Str(s) => Ok(PKey::Str(s.clone())),
-            Value::Num(n) => Ok(PKey::Str(number_to_string(*n))),
+            Value::Num(n) => Ok(PKey::Str(fmt_num(*n))),
             Value::Undefined => Ok(PKey::Str("undefined".into())),
             Value::Null => Ok(PKey::Str("null".into())),
             Value::Bool(b) => Ok(PKey::Str(if *b { "true" } else { "false" }.into())),
@@ -1013,12 +1022,40 @@ impl Interp {
         self.native_this.clone().unwrap_or(Value::Undefined)
     }
 
+    /// `v` as a callable, or a TypeError.
+    pub(crate) fn callable(&mut self, v: &Value) -> Result<Value, String> {
+        if is_callable(v) {
+            Ok(v.clone())
+        } else {
+            let d = self.describe(v);
+            Err(self.type_error(format!("{d} is not a function")))
+        }
+    }
+
+    /// `requireObjectCoercible`: `undefined` and `null` have no properties.
+    pub(crate) fn coercible(&mut self, v: &Value) -> Result<(), String> {
+        if matches!(v, Value::Undefined | Value::Null) {
+            let name = if matches!(v, Value::Undefined) { "undefined" } else { "null" };
+            return Err(self.type_error(format!("Cannot convert {name} to object")));
+        }
+        Ok(())
+    }
+
+    /// The index `i` of something `len` long: negative counts from the end.
+    pub(crate) fn rel_index(&mut self, i: Option<&Value>, len: f64) -> Result<usize, String> {
+        let n = match i {
+            None | Some(Value::Undefined) => 0.0,
+            Some(v) => self.to_integer(v)?,
+        };
+        Ok(relative_index(n, len))
+    }
+
     /// The name of a function or class as `fn.name` gives it.
     pub(crate) fn function_name(&self, v: &Value) -> String {
         match v {
             Value::Function(f) => f.borrow().name(),
             Value::Native(n) => n.name.clone(),
-            Value::Class(c) => c.borrow().name.clone(),
+            Value::Class(c) => c.name.clone(),
             _ => String::new(),
         }
     }
@@ -1030,6 +1067,18 @@ impl Interp {
             Value::Native(_) | Value::Class(_) => Some(0.0),
             _ => None,
         }
+    }
+}
+
+/// `n` as an index into `len`: negative counts from the end; then clamped.
+pub(crate) fn relative_index(n: f64, len: f64) -> usize {
+    let i = if n < 0.0 { n + len } else { n };
+    if i.is_nan() || i < 0.0 {
+        0
+    } else if i > len {
+        len as usize
+    } else {
+        i as usize
     }
 }
 

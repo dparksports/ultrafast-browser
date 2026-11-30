@@ -76,11 +76,22 @@ pub(crate) struct Intrinsics {
     pub has_instance: Value,
     /// `Array.prototype[Symbol.iterator]`: what makes `arguments` iterable.
     pub array_values: Value,
+    /// `Array.prototype.join`: `join` writes nested arrays that still use it directly.
+    pub array_join: Value,
+    /// The `Array` constructor itself.
+    pub array_ctor: Value,
+    /// The global names the built-ins bind to, for `install_builtins`.
+    pub globals: Vec<(&'static str, Value)>,
     /// Every object and function the built-ins made: emptied on drop.
     all: Vec<Value>,
 }
 
 impl Intrinsics {
+    /// Bind a built-in to its global name.
+    pub(crate) fn global(&mut self, name: &'static str, v: Value) {
+        self.globals.push((name, v));
+    }
+
     /// A well-known symbol.
     pub(crate) fn wk(&self, id: u8) -> Symbol {
         self.well_known[usize::from(id)].clone()
@@ -147,7 +158,7 @@ impl Intrinsics {
         ));
         function_proto.borrow_mut().obj.proto = Some(Value::Object(object_proto.clone()));
         let object = || Some(Value::Object(object_proto.clone()));
-        let mut error_protos = Vec::with_capacity(8);
+        let mut error_protos: Vec<Object> = Vec::with_capacity(8);
         for i in 0..8 {
             // every other error prototype has `Error.prototype` above it
             let proto = if i == 0 { object() } else { Some(Value::Object(error_protos[0].clone())) };
@@ -176,6 +187,9 @@ impl Intrinsics {
             symbol_registry: RefCell::new(HashMap::new()),
             has_instance: Value::Undefined,
             array_values: Value::Undefined,
+            array_join: Value::Undefined,
+            array_ctor: Value::Undefined,
+            globals: Vec::new(),
             object_proto,
             function_proto,
             all: Vec::new(),
@@ -226,18 +240,21 @@ pub(crate) fn native_fn(intr: &mut Intrinsics, name: &str, len: u8, ctor: bool, 
     ))))
 }
 
-/// Define a built-in on `target`: writable, not enumerated, configurable.
-pub(crate) fn method(intr: &mut Intrinsics, target: &Object, name: &str, len: u8, f: NativeFn) -> Value {
+/// Define a built-in on `target` (an object or a function object):
+/// writable, not enumerated, configurable.
+pub(crate) fn method(intr: &mut Intrinsics, target: &Value, name: &str, len: u8, f: NativeFn) -> Value {
     let v = native_fn(intr, name, len, false, f);
-    target.borrow_mut().define_data(name, v.clone(), Attrs::HIDDEN);
+    crate::object::with_named_mut(target, |o| o.define_data(name, v.clone(), Attrs::HIDDEN));
     v
 }
 
 /// The same, under a well-known symbol.
-pub(crate) fn sym_fn(intr: &mut Intrinsics, target: &Object, wk: u8, name: &str, len: u8, f: NativeFn) -> Value {
+pub(crate) fn sym_fn(intr: &mut Intrinsics, target: &Value, wk: u8, name: &str, len: u8, f: NativeFn) -> Value {
     let v = native_fn(intr, name, len, false, f);
     let sym = intr.wk(wk);
-    target.borrow_mut().define_sym(&sym, crate::object::Slot::Data(v.clone(), Attrs::HIDDEN));
+    crate::object::with_named_mut(target, |o| {
+        o.define_sym(&sym, crate::object::Slot::Data(v.clone(), Attrs::HIDDEN))
+    });
     v
 }
 
@@ -259,14 +276,12 @@ pub(crate) fn iterator_result(it: &mut Interp, value: Value, done: bool) -> Resu
 
 /// A new iterator object over `target`, of the kind a `next` reads.
 pub(crate) fn new_iterator(
-    it: &mut Interp,
     proto: &Object,
     kind: IterKind,
     target: Value,
     keys: Vec<Value>,
 ) -> Value {
-    let o = Obj::new_object(Some(Value::Object(proto.clone())));
-    o.borrow_mut().set_internal(Internal::Iter(IterState {
+    let o = Obj::new_object(Some(Value::Object(proto.clone())));    o.borrow_mut().set_internal(Internal::Iter(IterState {
         kind,
         target,
         next: 0,
@@ -308,7 +323,7 @@ pub(crate) fn array_iterator_next(it: &mut Interp, this: &Value) -> Result<Value
             it.to_length(&n)?
         }
     };
-    if next >= length {
+    if next as f64 >= length {
         return iterator_result(it, Value::Undefined, true);
     }
     // the position moves on before the element is read: reading it may run script
