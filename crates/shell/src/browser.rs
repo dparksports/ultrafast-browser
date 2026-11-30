@@ -156,6 +156,16 @@ pub struct Browser {
     pub needs_relayout: bool,
     /// navigation requested by a script (applied once the script returns)
     pub js_navigate: Option<String>,
+    /// navigation a script asked for in the current entry's place
+    /// (`location.replace`, `location.reload`); applied once the script returns
+    pub js_replace: Option<String>,
+    /// For each history entry: whether it was reached without loading a
+    /// document (`history.pushState`, a fragment of the page), and the
+    /// document that was showing then. Going back to one of this document's
+    /// own only tells the page (`popstate`); to any other loads it.
+    pub history_in_page: Vec<(bool, u64)>,
+    /// the history entry the page is waiting to be told of with a `popstate`
+    pub pending_popstate: Option<usize>,
     /// document whose certificate was rejected, if the user chooses to proceed
     pub cert_blocked: Option<String>,
     /// navigation generation: responses tagged with an older epoch are dropped
@@ -544,6 +554,9 @@ impl Browser {
             next_script: 0,
             needs_relayout: false,
             js_navigate: None,
+            js_replace: None,
+            history_in_page: Vec::new(),
+            pending_popstate: None,
             cert_blocked: None,
             epoch: 0,
             doc_epoch: 0,
@@ -910,8 +923,10 @@ impl Browser {
                     let frag = frag.to_string();
                     self.url_bar = url.clone();
                     if let Some(d) = self.doc.as_mut() {
-                        d.url = url;
+                        d.url = url.clone();
                     }
+                    // an entry of its own, as in a browser, to go back to
+                    self.add_entry(&url, true);
                     self.scroll_to_fragment(&frag);
                     return;
                 }
@@ -926,10 +941,82 @@ impl Browser {
                 return;
             }
         }
-        self.history.truncate(self.history_idx + 1);
-        self.history.push(url.clone());
-        self.history_idx = self.history.len() - 1;
+        self.add_entry(&url, false);
         self.load(&url);
+    }
+
+    /// Put `url` after the current entry as the new one to show, dropping
+    /// whatever was ahead; `in_page` when it was reached without a load.
+    pub fn add_entry(&mut self, url: &str, in_page: bool) {
+        self.history.truncate(self.history_idx + 1);
+        self.history_in_page.truncate(self.history_idx + 1);
+        self.history.push(url.to_string());
+        self.history_in_page.push((in_page, self.doc_epoch));
+        self.history_idx = self.history.len() - 1;
+    }
+
+    /// `history.pushState(state, title, url)`: an entry for `url` after the
+    /// current one, reached without loading it — the document is showing
+    /// `url` from now on. Whether there was one to add.
+    pub fn push_history(&mut self, url: &str) -> bool {
+        if self.doc.is_none() {
+            return false;
+        }
+        self.add_entry(url, true);
+        self.show_url(url);
+        true
+    }
+
+    /// `history.replaceState(state, title, url)`: the current entry is for
+    /// `url` from now on, reached without loading it.
+    pub fn replace_history(&mut self, url: &str) -> bool {
+        if self.doc.is_none() || self.history.is_empty() {
+            return false;
+        }
+        self.history[self.history_idx] = url.to_string();
+        self.history_in_page
+            .resize(self.history.len(), (false, self.doc_epoch));
+        self.history_in_page[self.history_idx] = (true, self.doc_epoch);
+        self.show_url(url);
+        true
+    }
+
+    /// The document is showing `url`: the address bar and `location` say so.
+    fn show_url(&mut self, url: &str) {
+        self.url_bar = url.to_string();
+        if let Some(d) = self.doc.as_mut() {
+            d.url = url.to_string();
+        }
+    }
+
+    /// The `popstate` the page is waiting for, if any: the history entry
+    /// the user or a script went back or forward to.
+    pub fn take_popstate(&mut self) -> Option<usize> {
+        self.pending_popstate.take()
+    }
+
+    /// `history.go(delta)`: back by one on -1, forward on 1; nothing on 0.
+    /// Whether the current entry changed.
+    pub fn go(&mut self, delta: i32) -> bool {
+        let target = self.history_idx as i64 + delta as i64;
+        if target < 0 || target >= self.history.len() as i64 || delta == 0 {
+            return false;
+        }
+        self.traverse_to(target as usize)
+    }
+
+    /// Show history entry `to`: an in-page one of this document's only moves
+    /// within the page (and the page is told); anything else is loaded.
+    fn traverse_to(&mut self, to: usize) -> bool {
+        self.history_idx = to;
+        let url = self.history[to].clone();
+        if self.history_in_page.get(to) == Some(&(true, self.doc_epoch)) {
+            self.show_url(&url);
+            self.pending_popstate = Some(to);
+        } else {
+            self.load(&url);
+        }
+        true
     }
 
     /// Drop everything that belonged to the previous document.
@@ -944,6 +1031,8 @@ impl Browser {
         self.pending_images.clear();
         self.failed_images.clear();
         self.js_navigate = None;
+        self.js_replace = None;
+        self.pending_popstate = None;
     }
 
     pub fn load(&mut self, url: &str) {
@@ -967,25 +1056,16 @@ impl Browser {
     }
 
     pub fn go_back(&mut self) -> bool {
-        if self.history_idx > 0 {
-            self.history_idx -= 1;
-            let url = self.history[self.history_idx].clone();
-            self.load(&url);
-            true
-        } else {
-            false
-        }
+        (self.history_idx > 0)
+            .then(|| self.history_idx - 1)
+            .is_some_and(|to| self.traverse_to(to))
     }
 
     pub fn go_forward(&mut self) -> bool {
-        if self.history_idx + 1 < self.history.len() {
-            self.history_idx += 1;
-            let url = self.history[self.history_idx].clone();
-            self.load(&url);
-            true
-        } else {
-            false
-        }
+        let to = self.history_idx + 1;
+        (to < self.history.len())
+            .then_some(to)
+            .is_some_and(|to| self.traverse_to(to))
     }
 
     pub fn reload(&mut self) {
@@ -1006,6 +1086,8 @@ impl Browser {
         self.scripts = collect_scripts(&dom, &url);
         self.next_script = 0;
         self.js_navigate = None;
+        self.js_replace = None;
+        self.pending_popstate = None;
 
         // words of the previous document are never needed again
         self.text.borrow_mut().clear_cache();

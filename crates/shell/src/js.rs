@@ -651,6 +651,13 @@ impl EventInit {
         init.data = key_fields(kind, key);
         init
     }
+
+    /// The same event carrying one more field (`state` of a `popstate`,
+    /// `data` of a `message`).
+    pub fn with_field(mut self, name: &str, value: Value) -> Self {
+        self.data.push((name.to_string(), value));
+        self
+    }
 }
 
 /// Event properties the dispatch reads back from the event object: whether
@@ -659,7 +666,7 @@ impl EventInit {
 const PASSIVE: &str = "\u{0}passive";
 const STOP_NOW: &str = "\u{0}stopNow";
 
-fn prop(o: &Object, name: &str) -> Value {
+pub(crate) fn prop(o: &Object, name: &str) -> Value {
     o.borrow().get(name)
 }
 
@@ -1125,6 +1132,12 @@ pub struct JsState {
     dataset_of: RefCell<HashMap<NodeId, NodeRef>>,
     /// what the page's scripts use the network for
     pub(crate) net: crate::net::Net,
+    /// `history.state`, by history entry: what `pushState` and
+    /// `replaceState` were given for it (kept across documents, as a
+    /// browser's session history is)
+    pub(crate) history_states: RefCell<HashMap<usize, Value>>,
+    /// what `postMessage` queued, each to reach the page on a turn of its own
+    pub(crate) messages: RefCell<std::collections::VecDeque<(Value, String)>>,
     /// the focused element
     pub focus: RefCell<Option<NodeRef>>,
     /// depth of nested JS turns (an event fired by a handler)
@@ -1161,6 +1174,8 @@ impl JsState {
             classlist_of: RefCell::new(HashMap::new()),
             dataset_of: RefCell::new(HashMap::new()),
             net: crate::net::Net::new(&browser.borrow()),
+            history_states: RefCell::new(HashMap::new()),
+            messages: RefCell::new(std::collections::VecDeque::new()),
             focus: RefCell::new(None),
             nesting: Cell::new(0),
             time_origin: Cell::new(None),
@@ -1366,6 +1381,8 @@ impl JsState {
         self.repaint.set(false);
         self.prevent_default.set(false);
         crate::net::reset(self);
+        // what the old page queued never reaches the new one
+        self.messages.borrow_mut().clear();
     }
 
     /// Let go of the browser and of this state itself: the DOM hooks the
@@ -1383,35 +1400,83 @@ impl JsState {
         self.ready_state.set(ready);
     }
 
-    /// Apply a `location.href = ...` assignment (everything else a script
-    /// changes is applied as it happens).
+    /// Apply what a script changed of `location`: a `location.href = ...`, or
+    /// a change to one of its parts (they are plain values, so the change is
+    /// read off them once the script returns). A navigation is asked for,
+    /// and the browser performs it after the turn; a change of the fragment
+    /// alone stays within the page, as in a browser: an entry of its own in
+    /// the history, and a scroll to the anchor.
     fn sync_page_changes(&self) {
-        let href = self.location_href();
-        let Some(href) = href else {
+        let Value::Object(location) = prop(&self.window_obj, "location") else {
             return;
         };
-        let mut browser = self.browser.borrow_mut();
-        let current = browser
-            .doc
-            .as_ref()
-            .map(|d| d.url.clone())
-            .unwrap_or_default();
+        let current = self.page_url();
+        let part = |name: &str| match location.borrow().get(name) {
+            Value::Str(s) => s,
+            _ => String::new(),
+        };
+        let href = part("href");
         // relative hrefs resolve against the document URL
-        if let Some(target) = uf_net::resolve(&current, &href) {
-            if target != current {
-                browser.js_navigate = Some(target);
+        let target = if href != current {
+            uf_net::resolve(&current, &href)
+        } else {
+            let Ok(mut url) = url::Url::parse(&current) else {
+                return;
+            };
+            let was = url.clone();
+            let (scheme, host, port, path, search, hash) = (
+                part("protocol"),
+                part("hostname"),
+                part("port"),
+                part("pathname"),
+                part("search"),
+                part("hash"),
+            );
+            let _ = url.set_scheme(scheme.trim_end_matches(':'));
+            if !host.is_empty() {
+                let _ = url.set_host(Some(host.as_str()));
             }
-        }
-    }
-
-    fn location_href(&self) -> Option<String> {
-        let location = prop(&self.window_obj, "location");
-        match location {
-            Value::Object(o) => match o.borrow().get("href") {
-                Value::Str(s) => Some(s),
-                _ => None,
-            },
-            _ => None,
+            let port = if port.is_empty() {
+                None
+            } else {
+                port.parse::<u16>().ok()
+            };
+            if port != url.port() {
+                let _ = url.set_port(port);
+            }
+            url.set_path(&path);
+            // an empty part means there is no query, no fragment
+            fn piece(s: &str, mark: char) -> Option<&str> {
+                let s = s.trim_start_matches(mark);
+                (!s.is_empty()).then_some(s)
+            }
+            let (query, fragment) = (piece(&search, '?'), piece(&hash, '#'));
+            if query != url.query() {
+                url.set_query(query);
+            }
+            if fragment != url.fragment() {
+                url.set_fragment(fragment);
+            }
+            if url == was {
+                return;
+            }
+            // the same page, another place in it
+            let mut without = url.clone();
+            without.set_fragment(None);
+            let was_without = was.as_str().split('#').next().unwrap_or("");
+            if without.as_str() == was_without {
+                let mut browser = self.browser.borrow_mut();
+                if browser.push_history(url.as_str()) && fragment.is_some() {
+                    browser.scroll_to_fragment(fragment.unwrap_or_default());
+                }
+                return;
+            }
+            Some(url.to_string())
+        };
+        if let Some(target) = target {
+            if target != current {
+                self.browser.borrow_mut().js_navigate = Some(target);
+            }
         }
     }
 
@@ -1523,36 +1588,9 @@ impl JsState {
             w.set("scrollX", Value::Num(0.0));
             w.set("pageXOffset", Value::Num(0.0));
         }
-        let parsed = url::Url::parse(&url).ok();
-        let part = |f: &dyn Fn(&url::Url) -> String| -> String {
-            parsed.as_ref().map(f).unwrap_or_default()
-        };
-        if let Value::Object(location) = prop(&self.window_obj, "location") {
-            let mut o = location.borrow_mut();
-            o.set("href", text(url));
-            o.set("protocol", text(part(&|u| format!("{}:", u.scheme()))));
-            o.set(
-                "host",
-                text(part(&|u| u.host_str().unwrap_or("").to_string())),
-            );
-            o.set(
-                "hostname",
-                text(part(&|u| u.host_str().unwrap_or("").to_string())),
-            );
-            o.set("pathname", text(part(&|u| u.path().to_string())));
-            o.set(
-                "search",
-                text(part(&|u| {
-                    u.query().map(|q| format!("?{q}")).unwrap_or_default()
-                })),
-            );
-            o.set(
-                "hash",
-                text(part(&|u| {
-                    u.fragment().map(|f| format!("#{f}")).unwrap_or_default()
-                })),
-            );
-        }
+        // `location` and `history` as they stand for this turn
+        crate::web::refresh_location(self, &url);
+        crate::web::publish_history(self);
     }
 
     // ---- focus
@@ -4354,6 +4392,10 @@ fn install_globals(js: &JsRef, browser: &BrowserRef) {
         w.set("innerHeight", Value::Num(0.0));
         w.set("document", document.clone());
         w.set("location", Value::Object(location.clone()));
+        // `assign`, `replace`, `reload`
+        for (name, method) in crate::web::location_methods(js) {
+            location.borrow_mut().set(name, method);
+        }
         // the window is its own `self`, `top`, `parent` and `frames`
         for alias in ["self", "window", "top", "parent", "frames"] {
             w.set(alias, Value::Object(window.clone()));
@@ -4465,6 +4507,7 @@ fn install_globals(js: &JsRef, browser: &BrowserRef) {
     g.declare("performance", prop(&window, "performance"));
     g.declare("getComputedStyle", prop(&window, "getComputedStyle"));
     crate::net::install(js);
+    crate::web::install(js);
 }
 
 fn navigator() -> Object {
@@ -5788,6 +5831,22 @@ mod tests {
                 scroll_containers_report_their_own_scroll,
             ),
             (
+                "history moves within the page",
+                history_moves_within_the_page,
+            ),
+            (
+                "location methods and parts ask the browser",
+                location_methods_and_parts_ask_the_browser,
+            ),
+            (
+                "the URL class parses and comes apart",
+                the_url_class_parses_and_comes_apart,
+            ),
+            (
+                "postMessage reaches the page on a later turn",
+                post_message_reaches_the_page_on_a_later_turn,
+            ),
+            (
                 "timers and animation frames run on later turns",
                 timers_run_on_later_turns,
             ),
@@ -6871,6 +6930,240 @@ mod tests {
             "clamped to the page: {}",
             p.got("far")
         );
+    }
+
+    fn history_moves_within_the_page() {
+        let p = Page::new("<p id=\"sec\">x</p>");
+        // as a load of the page leaves it
+        p.browser
+            .borrow_mut()
+            .add_entry("http://test.local/page.html", false);
+        p.expect("history.length + '/' + (history.state === null)", "1/true");
+        p.expect(
+            "location.host + ' ' + location.origin + ' ' + location.port",
+            "test.local http://test.local ",
+        );
+        // pushState: an entry of its own, the address changes, nothing loads
+        p.eval("history.pushState({page: 2}, '', '/page2.html?x=1#sec');");
+        p.expect(
+            "location.pathname + location.search + location.hash",
+            "/page2.html?x=1#sec",
+        );
+        p.expect("history.length + '/' + history.state.page", "2/2");
+        {
+            let b = p.browser.borrow();
+            assert_eq!(b.url_bar, "http://test.local/page2.html?x=1#sec");
+            assert!(!b.loading, "nothing was asked for");
+            assert!(b.js_navigate.is_none());
+        }
+        // replaceState: the entry the page is on, another address and state
+        p.eval("history.replaceState({page: 1}, 't', '/one.html');");
+        p.expect(
+            "location.href + ' ' + history.length + ' ' + history.state.page",
+            "http://test.local/one.html 2 1",
+        );
+        p.eval("history.pushState({page: 2}, '', '/two.html');");
+        p.eval("history.pushState({page: 3}, '', '/three.html');");
+        p.expect(
+            "location.href + ' ' + history.length",
+            "http://test.local/three.html 4",
+        );
+        // another origin: refused, and nothing changes
+        p.eval("var err = ''; try { history.pushState({}, '', 'http://other.invalid/x.html'); } catch (e) { err = '' + e; }");
+        p.expect("err.indexOf('SecurityError') === 0", "true");
+        p.expect(
+            "location.href + ' ' + history.state.page + ' ' + history.length",
+            "http://test.local/three.html 3 4",
+        );
+        // back: the entry before, reached without a load — the page is told
+        p.eval("var seen = []; window.onpopstate = function (e) { seen.push(e.state.page + ':' + location.pathname); }; history.back();");
+        p.expect(
+            "location.href + ' ' + history.state.page",
+            "http://test.local/two.html 2",
+        );
+        let at = p.browser.borrow_mut().take_popstate();
+        assert_eq!(at, Some(2), "the third entry");
+        assert!(!p.browser.borrow().loading, "nothing was asked for");
+        p.fire(crate::web::popstate(&p.js, at.unwrap()));
+        p.expect("seen.join()", "2:/two.html");
+        // forward again: the state it was given comes back
+        p.eval("history.forward();");
+        let at = p.browser.borrow_mut().take_popstate();
+        assert_eq!(at, Some(3));
+        p.fire(crate::web::popstate(&p.js, at.unwrap()));
+        p.expect(
+            "seen.join() + ' ' + history.state.page",
+            "2:/two.html,3:/three.html 3",
+        );
+        // go: by a delta — twice back to where replaceState was — and
+        // nothing at all when there is nowhere to go
+        p.eval("history.go(-2);");
+        let at = p.browser.borrow_mut().take_popstate();
+        assert_eq!(at, Some(1));
+        p.fire(crate::web::popstate(&p.js, at.unwrap()));
+        p.expect(
+            "location.href + ' ' + history.state.page",
+            "http://test.local/one.html 1",
+        );
+        p.eval("history.go(5); history.go(0); history.go(-9);");
+        assert_eq!(
+            p.browser.borrow_mut().take_popstate(),
+            None,
+            "nothing moved"
+        );
+        p.expect(
+            "location.href + ' ' + history.length",
+            "http://test.local/one.html 4",
+        );
+        // the end-of-turn check on `location` does not take a new address for
+        // an assignment back
+        assert!(p.browser.borrow().js_navigate.is_none());
+        // back to an entry a document was loaded from loads it again
+        p.eval("history.back();");
+        assert_eq!(
+            p.browser.borrow_mut().take_popstate(),
+            None,
+            "no popstate for a load"
+        );
+        let b = p.browser.borrow();
+        assert!(
+            b.loading && b.history_idx == 0,
+            "the document is asked for again"
+        );
+    }
+
+    fn location_methods_and_parts_ask_the_browser() {
+        let p = Page::new("<p id=\"sec\">x</p>");
+        p.browser
+            .borrow_mut()
+            .add_entry("http://test.local/page.html", false);
+        let asked = |p: &Page| {
+            let b = p.browser.borrow();
+            (
+                b.js_navigate.clone(),
+                b.js_replace.clone(),
+                b.url_bar.clone(),
+                b.history.len(),
+            )
+        };
+        // assign: a new entry after the turn; replace and reload: in place
+        p.eval("location.assign('/next.html');");
+        assert_eq!(asked(&p).0.as_deref(), Some("http://test.local/next.html"));
+        p.browser.borrow_mut().js_navigate = None;
+        p.eval("location.replace('/other.html');");
+        assert_eq!(asked(&p).1.as_deref(), Some("http://test.local/other.html"));
+        p.browser.borrow_mut().js_replace = None;
+        p.eval("location.reload();");
+        assert_eq!(asked(&p).1.as_deref(), Some("http://test.local/page.html"));
+        p.browser.borrow_mut().js_replace = None;
+        // a part: the address is put together again from the parts
+        p.eval("location.pathname = '/part.html';");
+        assert_eq!(asked(&p).0.as_deref(), Some("http://test.local/part.html"));
+        p.browser.borrow_mut().js_navigate = None;
+        p.eval("location.search = '?q=1';");
+        assert_eq!(
+            asked(&p).0.as_deref(),
+            Some("http://test.local/page.html?q=1")
+        );
+        p.browser.borrow_mut().js_navigate = None;
+        p.eval("location.hostname = 'elsewhere.invalid'; location.protocol = 'https:';");
+        assert_eq!(
+            asked(&p).0.as_deref(),
+            Some("https://elsewhere.invalid/page.html")
+        );
+        p.browser.borrow_mut().js_navigate = None;
+        // the fragment alone stays within the page: an entry of its own, and
+        // a scroll to the anchor
+        p.eval("location.hash = '#sec';");
+        let (nav, replace, bar, entries) = asked(&p);
+        assert!(
+            nav.is_none() && replace.is_none(),
+            "no load: {nav:?} {replace:?}"
+        );
+        assert_eq!(bar, "http://test.local/page.html#sec");
+        assert_eq!(entries, 2);
+        p.expect("location.hash", "#sec");
+        // setting a part to what it already is asks for nothing
+        p.eval("location.pathname = '/page.html'; location.hash = '#sec';");
+        assert!(asked(&p).0.is_none());
+    }
+
+    fn the_url_class_parses_and_comes_apart() {
+        let p = Page::new("<p>x</p>");
+        p.expect(
+            "var u = new URL('/a/b?q=1#f', 'http://test.local/page.html'); [u.href, u.protocol, u.host, u.hostname, u.port, u.pathname, u.search, u.hash, u.origin].join(' ')",
+            "http://test.local/a/b?q=1#f http: test.local test.local  /a/b ?q=1 #f http://test.local",
+        );
+        p.expect(
+            "var v = new URL('https://user:pw@Host.Example.com:8443/p%20q?a=b&a=c'); [v.host, v.hostname, v.port, v.username, v.password, v.origin, v.pathname].join(' ')",
+            "host.example.com:8443 host.example.com 8443 user pw https://host.example.com:8443 /p%20q",
+        );
+        // (the engine turns no object into a primitive for `+`:
+        // `toString()` is the way with a URL)
+        p.expect(
+            "[u.toString(), u.toJSON(), new URL(u).href].join(' ')",
+            "http://test.local/a/b?q=1#f http://test.local/a/b?q=1#f http://test.local/a/b?q=1#f",
+        );
+        // what does not parse is a TypeError
+        p.expect("(function () { try { new URL('not a url'); return 'no'; } catch (e) { return ('' + e).indexOf('TypeError') === 0; } })()", "true");
+        // searchParams
+        p.expect(
+            "var q = u.searchParams; q.get('q') + ' ' + q.toString()",
+            "1 q=1",
+        );
+        p.expect(
+            "var a = v.searchParams; a.getAll('a').join() + ' ' + a.has('a') + ' ' + a.has('z')",
+            "b,c true false",
+        );
+        p.expect(
+            "a.append('x', 'y z'); a.set('q', '2'); a.toString()",
+            "a=b&a=c&x=y+z&q=2",
+        );
+        p.expect(
+            "a.delete('a'); a.getAll('a').length + ' ' + a.get('q') + ' ' + a.get('none')",
+            "0 2 null",
+        );
+        p.expect(
+            "new URLSearchParams('a=1&b=2&a=3&flag').toString()",
+            "a=1&b=2&a=3&flag=",
+        );
+        p.expect(
+            "new URLSearchParams([['x', '1'], ['y', '2']]).toString()",
+            "x=1&y=2",
+        );
+        p.expect(
+            "var o = new URLSearchParams({x: '1', y: '2'}); o.get('x') + o.get('y')",
+            "12",
+        );
+        p.expect("new URLSearchParams('r=%C3%A9+s%2Bt').get('r')", "é s+t");
+    }
+
+    fn post_message_reaches_the_page_on_a_later_turn() {
+        let p = Page::new("<p>x</p>");
+        p.eval(
+            "var got = []; window.onmessage = function (e) { got.push([e.data.n !== undefined ? 'obj' : e.data, e.origin, e.source === window, e.type]); };\n\
+             window.postMessage('hi'); window.postMessage({n: 1}, '*'); window.postMessage('dropped', 'http://other.invalid');",
+        );
+        p.expect("got.length", "0");
+        // each message is a turn of its own, and the third never arrives:
+        // its target origin is not this document's
+        let first = crate::web::message(&p.js).expect("a message");
+        p.fire(first);
+        p.expect("got[0].join()", "hi,http://test.local,true,message");
+        p.expect("got.length", "1");
+        p.fire(crate::web::message(&p.js).expect("the second"));
+        assert!(
+            crate::web::message(&p.js).is_none(),
+            "the third was dropped"
+        );
+        p.expect(
+            "got[1].join() + ' ' + got.length",
+            "obj,http://test.local,true,message 2",
+        );
+        // a message with no handler to hear it simply goes
+        p.eval("window.onmessage = null; window.postMessage(42);");
+        p.fire(crate::web::message(&p.js).expect("the fourth"));
+        p.expect("got.length", "2");
     }
 
     fn scroll_containers_report_their_own_scroll() {

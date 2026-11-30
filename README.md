@@ -16,7 +16,7 @@ crates/
 ├── uf-render    CPU rasterizer (tiny-skia): boxes, borders, gradients, text, images, clipping, stacking
 ├── uf-net       HTTP (reqwest/rustls), file:// and data: URLs, cookie jar, cache, request API, WebSocket codec + transport, storage
 ├── uf-js        ES2020 parser + a tree-walking interpreter (lexer, parser, evaluator)
-└── shell        winit + softbuffer window, omnibox, scrolling, links, events, focus, DOM + network bindings
+└── shell        winit + softbuffer window, omnibox, scrolling, links, events, focus, DOM, network, history + URL bindings
 tools/           local CI for cmd.exe, screenshot regression harness
 ```
 
@@ -105,24 +105,32 @@ committed.
 | M10 | Layout for apps: `text-align: justify`; scroll containers in the window (wheel, hit testing, `scrollTop`); flexbox to the rule; `visibility: hidden` that keeps its room; the static position of absolute boxes | ✅ |
 | M11 | Tables (automatic column sizing, spanning cells, row groups, captions); floats and `clear`; `position: sticky` | ✅ |
 | M12 | Grid: track templates (`fr`, `minmax`, `repeat` incl. `auto-fill`), placement by lines, spans and the flow, `align`/`justify-self` | ✅ |
+| M13 | History API (`pushState`, `replaceState`, `back`/`forward`/`go`, `popstate`), `location` methods and parts, the `URL` class with `URLSearchParams`, `postMessage` | ✅ |
 
 ## Known limits (by design)
 
-No SVG/video/canvas/WebGL/grid/animations/webfonts/workers/extensions. Single
+No SVG/video/canvas/WebGL/animations/webfonts/workers/extensions. Single
 process. The JS engine parses the ES2020 grammar, but regex literals,
 getters/setters, `class` with `extends` or fields, generators, modules and
 tagged templates are not evaluated yet, `async` functions run synchronously
-and there are no Promises. `fetch` is not wired into the page yet. Until the
+and there are no Promises, and an object does not turn into a primitive for
+`+` through its `toString()` (call it). `fetch` is not wired into the page
+yet. Until the
 CORS protocol exists, XMLHttpRequest reads only the document's own origin and
 data: URLs (anything else is refused without being sent, and a local file
 reads nothing); a WebSocket does not report the subprotocol the server
 picked and connects directly, without a proxy; a synchronous XMLHttpRequest
-blocks the window, as in browsers. An explicit `height`
+blocks the window, as in browsers. A `URL` is a snapshot: changing its
+parts or its `searchParams` does not rewrite `href`, and it has no static
+side (`canParse`, `createObjectURL`). History traversal happens at once,
+not on a later task. An explicit `height`
 acts as a floor when a box shows its overflow. An absolutely positioned
 child of a flex container sits at the corner the items start from. A table
 lays out by the automatic algorithm only (`table-layout: fixed` acts the
 same), without `rowspan`, and `border-collapse: collapse` stands the
-neighbours' borders side by side instead of merging them. A scroll container (`overflow: auto` or `scroll`) scrolls
+neighbours' borders side by side instead of merging them. A grid lays out
+by `grid-auto-flow: row` whatever it says, knows no named lines, areas or
+subgrids, and lays an `inline-grid` out as a block. A scroll container (`overflow: auto` or `scroll`) scrolls
 vertically only — by the wheel, or `scrollTop` from a script — without a
 scrollbar and without `scroll` events on the element. A form control shows
 what its markup says: typing into it changes

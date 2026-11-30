@@ -5,6 +5,7 @@
 mod browser;
 mod js;
 mod net;
+mod web;
 
 use std::cell::RefCell;
 use std::num::NonZeroU32;
@@ -197,10 +198,24 @@ impl App {
 
     /// Common tail of a JS turn: act on what the scripts changed.
     fn finish_js_turn(&mut self) {
-        // script-requested navigation (location.href = ...)
-        let nav = self.browser.borrow_mut().js_navigate.take();
+        // the history went to an entry this document reached without a load
+        let popstate = self.browser.borrow_mut().take_popstate();
+        if let Some(at) = popstate {
+            self.page_event(crate::web::popstate(&self.js, at));
+        }
+        // script-requested navigation: `location.href = ...` and `assign`
+        // (a new entry), `replace` and `reload` (in the current one's place)
+        let (nav, replace) = {
+            let mut b = self.browser.borrow_mut();
+            (b.js_navigate.take(), b.js_replace.take())
+        };
         if let Some(url) = nav {
             self.navigate(&url);
+        }
+        if let Some(url) = replace {
+            let before = self.browser.borrow().doc_epoch;
+            self.browser.borrow_mut().load(&url);
+            self.new_document(before);
         }
         self.after_js_mutation();
         self.sync_title();
@@ -705,6 +720,12 @@ impl App {
             }
         }
         self.new_document(before);
+        // back or forward to an entry this document reached without a load:
+        // only the page is told
+        let popstate = self.browser.borrow_mut().take_popstate();
+        if let Some(at) = popstate {
+            self.page_event(crate::web::popstate(&self.js, at));
+        }
         self.sync_title();
         self.request_frame();
     }
@@ -847,6 +868,13 @@ impl ApplicationHandler<ShellEvent> for App {
             }
         }
         if !due.is_empty() {
+            self.finish_js_turn();
+        }
+
+        // what `postMessage` queued: one message per wake-up, each on a
+        // turn of its own (the frame the turn asks for wakes the loop again)
+        if let Some(init) = crate::web::message(&self.js) {
+            self.page_event(init);
             self.finish_js_turn();
         }
 
