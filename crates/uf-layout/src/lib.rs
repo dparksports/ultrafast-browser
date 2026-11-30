@@ -575,9 +575,12 @@ pub fn layout(
             src,
         });
     }
+    // how far down anything can be scrolled to: the flow's end, or further
+    // when a box sits or spills below it
+    let scrollable = y.max(lowest_edge(&box_root, None));
     LayoutResult {
         root: Some(box_root),
-        content_height: y,
+        content_height: scrollable,
         links: ctx.links,
         images: ctx.images,
         fixed,
@@ -2692,6 +2695,38 @@ fn apply_offsets(child: &mut LayoutBox, cx: f32, cy: f32, cw: f32, ch: f32, ctx:
     }
 }
 
+/// How far down anything in a box tree is drawn: the lowest edge of a
+/// border box or of a line, stopping where an `overflow` box cuts it off.
+/// `clip` is the band of the page, top to bottom, that the boxes above
+/// still show.
+fn lowest_edge(b: &LayoutBox, clip: Option<(f32, f32)>) -> f32 {
+    // the lowest point of `top..bottom` that `band` still shows
+    let seen = |band: Option<(f32, f32)>, top: f32, bottom: f32| -> Option<f32> {
+        let end = band.map_or(bottom, |(_, to)| bottom.min(to));
+        let start = band.map_or(top, |(from, _)| top.max(from));
+        (end > start).then_some(end)
+    };
+    let bb = b.border_box();
+    let Some(mut low) = seen(clip, bb.y, bb.y + bb.h) else {
+        return 0.0;
+    };
+    // from here on, this box's own `overflow` cuts off too
+    let inside = match (&b.clip, clip) {
+        (Some(c), None) => Some((c.y, c.y + c.h)),
+        (Some(c), Some((from, to))) => Some((from.max(c.y), to.min(c.y + c.h))),
+        (None, inside) => inside,
+    };
+    if let Some(line) = b.all_lines.last() {
+        if let Some(end) = seen(inside, line.y, line.y + line.height) {
+            low = low.max(end);
+        }
+    }
+    for child in &b.children {
+        low = low.max(lowest_edge(child, inside));
+    }
+    low
+}
+
 /// Whether absolutely positioned descendants are placed against a box with
 /// this style: it is `relative`, `absolute` or `fixed`.
 fn holds_absolute(style: &ComputedStyle) -> bool {
@@ -3601,6 +3636,38 @@ mod position_tests {
             (menu_box.rect.w - extent).abs() < 1.0,
             "{:?}",
             menu_box.rect
+        );
+    }
+
+    #[test]
+    fn content_below_the_flow_extends_the_scrollable_height() {
+        // an absolute box well below the flow, and a line spilling out of a
+        // box too short for it
+        let abs = styled_div("position: absolute; top: 500px; height: 20px", "");
+        let short = styled_div("height: 10px", "one two three");
+        let doc = doc_with(&[abs, short.clone()]);
+        let mut text = make_text();
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        assert!(
+            (r.content_height - 520.0).abs() < 0.01,
+            "{}",
+            r.content_height
+        );
+        // the line counts where it is seen ...
+        let doc = doc_with(std::slice::from_ref(&short));
+        let mut text = make_text();
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        let line_bottom = 8.0 + 10.0 + 2.0;
+        assert!(r.content_height > line_bottom, "{}", r.content_height);
+        // ... and not where an overflow box cuts it off
+        let cut = styled_div("height: 10px; overflow: hidden", "one two three");
+        let doc = doc_with(std::slice::from_ref(&cut));
+        let mut text = make_text();
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        assert!(
+            (r.content_height - (8.0 + 10.0 + 8.0)).abs() < 0.01,
+            "{}",
+            r.content_height
         );
     }
 
