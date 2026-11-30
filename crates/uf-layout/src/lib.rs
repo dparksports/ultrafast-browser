@@ -7,13 +7,15 @@
 //! inline content of a flex container becomes an anonymous block item.
 //! All geometry in device pixels, document coordinates (y grows down).
 
+mod flex;
+
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use uf_css::{
-    compute_styles_in, ua_stylesheet, BoxSizing, CalcLength, Color, ComputedStyle, Display,
-    FlexDirection, FontStyle, JustifyContent, Length, LengthUnit, StyleCtx, Stylesheet, TextAlign,
-    VerticalAlign, Visibility, WhiteSpace, ZIndex,
+    compute_styles_in, ua_stylesheet, AlignContent, AlignItems, BoxSizing, CalcLength, Color,
+    ComputedStyle, Display, FlexWrap, FontStyle, JustifyContent, Length, LengthUnit, StyleCtx,
+    Stylesheet, TextAlign, VerticalAlign, Visibility, WhiteSpace, ZIndex,
 };
 use uf_dom::{NodeId, NodeKind, NodeRef};
 use uf_text::{FontSpec, ShapedWord, TextSystem};
@@ -245,6 +247,9 @@ pub struct LayoutBox {
     /// `None` for any other box.
     pub scroll_extent: Option<f32>,
     inline_segments: Vec<Vec<Atom>>,
+    /// The height a flex container hands the box down as a column item,
+    /// as a content size; `layout_box` takes it in place of a declared one.
+    used_h: Option<f32>,
     flow: Vec<Flow>,
 }
 
@@ -266,6 +271,7 @@ impl LayoutBox {
             z_index: 0,
             scroll_extent: None,
             inline_segments: Vec::new(),
+            used_h: None,
             flow: Vec::new(),
         }
     }
@@ -690,6 +696,7 @@ fn build_tree(
         z_index: 0,
         scroll_extent: None,
         inline_segments: Vec::new(),
+        used_h: None,
         flow: Vec::new(),
     };
     // `visibility: hidden`: the box keeps its own space, but nothing in it is
@@ -1386,11 +1393,16 @@ fn layout_box(
     }
 
     // explicit height: percentages resolve against the containing block's
-    // HEIGHT, and are `auto` while that height is indefinite
+    // HEIGHT, and are `auto` while that height is indefinite. A flex
+    // container hands a column item its height down in place of one.
     let explicit_h = b
-        .style
-        .used_height()
-        .and_then(|h| ctx.resolve_used_v(&h, font, containing_width, containing_h))
+        .used_h
+        .take()
+        .or_else(|| {
+            b.style
+                .used_height()
+                .and_then(|h| ctx.resolve_used_v(&h, font, containing_width, containing_h))
+        })
         .map(|h| content_of(h, frame_h));
 
     let mut ml = ml_resolved.unwrap_or(0.0);
@@ -1471,149 +1483,11 @@ fn layout_box(
         b.flow = new_flow;
     }
 
-    // flex container (subset: row/column, gap, justify-content, auto-width
-    // children share free space, cross-stretch for row)
     if b.style.display == Display::Flex {
-        let gap = b
-            .style
-            .gap
-            .map(|g| ctx.resolve_len(&g, b.style.font_size, width))
-            .unwrap_or(0.0);
-        let n = b.children.len();
-        let gaps_total = gap * n.saturating_sub(1) as f32;
-
-        if b.style.flex_direction == FlexDirection::Row {
-            // fixed vs auto child widths: the fixed ones first, then the auto
-            // children share what is left of the main axis
-            let mut widths = Vec::with_capacity(n);
-            let mut fixed_total = 0.0f32;
-            let mut auto_count = 0usize;
-            // the padding and border around the children's content: what the
-            // auto children add to theirs, and what every child adds
-            let (mut auto_frames, mut all_frames) = (0.0f32, 0.0f32);
-            for c in &b.children {
-                let frame = ctx.frame_width(&c.style, width);
-                all_frames += frame;
-                match c.style.used_width() {
-                    Some(l) => {
-                        let w = ctx.resolve_used(&l, c.style.font_size, width);
-                        // a `border-box` width includes the child's padding and border
-                        let w = if c.style.box_sizing == BoxSizing::BorderBox {
-                            (w - frame).max(0.0)
-                        } else {
-                            w
-                        };
-                        fixed_total += w;
-                        widths.push(Some(w));
-                    }
-                    None => {
-                        auto_frames += frame;
-                        widths.push(None);
-                        auto_count += 1;
-                    }
-                }
-            }
-            let auto_w = if auto_count > 0 {
-                (width - fixed_total - gaps_total - auto_frames).max(0.0) / auto_count as f32
-            } else {
-                0.0
-            };
-            let total: f32 = widths.iter().map(|w| w.unwrap_or(auto_w)).sum::<f32>();
-            // what the main axis has left once EVERY child has its width, and
-            // the padding and border around it
-            let leftover = (width - total - all_frames - gaps_total).max(0.0);
-            let (start_x, spacing) = match b.style.justify_content {
-                JustifyContent::Center => (bx + leftover / 2.0, gap),
-                JustifyContent::FlexEnd => (bx + leftover, gap),
-                JustifyContent::SpaceBetween => {
-                    let sp = if n > 1 {
-                        gap + leftover / (n - 1) as f32
-                    } else {
-                        gap
-                    };
-                    (bx, sp)
-                }
-                JustifyContent::FlexStart => (bx, gap),
-            };
-            let mut x_cursor = start_x;
-            // tallest margin box: the cross size every item stretches to
-            let mut max_h = 0.0f32;
-            for (i, child) in b.children.iter_mut().enumerate() {
-                let cw = widths[i].unwrap_or(auto_w);
-                let mut cy = by;
-                // `cw` is the item's content: its padding and border take
-                // room in the row too, before the next item starts
-                let frame = ctx.frame_width(&child.style, width);
-                // its width is decided: a percentage must not resolve twice
-                layout_box(child, cw, explicit_h, Some(cw), x_cursor, &mut cy, ctx);
-                // a flex item stacks by its `z-index`, positioned or not
-                child.z_index = z_level(&child.style, true);
-                max_h = max_h.max(cy - by);
-                x_cursor += cw + frame + spacing;
-            }
-            // cross-stretch (align-items: stretch): fill the tallest margin
-            // box less the child's own margins/border/padding; an explicit
-            // height is left alone
-            for child in &mut b.children {
-                if child.style.height.is_some() {
-                    continue;
-                }
-                let extra = child.margin.top
-                    + child.margin.bottom
-                    + child.border.top
-                    + child.border.bottom
-                    + child.padding.top
-                    + child.padding.bottom;
-                child.rect.h =
-                    ctx.clamp_height(child, (max_h - extra).max(0.0), None, width, explicit_h);
-            }
-            let inner_h = ctx.clamp_height(b, max_h, explicit_h, width, containing_h);
-            b.rect.h = inner_h;
-            *y_top += mt
-                + b.border.top
-                + b.padding.top
-                + inner_h
-                + b.padding.bottom
-                + b.border.bottom
-                + mb;
-        } else {
-            // column: stack with gap, then vertical justify via shift
-            let mut inner_y = by;
-            for child in &mut b.children {
-                layout_box(child, width, explicit_h, None, bx, &mut inner_y, ctx);
-                // a flex item stacks by its `z-index`, positioned or not
-                child.z_index = z_level(&child.style, true);
-                inner_y += gap;
-            }
-            if n > 0 {
-                inner_y -= gap; // no trailing gap
-            }
-            if n > 1 && b.style.justify_content != JustifyContent::FlexStart {
-                let total = inner_y - by;
-                let container_h = explicit_h.unwrap_or(total);
-                let free = (container_h - total).max(0.0);
-                let dy = match b.style.justify_content {
-                    JustifyContent::Center => free / 2.0,
-                    JustifyContent::FlexEnd => free,
-                    _ => 0.0,
-                };
-                if dy > 0.0 {
-                    for child in &mut b.children {
-                        shift_box(child, 0.0, dy);
-                    }
-                    inner_y += dy;
-                }
-            }
-            let inner_h = ctx.clamp_height(b, inner_y - by, explicit_h, width, containing_h);
-            b.rect.h = inner_h;
-            *y_top += mt
-                + b.border.top
-                + b.padding.top
-                + inner_h
-                + b.padding.bottom
-                + b.border.bottom
-                + mb;
-        }
+        let inner_h = flex::layout_flex(b, width, explicit_h, bx, by, ctx);
+        b.rect.h = inner_h;
+        *y_top +=
+            mt + b.border.top + b.padding.top + inner_h + b.padding.bottom + b.border.bottom + mb;
     } else {
         // flow content: inline segments + block children interleaved in DOM order
         let marker_w = if let Some(m) = &b.marker {
@@ -2817,10 +2691,16 @@ mod tests {
     }
 }
 
-/// Translate a laid-out subtree vertically by `dy` (used by column justify).
+/// Translate a laid-out subtree (used by column justify, and by the flex
+/// container, which lays its items out where they happen to land and moves
+/// them into their line afterwards).
 fn shift_box(b: &mut LayoutBox, dx: f32, dy: f32) {
     b.rect.x += dx;
     b.rect.y += dy;
+    if let Some(clip) = &mut b.clip {
+        clip.x += dx;
+        clip.y += dy;
+    }
     for line in &mut b.all_lines {
         line.y += dy;
         for r in &mut line.runs {
@@ -3076,7 +2956,9 @@ fn max_content_width(b: &LayoutBox, containing_w: f32, ctx: &mut Ctx) -> f32 {
     }
     // a flex row is as wide as its items together, anything else as wide as
     // its widest child
-    let row = style.display == Display::Flex && style.flex_direction == FlexDirection::Row;
+
+    // (a row that runs the other way still needs the same room)
+    let row = style.display == Display::Flex && style.flex_direction.is_row();
     let (mut widest, mut items, mut count): (f32, f32, usize) = (0.0, 0.0, 0);
     for child in &b.children {
         if matches!(
@@ -3150,10 +3032,29 @@ mod flex_tests {
         lay_raw(&[flex], width)
     }
 
+    fn flex_box(r: &LayoutResult) -> &LayoutBox {
+        &r.root.as_ref().unwrap().children[0].children[0]
+    }
+
     fn flex_children(r: &LayoutResult) -> &[LayoutBox] {
-        let html = r.root.as_ref().unwrap();
-        let body = &html.children[0];
-        &body.children[0].children
+        &flex_box(r).children
+    }
+
+    /// A flex container `style`d its own way, with `children`, in a 400px
+    /// window (384px of body content).
+    fn flex_with(style: &str, children: &[NodeRef]) -> LayoutResult {
+        let flex = Node::element("div");
+        if let NodeKind::Element(e) = &mut flex.borrow_mut().kind {
+            e.set_attr("style", &format!("display: flex; width: 100%; {style}"));
+        }
+        for c in children {
+            append_child(&flex, c.clone());
+        }
+        lay_raw(&[flex], 400.0)
+    }
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.1
     }
 
     #[test]
@@ -3198,8 +3099,15 @@ mod flex_tests {
             (b.x - (a.x + a.w)).abs() < 0.01,
             "the second starts where the first ends"
         );
-        // auto items share the row with their frames: the two fill it exactly
-        let r = lay(&[div(frame, "a"), div(frame, "b")], 400.0);
+        // items that grow share the row with their frames: the two fill it
+        // exactly; without `flex-grow` they would hug their text
+        let r = lay(
+            &[
+                div(&format!("{frame}; flex: 1"), "a"),
+                div(&format!("{frame}; flex: 1"), "b"),
+            ],
+            400.0,
+        );
         let kids = flex_children(&r);
         let (a, b) = (kids[0].border_box(), kids[1].border_box());
         assert!((a.w - 192.0).abs() < 0.01, "half of the row: {a:?}");
@@ -3211,13 +3119,371 @@ mod flex_tests {
     }
 
     #[test]
-    fn flex_auto_children_share_free_space() {
+    fn flex_items_without_a_width_take_what_their_content_needs() {
         let r = lay(&[div("", "a"), div("", "b"), div("", "c")], 400.0);
         let kids = flex_children(&r);
-        // body content 784 -> each child 784/3
+        // as a browser lays them out: each as wide as its word, the next
+        // one right after it — the spare room is nobody's
         let w = kids[0].rect.w;
-        assert!((w - 384.0 / 3.0).abs() < 0.5, "auto width {w}");
-        assert!((kids[1].rect.x - kids[0].rect.x - w).abs() < 0.5);
+        assert!(w > 0.0 && w < 384.0 / 3.0, "content width {w}");
+        assert!((kids[1].rect.x - (kids[0].rect.x + w)).abs() < 0.01);
+        assert!((kids[2].rect.x - (kids[1].rect.x + kids[1].rect.w)).abs() < 0.01);
+        // growing from a basis of 0, they are equal thirds of the 384 row
+        let r = lay(
+            &[
+                div("flex: 1", "a"),
+                div("flex: 1", "b"),
+                div("flex: 1", "c"),
+            ],
+            400.0,
+        );
+        let kids = flex_children(&r);
+        let w = kids[0].rect.w;
+        assert!((w - 384.0 / 3.0).abs() < 0.01, "a third: {w}");
+        assert!((kids[1].rect.x - (kids[0].rect.x + w)).abs() < 0.01);
+    }
+
+    #[test]
+    fn flex_grow_shares_the_spare_room_by_factor() {
+        // 100px of items in a 384px row leaves 284, split 1:3
+        let r = lay(
+            &[
+                div("width: 50px; flex-grow: 1", ""),
+                div("width: 50px; flex-grow: 3", ""),
+            ],
+            400.0,
+        );
+        let kids = flex_children(&r);
+        assert!(near(kids[0].rect.w, 121.0), "{}", kids[0].rect.w);
+        assert!(near(kids[1].rect.w, 263.0), "{}", kids[1].rect.w);
+        assert!(near(kids[1].rect.x, kids[0].rect.x + 121.0));
+        // a factor below one does not fill the row: half of the room, at most
+        let r = lay(
+            &[
+                div("width: 50px; flex-grow: 0.5", ""),
+                div("width: 50px", ""),
+            ],
+            400.0,
+        );
+        let kids = flex_children(&r);
+        assert!(near(kids[0].rect.w, 192.0), "{}", kids[0].rect.w);
+        assert!(near(kids[1].rect.x, kids[0].rect.x + 192.0));
+    }
+
+    #[test]
+    fn flex_shrink_is_scaled_by_the_base_size() {
+        // 500px of items in a 384px row: 116 too many, borne in proportion
+        // to shrink factor x base size, 300:200
+        let r = lay(&[div("width: 300px", ""), div("width: 200px", "")], 400.0);
+        let kids = flex_children(&r);
+        assert!(near(kids[0].rect.w, 230.4), "{}", kids[0].rect.w);
+        assert!(near(kids[1].rect.w, 153.6), "{}", kids[1].rect.w);
+        // one that will not shrink leaves it all to the other
+        let r = lay(
+            &[
+                div("width: 300px", ""),
+                div("width: 200px; flex-shrink: 0", ""),
+            ],
+            400.0,
+        );
+        let kids = flex_children(&r);
+        assert!(near(kids[0].rect.w, 184.0), "{}", kids[0].rect.w);
+        assert!(near(kids[1].rect.w, 200.0), "{}", kids[1].rect.w);
+    }
+
+    #[test]
+    fn the_automatic_minimum_holds_an_item_at_its_longest_word() {
+        // how wide the word is on its own
+        let word = flex_children(&lay(
+            &[div("", "Supercalifragilisticexpialidocious")],
+            400.0,
+        ))[0]
+            .rect
+            .w;
+        assert!(word > 150.0, "the word is wide: {word}");
+        // an item with a width of its own is held at that width ...
+        let r = lay(
+            &[
+                div("width: 384px", ""),
+                div("width: 100px", "Supercalifragilisticexpialidocious"),
+            ],
+            400.0,
+        );
+        let kids = flex_children(&r);
+        assert!(near(kids[1].rect.w, 100.0), "{}", kids[1].rect.w);
+        assert!(near(kids[0].rect.w, 284.0), "{}", kids[0].rect.w);
+        // ... one sized by its content at the word itself: the other item
+        // gives up all the room
+        let r = lay(
+            &[
+                div("width: 384px", ""),
+                div("", "Supercalifragilisticexpialidocious"),
+            ],
+            400.0,
+        );
+        let kids = flex_children(&r);
+        assert!(near(kids[1].rect.w, word), "{} vs {word}", kids[1].rect.w);
+        assert!(near(kids[0].rect.w, 384.0 - word), "{}", kids[0].rect.w);
+        // `min-width: 0` lets it go narrower and wrap (overflowing its word)
+        let r = lay(
+            &[
+                div("width: 384px", ""),
+                div("min-width: 0", "Supercalifragilisticexpialidocious"),
+            ],
+            400.0,
+        );
+        let kids = flex_children(&r);
+        let total = 384.0 + word;
+        let shrunk = word * 384.0 / total;
+        assert!(
+            near(kids[1].rect.w, shrunk),
+            "{} vs {shrunk}",
+            kids[1].rect.w
+        );
+    }
+
+    #[test]
+    fn flex_basis_is_where_an_item_starts() {
+        // the same basis and the same factor: equal shares, whatever the content
+        let r = lay(
+            &[
+                div("flex-basis: 100px; flex-grow: 1", ""),
+                div("flex: 1 1 100px", "some words here"),
+            ],
+            400.0,
+        );
+        let kids = flex_children(&r);
+        assert!(near(kids[0].rect.w, 192.0), "{}", kids[0].rect.w);
+        assert!(near(kids[1].rect.w, 192.0), "{}", kids[1].rect.w);
+        // a basis of 0 grows from nothing: the content does not count
+        let r = lay(
+            &[div("flex: 1 1 0", ""), div("flex: 1 1 0", "mmmmmmmmmm")],
+            400.0,
+        );
+        let kids = flex_children(&r);
+        assert!(near(kids[0].rect.w, 192.0) && near(kids[1].rect.w, 192.0));
+        // a `border-box` basis includes the frame; `none` keeps the content size
+        let r = lay(
+            &[
+                div(
+                    "flex: none; box-sizing: border-box; padding: 10px; width: 100px",
+                    "",
+                ),
+                div("flex: none", "mmmmmmmmmm"),
+            ],
+            400.0,
+        );
+        let kids = flex_children(&r);
+        assert!(near(kids[0].rect.w, 80.0), "{}", kids[0].rect.w);
+        let alone = flex_children(&lay(&[div("", "mmmmmmmmmm")], 400.0))[0]
+            .rect
+            .w;
+        assert!(near(kids[1].rect.w, alone));
+    }
+
+    #[test]
+    fn align_items_places_items_across_the_row() {
+        // the row is 100px tall: one item fills it, one sits in the middle,
+        // one at the end
+        let r = flex_with(
+            "height: 100px",
+            &[
+                div("width: 50px", ""),
+                div("width: 50px; height: 20px; align-self: center", ""),
+                div("width: 50px; height: 20px; align-self: flex-end", ""),
+            ],
+        );
+        let (top, kids) = (flex_box(&r).rect.y, flex_children(&r));
+        assert!(near(kids[0].rect.h, 100.0), "{}", kids[0].rect.h);
+        assert!(near(kids[1].rect.y - top, 40.0), "{}", kids[1].rect.y - top);
+        assert!(near(kids[2].rect.y - top, 80.0), "{}", kids[2].rect.y - top);
+        // on the container, for every item without a say of its own
+        let r = flex_with(
+            "height: 100px; align-items: center",
+            &[div("width: 50px; height: 20px", ""), div("width: 50px", "")],
+        );
+        let (top, kids) = (flex_box(&r).rect.y, flex_children(&r));
+        assert!(near(kids[0].rect.y - top, 40.0));
+        let h = kids[1].rect.h;
+        assert!(h < 100.0, "not stretched under `center`: {h}");
+        assert!(near(kids[1].rect.y - top, (100.0 - h) / 2.0));
+        // a margin moves the item in from the edge it is placed at
+        let r = flex_with(
+            "height: 100px",
+            &[div("width: 50px; height: 20px; margin-top: 10px", "")],
+        );
+        let (top, kids) = (flex_box(&r).rect.y, flex_children(&r));
+        assert!(near(kids[0].rect.y - top, 10.0));
+        // an `auto` margin takes the room: the item ends up in the middle
+        let r = flex_with(
+            "height: 100px",
+            &[div(
+                "width: 50px; height: 20px; margin-top: auto; margin-bottom: auto",
+                "",
+            )],
+        );
+        let (top, kids) = (flex_box(&r).rect.y, flex_children(&r));
+        assert!(near(kids[0].rect.y - top, 40.0), "{}", kids[0].rect.y - top);
+    }
+
+    #[test]
+    fn align_items_baseline_lines_the_text_up() {
+        // a tall item and a short one: both first lines at the same height
+        let r = flex_with(
+            "align-items: baseline",
+            &[
+                div("width: 50px; padding-top: 30px", "mmmm"),
+                div("width: 50px", "mmmm"),
+            ],
+        );
+        let kids = flex_children(&r);
+        let (a, b) = (&kids[0].all_lines[0], &kids[1].all_lines[0]);
+        assert!(
+            near(a.y + a.baseline, b.y + b.baseline),
+            "{} vs {}",
+            a.y + a.baseline,
+            b.y + b.baseline
+        );
+        assert!(
+            kids[0].border_box().y < kids[1].border_box().y,
+            "the padded one starts higher"
+        );
+    }
+
+    #[test]
+    fn flex_wrap_breaks_the_row_into_lines() {
+        // five 150px items with 10px gaps in 384px: two to a line, then one
+        let items: Vec<NodeRef> = (0..5)
+            .map(|_| div("width: 150px; height: 30px", ""))
+            .collect();
+        let r = flex_with("gap: 10px; flex-wrap: wrap", &items);
+        let kids = flex_children(&r);
+        assert!(near(kids[1].rect.x - kids[0].rect.x, 160.0));
+        assert!(
+            near(kids[2].rect.x, kids[0].rect.x),
+            "a new line starts at the edge"
+        );
+        assert!(
+            near(kids[2].rect.y - kids[0].rect.y, 40.0),
+            "30 and the 10px gap"
+        );
+        assert!(near(kids[4].rect.y - kids[0].rect.y, 80.0));
+        assert!(near(flex_box(&r).rect.h, 110.0), "{}", flex_box(&r).rect.h);
+        // a definite height: the lines start from the top, or the middle
+        let r = flex_with(
+            "gap: 10px; flex-wrap: wrap; height: 160px; align-content: center",
+            &items,
+        );
+        let (top, kids) = (flex_box(&r).rect.y, flex_children(&r));
+        assert!(near(kids[0].rect.y - top, 25.0), "{}", kids[0].rect.y - top);
+        assert!(near(kids[4].rect.y - top, 105.0));
+        // from the bottom up with `wrap-reverse`: the first line lowest
+        let r = flex_with("gap: 10px; flex-wrap: wrap-reverse", &items);
+        let kids = flex_children(&r);
+        assert!(
+            near(kids[0].rect.y - kids[4].rect.y, 80.0),
+            "{}",
+            kids[0].rect.y - kids[4].rect.y
+        );
+    }
+
+    #[test]
+    fn order_and_reversed_axes_decide_what_comes_first() {
+        let r = lay(
+            &[
+                div("width: 50px; order: 2", ""),
+                div("width: 50px; order: 1", ""),
+                div("width: 50px", ""),
+            ],
+            400.0,
+        );
+        let kids = flex_children(&r);
+        let x = |i: usize| kids[i].border_box().x;
+        assert!(x(2) < x(1) && x(1) < x(0), "by order, then document order");
+        // the main axis runs right to left: the first item is at the right edge
+        let r = flex_with(
+            "flex-direction: row-reverse",
+            &[div("width: 50px", ""), div("width: 100px", "")],
+        );
+        let (kids, box_) = (flex_children(&r), flex_box(&r).border_box());
+        assert!(
+            near(kids[0].border_box().x + 50.0, box_.x + box_.w),
+            "{}",
+            kids[0].border_box().x
+        );
+        assert!(near(kids[1].border_box().x + 100.0, kids[0].border_box().x));
+        // bottom to top: the first item is at the bottom edge
+        let r = flex_with(
+            "flex-direction: column-reverse; height: 100px",
+            &[div("height: 30px", ""), div("height: 30px", "")],
+        );
+        let (kids, box_) = (flex_children(&r), flex_box(&r).border_box());
+        assert!(
+            near(kids[0].border_box().y + 30.0, box_.y + box_.h),
+            "{}",
+            kids[0].border_box().y
+        );
+        assert!(near(kids[1].border_box().y + 30.0, kids[0].border_box().y));
+    }
+
+    #[test]
+    fn a_column_grows_downwards() {
+        // two items share a 100px column equally from a basis of 0 (`flex: 1`
+        // is `1 1 0`): the line of text each holds does not count
+        let r = flex_with(
+            "flex-direction: column; height: 100px",
+            &[div("flex: 1", "mm"), div("flex: 1", "mm")],
+        );
+        let kids = flex_children(&r);
+        let (a, b) = (kids[0].rect.h, kids[1].rect.h);
+        assert!(near(a, 50.0) && near(b, 50.0), "{a} + {b}");
+        // with `flex: 1 1 auto` the line is where an item starts: each gets
+        // half of what is left after both lines
+        let line = kids[0].all_lines[0].height;
+        let r = flex_with(
+            "flex-direction: column; height: 100px",
+            &[div("flex: 1 1 0", "mm"), div("flex: 1 1 auto", "mm")],
+        );
+        let kids = flex_children(&r);
+        let (a, b) = (kids[0].rect.h, kids[1].rect.h);
+        assert!(near(a + b, 100.0), "{a} + {b}");
+        assert!(near(b - a, line), "the line one of them started from");
+        assert!(near(kids[1].border_box().y - kids[0].border_box().y, a));
+        // across: full width unless the item says otherwise
+        assert!(near(kids[0].rect.w, 384.0), "{}", kids[0].rect.w);
+        let r = flex_with(
+            "flex-direction: column; height: 100px; align-items: flex-start",
+            &[div("", "mmmm"), div("flex: 1", "mmmm")],
+        );
+        let kids = flex_children(&r);
+        let hug = flex_children(&lay(&[div("", "mmmm")], 400.0))[0].rect.w;
+        assert!(near(kids[0].rect.w, hug), "{} vs {hug}", kids[0].rect.w);
+        // an item cannot be shrunk below its content without `min-height: 0`
+        let r = flex_with(
+            "flex-direction: column; height: 20px",
+            &[div("width: 50px", "mm"), div("width: 50px", "mm")],
+        );
+        let kids = flex_children(&r);
+        let line = kids[0].all_lines[0].height;
+        assert!(
+            near(kids[0].rect.h, line) && near(kids[1].rect.h, line),
+            "both keep their line"
+        );
+        // `min-height: 0` lets them be shrunk: they are placed 10px apart
+        // (this engine keeps a box at least as tall as its content, by design)
+        let r = flex_with(
+            "flex-direction: column; height: 20px",
+            &[
+                div("width: 50px; min-height: 0", "mm"),
+                div("width: 50px; min-height: 0", "mm"),
+            ],
+        );
+        let kids = flex_children(&r);
+        assert!(
+            near(kids[1].border_box().y - kids[0].border_box().y, 10.0),
+            "{}",
+            kids[1].border_box().y - kids[0].border_box().y
+        );
     }
 
     #[test]
@@ -3293,7 +3559,7 @@ mod flex_tests {
         append_child(&doc, el.clone());
         let style = uf_css::compute_styles(&el, uf_css::ua_stylesheet(), &[&sheet], None, 800.0);
         assert_eq!(style.display, Display::Flex);
-        assert_eq!(style.flex_direction, FlexDirection::Column);
+        assert_eq!(style.flex_direction, uf_css::FlexDirection::Column);
         assert_eq!(style.justify_content, JustifyContent::Center);
         assert_eq!(style.gap, Some(Length(8.0, uf_css::LengthUnit::Px)));
     }
@@ -3344,8 +3610,8 @@ mod flex_tests {
 
     #[test]
     fn flex_space_between_with_auto_width_children() {
-        // [fixed 100px][auto][fixed 100px]: the auto child already took all
-        // the free space, so none is left to distribute between the items
+        // [fixed 100px][as wide as its word][fixed 100px]: the spare room
+        // is shared out between the items, the middle one centred
         let flex = Node::element("div");
         if let NodeKind::Element(e) = &mut flex.borrow_mut().kind {
             e.set_attr(
@@ -3360,17 +3626,16 @@ mod flex_tests {
         let kids = flex_children(&r);
         let (left, mid, right) = (&kids[0], &kids[1], &kids[2]);
         assert!(
-            (mid.rect.w - 184.0).abs() < 0.01,
-            "auto width {}",
+            mid.rect.w > 0.0 && mid.rect.w < 184.0,
+            "content width {}",
             mid.rect.w
         );
+        let spare = 184.0 - mid.rect.w;
         assert!(
-            (mid.rect.x - (left.rect.x + 100.0)).abs() < 0.01,
-            "the auto child must follow the fixed one: {} vs {}",
-            mid.rect.x,
-            left.rect.x + 100.0
+            (mid.rect.x - (left.rect.x + 100.0 + spare / 2.0)).abs() < 0.01,
+            "the middle child sits in the middle: {}",
+            mid.rect.x
         );
-        assert!((right.rect.x - (mid.rect.x + mid.rect.w)).abs() < 0.01);
         assert!(
             (right.rect.x + right.rect.w - (left.rect.x + 384.0)).abs() < 0.01,
             "the last child must end at the container edge: {}",

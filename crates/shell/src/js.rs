@@ -12,10 +12,10 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use uf_css::{
-    BorderStyle, BoxSizing, CalcLength, Color, ComputedStyle, Display, FamilyKind, FlexDirection,
-    FontStyle, GradientDirection, JustifyContent, LineHeight, LinearGradient, Overflow, Position,
-    Selector, TextAlign, TextOverflow, TextTransform, VerticalAlign, Visibility, WhiteSpace,
-    ZIndex,
+    AlignContent, AlignItems, BorderStyle, BoxSizing, CalcLength, Color, ComputedStyle, Display,
+    FamilyKind, FlexDirection, FlexWrap, FontStyle, GradientDirection, JustifyContent, LineHeight,
+    LinearGradient, Overflow, Position, Selector, TextAlign, TextOverflow, TextTransform,
+    VerticalAlign, Visibility, WhiteSpace, ZIndex,
 };
 use uf_dom::{Node, NodeId, NodeKind, NodeRef};
 use uf_js::{parse, strict_eq, Array, Interp, NativeVal, Object, Value};
@@ -2497,7 +2497,9 @@ pub fn style_object(style: &ComputedStyle, root_font: f32, used: Option<(f32, f3
             "flexDirection",
             match style.flex_direction {
                 FlexDirection::Row => "row",
+                FlexDirection::RowReverse => "row-reverse",
                 FlexDirection::Column => "column",
+                FlexDirection::ColumnReverse => "column-reverse",
             },
         );
         put(
@@ -2507,6 +2509,59 @@ pub fn style_object(style: &ComputedStyle, root_font: f32, used: Option<(f32, f3
                 JustifyContent::Center => "center",
                 JustifyContent::FlexEnd => "flex-end",
                 JustifyContent::SpaceBetween => "space-between",
+                JustifyContent::SpaceAround => "space-around",
+                JustifyContent::SpaceEvenly => "space-evenly",
+            },
+        );
+        put("flexGrow", &format_number(f64::from(style.flex_grow)));
+        put("flexShrink", &format_number(f64::from(style.flex_shrink)));
+        put(
+            "flexBasis",
+            &style
+                .flex_basis
+                .map(|l| calc_css(&CalcLength::from(l), font, root_font))
+                .unwrap_or_else(|| "auto".to_string()),
+        );
+        put(
+            "flexWrap",
+            match style.flex_wrap {
+                FlexWrap::NoWrap => "nowrap",
+                FlexWrap::Wrap => "wrap",
+                FlexWrap::WrapReverse => "wrap-reverse",
+            },
+        );
+        put("order", &style.order.to_string());
+        put(
+            "alignItems",
+            match style.align_items {
+                AlignItems::Stretch => "stretch",
+                AlignItems::FlexStart => "flex-start",
+                AlignItems::Center => "center",
+                AlignItems::FlexEnd => "flex-end",
+                AlignItems::Baseline => "baseline",
+            },
+        );
+        put(
+            "alignSelf",
+            match style.align_self {
+                None => "auto",
+                Some(AlignItems::Stretch) => "stretch",
+                Some(AlignItems::FlexStart) => "flex-start",
+                Some(AlignItems::Center) => "center",
+                Some(AlignItems::FlexEnd) => "flex-end",
+                Some(AlignItems::Baseline) => "baseline",
+            },
+        );
+        put(
+            "alignContent",
+            match style.align_content {
+                AlignContent::Stretch => "stretch",
+                AlignContent::FlexStart => "flex-start",
+                AlignContent::Center => "center",
+                AlignContent::FlexEnd => "flex-end",
+                AlignContent::SpaceBetween => "space-between",
+                AlignContent::SpaceAround => "space-around",
+                AlignContent::SpaceEvenly => "space-evenly",
             },
         );
         put(
@@ -4955,6 +5010,16 @@ mod tests {
             ("maxWidth", "none"),
             ("textAlign", "left"),
             ("whiteSpace", "normal"),
+            ("flexDirection", "row"),
+            ("justifyContent", "flex-start"),
+            ("flexGrow", "0"),
+            ("flexShrink", "1"),
+            ("flexBasis", "auto"),
+            ("flexWrap", "nowrap"),
+            ("order", "0"),
+            ("alignItems", "stretch"),
+            ("alignSelf", "auto"),
+            ("alignContent", "stretch"),
         ] {
             assert_eq!(prop(&o, name), text(want), "{name}");
         }
@@ -4962,6 +5027,28 @@ mod tests {
         let laid = style_object(&ComputedStyle::default(), 16.0, Some((100.0, 20.5)));
         assert_eq!(prop(&laid, "width"), text("100px"));
         assert_eq!(prop(&laid, "height"), text("20.5px"));
+        // what a page declares, as a browser reports it (shorthands split up)
+        let p = Page::new(
+            "<div id=\"x\" style=\"display: flex; flex: 2 0 100px; flex-wrap: wrap-reverse; order: 3; \
+             align-self: flex-end; align-content: space-evenly; justify-content: space-around\"></div>",
+        );
+        for (name, want) in [
+            ("flexGrow", "2"),
+            ("flexShrink", "0"),
+            ("flexBasis", "100px"),
+            ("flexWrap", "wrap-reverse"),
+            ("order", "3"),
+            ("alignSelf", "flex-end"),
+            ("alignContent", "space-evenly"),
+            ("justifyContent", "space-around"),
+            ("alignItems", "stretch"),
+            ("flexDirection", "row"),
+        ] {
+            p.expect(
+                &format!("getComputedStyle(document.getElementById('x')).{name}"),
+                want,
+            );
+        }
         // `getPropertyValue` takes the CSS spelling
         let Value::Native(n) = prop(&laid, "getPropertyValue") else {
             panic!("getComputedStyle() has no getPropertyValue");

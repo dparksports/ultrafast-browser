@@ -115,7 +115,26 @@ pub enum TextTransform {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FlexDirection {
     Row,
+    /// The main axis runs right to left.
+    RowReverse,
     Column,
+    /// The main axis runs bottom to top.
+    ColumnReverse,
+}
+
+impl FlexDirection {
+    /// True when the main axis is horizontal.
+    pub fn is_row(self) -> bool {
+        matches!(self, FlexDirection::Row | FlexDirection::RowReverse)
+    }
+
+    /// True when the main axis starts at what is usually its end.
+    pub fn is_reversed(self) -> bool {
+        matches!(
+            self,
+            FlexDirection::RowReverse | FlexDirection::ColumnReverse
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -124,6 +143,43 @@ pub enum JustifyContent {
     Center,
     FlexEnd,
     SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+
+/// `align-items` and `align-self`: where an item sits on the cross axis of
+/// its line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AlignItems {
+    /// Fill the line (`auto` cross size only; anything else sits at the start).
+    Stretch,
+    FlexStart,
+    Center,
+    FlexEnd,
+    /// First baselines line up (a row); otherwise as `flex-start`.
+    Baseline,
+}
+
+/// `align-content`: where the lines of a flex container that wraps sit on
+/// its cross axis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AlignContent {
+    /// The lines share the cross size out equally.
+    Stretch,
+    FlexStart,
+    Center,
+    FlexEnd,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FlexWrap {
+    NoWrap,
+    Wrap,
+    /// As `wrap`, with the lines stacked from the cross end.
+    WrapReverse,
 }
 
 /// How a border side is drawn. `None` and `Hidden` sides are not drawn: their
@@ -346,6 +402,22 @@ pub struct ComputedStyle {
     pub flex_direction: FlexDirection,
     pub justify_content: JustifyContent,
     pub gap: Option<Length>,
+    /// `flex-grow`, `flex-shrink`: how gladly a flex item takes, or gives
+    /// up, room on the main axis.
+    pub flex_grow: f32,
+    pub flex_shrink: f32,
+    /// `flex-basis`: the main size a flex item starts from; `None` is `auto`,
+    /// its `width`/`height` or else what its content needs.
+    pub flex_basis: Option<Length>,
+    /// `align-items`: the default for the items of a flex container.
+    pub align_items: AlignItems,
+    /// `align-self`, declared on the item; `None` (`auto`) defers to the
+    /// container's `align-items`.
+    pub align_self: Option<AlignItems>,
+    pub align_content: AlignContent,
+    pub flex_wrap: FlexWrap,
+    /// `order`: items of a lower order come first on the main axis.
+    pub order: i32,
     pub border_radius: Option<Length>,
     pub background_image: Option<String>,
     pub opacity: f32,
@@ -417,6 +489,14 @@ impl Default for ComputedStyle {
             white_space: WhiteSpace::Normal,
             flex_direction: FlexDirection::Row,
             justify_content: JustifyContent::FlexStart,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: None,
+            align_items: AlignItems::Stretch,
+            align_self: None,
+            align_content: AlignContent::Stretch,
+            flex_wrap: FlexWrap::NoWrap,
+            order: 0,
             gap: None,
             border_radius: None,
             background_image: None,
@@ -631,6 +711,15 @@ struct Partial {
     text_transform: Option<TextTransform>,
     flex_direction: Option<FlexDirection>,
     justify_content: Option<JustifyContent>,
+    flex_grow: Option<f32>,
+    flex_shrink: Option<f32>,
+    /// `None` until declared; `Some(FlexBasis::Auto)` once it is `auto`.
+    flex_basis: Option<FlexBasis>,
+    align_items: Option<AlignItems>,
+    align_self: Option<AlignItems>,
+    align_content: Option<AlignContent>,
+    flex_wrap: Option<FlexWrap>,
+    order: Option<i32>,
     gap: Option<Length>,
     border_radius: Option<Length>,
     background_image: Option<BgImage>,
@@ -1081,6 +1170,17 @@ fn finish(
             .unwrap_or(def.text_transform),
         flex_direction: p.flex_direction.unwrap_or(def.flex_direction),
         justify_content: p.justify_content.unwrap_or(def.justify_content),
+        flex_grow: p.flex_grow.unwrap_or(def.flex_grow),
+        flex_shrink: p.flex_shrink.unwrap_or(def.flex_shrink),
+        flex_basis: match p.flex_basis {
+            Some(FlexBasis::Length(l)) => Some(l),
+            _ => None,
+        },
+        align_items: p.align_items.unwrap_or(def.align_items),
+        align_self: p.align_self,
+        align_content: p.align_content.unwrap_or(def.align_content),
+        flex_wrap: p.flex_wrap.unwrap_or(def.flex_wrap),
+        order: p.order.unwrap_or(def.order),
         gap: p.gap,
         border_radius: p.border_radius,
         background_image,
@@ -1317,7 +1417,9 @@ fn apply(p: &mut Partial, name: &str, v: &Value, env: &Env<'_>) -> bool {
             if let Value::Keyword(k) = v {
                 p.flex_direction = match k.as_str() {
                     "row" => Some(FlexDirection::Row),
+                    "row-reverse" => Some(FlexDirection::RowReverse),
                     "column" => Some(FlexDirection::Column),
+                    "column-reverse" => Some(FlexDirection::ColumnReverse),
                     _ => None,
                 };
             }
@@ -1329,8 +1431,76 @@ fn apply(p: &mut Partial, name: &str, v: &Value, env: &Env<'_>) -> bool {
                     "center" => Some(JustifyContent::Center),
                     "flex-end" | "end" => Some(JustifyContent::FlexEnd),
                     "space-between" => Some(JustifyContent::SpaceBetween),
+                    "space-around" => Some(JustifyContent::SpaceAround),
+                    "space-evenly" => Some(JustifyContent::SpaceEvenly),
                     _ => None,
                 };
+            }
+        }
+        "flex-grow" => {
+            if let Value::Number(n) = v {
+                p.flex_grow = Some(n.max(0.0));
+            }
+        }
+        "flex-shrink" => {
+            if let Value::Number(n) = v {
+                p.flex_shrink = Some(n.max(0.0));
+            }
+        }
+        "flex-basis" => p.flex_basis = Some(flex_basis_from(v)),
+        "flex" => apply_flex_shorthand(p, v),
+        "align-items" => p.align_items = align_from(v),
+        // `align-self: auto` (`None`) follows the container's `align-items`
+        "align-self" => p.align_self = align_from(v),
+        "align-content" => {
+            if let Value::Keyword(k) = v {
+                p.align_content = match k.as_str() {
+                    "stretch" => Some(AlignContent::Stretch),
+                    "flex-start" | "start" => Some(AlignContent::FlexStart),
+                    "center" => Some(AlignContent::Center),
+                    "flex-end" | "end" => Some(AlignContent::FlexEnd),
+                    "space-between" => Some(AlignContent::SpaceBetween),
+                    "space-around" => Some(AlignContent::SpaceAround),
+                    "space-evenly" => Some(AlignContent::SpaceEvenly),
+                    _ => None,
+                };
+            }
+        }
+        // one or two keywords: the first for `align-content`, the second for
+        // `justify-content` and defaulting to the first
+        "place-content" => {
+            if let Some(parts) = components(v) {
+                if parts.is_empty() || parts.len() > 2 {
+                    return false;
+                }
+                apply(p, "align-content", &parts[0], env);
+                let justify = parts.get(1).unwrap_or(&parts[0]);
+                apply(p, "justify-content", justify, env);
+            }
+        }
+        // `align-items` and `justify-items`; a flex container has no use for
+        // the latter (its items are lined up by `justify-content`)
+        "place-items" => {
+            if let Some(parts) = components(v) {
+                if parts.is_empty() || parts.len() > 2 {
+                    return false;
+                }
+                apply(p, "align-items", &parts[0], env);
+            }
+        }
+        "flex-wrap" => {
+            if let Value::Keyword(k) = v {
+                p.flex_wrap = match k.as_str() {
+                    "nowrap" => Some(FlexWrap::NoWrap),
+                    "wrap" => Some(FlexWrap::Wrap),
+                    "wrap-reverse" => Some(FlexWrap::WrapReverse),
+                    _ => None,
+                };
+            }
+        }
+        "order" => {
+            if let Value::Number(n) = v {
+                p.order = Some(n.round() as i32);
             }
         }
         "gap" => {
@@ -1572,6 +1742,24 @@ fn reset(p: &mut Partial, property: &str, s: &ComputedStyle) -> bool {
         "white-space" => p.white_space = Some(s.white_space),
         "flex-direction" => p.flex_direction = Some(s.flex_direction),
         "justify-content" => p.justify_content = Some(s.justify_content),
+        "flex-grow" => p.flex_grow = Some(s.flex_grow),
+        "flex-shrink" => p.flex_shrink = Some(s.flex_shrink),
+        "flex-basis" => p.flex_basis = Some(flex_basis_of(s)),
+        "flex" => {
+            p.flex_grow = Some(s.flex_grow);
+            p.flex_shrink = Some(s.flex_shrink);
+            p.flex_basis = Some(flex_basis_of(s));
+        }
+        "align-items" => p.align_items = Some(s.align_items),
+        "align-self" => p.align_self = s.align_self,
+        "align-content" => p.align_content = Some(s.align_content),
+        "place-content" => {
+            p.align_content = Some(s.align_content);
+            p.justify_content = Some(s.justify_content);
+        }
+        "place-items" => p.align_items = Some(s.align_items),
+        "flex-wrap" => p.flex_wrap = Some(s.flex_wrap),
+        "order" => p.order = Some(s.order),
         "gap" => p.gap = s.gap,
         "border-radius" => p.border_radius = s.border_radius,
         "opacity" => p.opacity = Some(s.opacity),
@@ -1807,6 +1995,78 @@ fn apply_font_shorthand(p: &mut Partial, v: &Value, parent_font: f32, ctx: &Styl
     p.font_weight = Some(weight.unwrap_or(400));
     p.font_style = Some(style.unwrap_or(FontStyle::Normal));
     p.font_family = Some(family_from_keywords(&family));
+}
+
+/// A declared `flex-basis`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FlexBasis {
+    Auto,
+    Length(Length),
+}
+
+fn flex_basis_of(s: &ComputedStyle) -> FlexBasis {
+    s.flex_basis.map_or(FlexBasis::Auto, FlexBasis::Length)
+}
+
+/// `flex-basis`: a length, or `auto` (`content`, and anything else, size
+/// the item from its content as well).
+fn flex_basis_from(v: &Value) -> FlexBasis {
+    match size_value(v, true) {
+        Some(Size::Plain(l)) => FlexBasis::Length(l),
+        // a sum of several terms is not modelled for a basis
+        Some(Size::Calc(c)) => c.single_term().map_or(FlexBasis::Auto, FlexBasis::Length),
+        Some(Size::Auto) | None => FlexBasis::Auto,
+    }
+}
+
+/// The `flex` shorthand: a grow factor, a shrink factor and a basis, in that
+/// order, any of them left out. Left out they are `1`, `1` and `0` — except
+/// for `auto` (`1 1 auto`) and `none` (`0 0 auto`).
+fn apply_flex_shorthand(p: &mut Partial, v: &Value) {
+    let Some(parts) = components(v) else {
+        return;
+    };
+    let (mut grow, mut shrink, mut basis): (Option<f32>, Option<f32>, Option<FlexBasis>) =
+        (None, None, None);
+    for part in &parts {
+        match part {
+            Value::Number(n) if *n >= 0.0 && grow.is_none() => grow = Some(*n),
+            Value::Number(n) if *n >= 0.0 && shrink.is_none() => shrink = Some(*n),
+            // the unitless zero is the one number a basis can be
+            Value::Number(z) if *z == 0.0 && basis.is_none() => {
+                basis = Some(FlexBasis::Length(zero_px()))
+            }
+            Value::None if parts.len() == 1 => {
+                grow = Some(0.0);
+                shrink = Some(0.0);
+                basis = Some(FlexBasis::Auto);
+            }
+            Value::Auto | Value::Keyword(_) | Value::Length(_) | Value::Calc(_)
+                if basis.is_none() =>
+            {
+                basis = Some(flex_basis_from(part))
+            }
+            _ => return,
+        }
+    }
+    p.flex_grow = Some(grow.unwrap_or(1.0));
+    p.flex_shrink = Some(shrink.unwrap_or(1.0));
+    p.flex_basis = Some(basis.unwrap_or(FlexBasis::Length(zero_px())));
+}
+
+/// `align-items` and `align-self`; `None` for `auto` and anything unknown.
+fn align_from(v: &Value) -> Option<AlignItems> {
+    if let Value::Keyword(k) = v {
+        match k.as_str() {
+            "stretch" => return Some(AlignItems::Stretch),
+            "flex-start" | "start" => return Some(AlignItems::FlexStart),
+            "center" => return Some(AlignItems::Center),
+            "flex-end" | "end" => return Some(AlignItems::FlexEnd),
+            "baseline" => return Some(AlignItems::Baseline),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The family list at the end of a `font` shorthand, as one string. None

@@ -6,10 +6,10 @@ pub mod ua;
 pub mod values;
 
 pub use computed::{
-    compute_styles, compute_styles_in, BorderStyle, BoxSizing, CalcSizes, ComputedStyle,
-    CustomProps, Display, FamilyKind, FlexDirection, FontStyle, JustifyContent, LineHeight,
-    Overflow, Position, StyleCtx, TextAlign, TextOverflow, TextTransform, VerticalAlign,
-    Visibility, WhiteSpace, ZIndex,
+    compute_styles, compute_styles_in, AlignContent, AlignItems, BorderStyle, BoxSizing, CalcSizes,
+    ComputedStyle, CustomProps, Display, FamilyKind, FlexDirection, FlexWrap, FontStyle,
+    JustifyContent, LineHeight, Overflow, Position, StyleCtx, TextAlign, TextOverflow,
+    TextTransform, VerticalAlign, Visibility, WhiteSpace, ZIndex,
 };
 pub use parser::{
     parse_declarations, parse_selector, parse_value, AttrOp, AttrSelector, Combinator, Compound,

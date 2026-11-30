@@ -1037,6 +1037,68 @@ fn invalid_values_leave_earlier_declarations_alone() {
     assert_eq!(s.border_width, Sides::uniform(2.0));
 }
 
+#[test]
+fn flex_item_properties_parse() {
+    let css = "div { flex-direction: row-reverse; justify-content: space-evenly; \
+               align-items: center; align-self: flex-end; align-content: space-between; \
+               flex-wrap: wrap-reverse; order: 3; flex-grow: 2; flex-shrink: 0.5; flex-basis: 30% }";
+    let s = cascade_for("div", None, &[], css, None);
+    assert_eq!(s.flex_direction, FlexDirection::RowReverse);
+    assert_eq!(s.justify_content, JustifyContent::SpaceEvenly);
+    assert_eq!(s.align_items, AlignItems::Center);
+    assert_eq!(s.align_self, Some(AlignItems::FlexEnd));
+    assert_eq!(s.align_content, AlignContent::SpaceBetween);
+    assert_eq!(s.flex_wrap, FlexWrap::WrapReverse);
+    assert_eq!(s.order, 3);
+    assert_eq!((s.flex_grow, s.flex_shrink), (2.0, 0.5));
+    assert_eq!(s.flex_basis, Some(Length(30.0, LengthUnit::Percent)));
+    // nothing of it is inherited: a plain item starts over
+    let s = cascade_child("display: flex; order: 3", "span", "");
+    assert_eq!(s.order, 0);
+
+    // the `flex` shorthand: what it leaves out, and its two keywords
+    let flex = |style: &str| {
+        let s = cascade_for("div", None, &[], "", Some(style));
+        (s.flex_grow, s.flex_shrink, s.flex_basis)
+    };
+    assert_eq!(
+        flex("flex: 2"),
+        (2.0, 1.0, Some(zero())),
+        "`flex: 2` is `2 1 0`"
+    );
+    assert_eq!(
+        flex("flex: 1 0 100px"),
+        (1.0, 0.0, Some(Length(100.0, LengthUnit::Px)))
+    );
+    assert_eq!(
+        flex("flex: 30%"),
+        (1.0, 1.0, Some(Length(30.0, LengthUnit::Percent)))
+    );
+    assert_eq!(flex("flex: auto"), (1.0, 1.0, None));
+    assert_eq!(flex("flex: none"), (0.0, 0.0, None));
+    assert_eq!(flex("flex: 1; flex: initial"), (0.0, 1.0, None));
+    // a negative factor invalidates the shorthand as a whole
+    assert_eq!(flex("flex: 1 1 auto; flex: -1"), (1.0, 1.0, None));
+
+    // `place-*`: two keywords split up, one sets both
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("place-content: center space-between; place-items: end"),
+    );
+    assert_eq!(s.align_content, AlignContent::Center);
+    assert_eq!(s.justify_content, JustifyContent::SpaceBetween);
+    assert_eq!(s.align_items, AlignItems::FlexEnd);
+    let s = cascade_for("div", None, &[], "", Some("place-content: flex-end"));
+    assert_eq!(s.align_content, AlignContent::FlexEnd);
+    assert_eq!(s.justify_content, JustifyContent::FlexEnd);
+    // `align-self: auto` follows the container's `align-items`
+    let s = cascade_for("div", None, &[], "", Some("align-self: auto"));
+    assert_eq!(s.align_self, None);
+}
+
 // ---------------------------------------- custom properties and var()
 
 /// An element with `attrs`.
