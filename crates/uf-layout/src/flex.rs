@@ -268,8 +268,11 @@ fn along(c: &LayoutBox, horizontal: bool) -> (f32, f32, f32) {
 /// how wide it is said to be. Inline elements' own padding and borders are
 /// not counted, and neither is an inline-block (its size is only known once
 /// it is laid out).
-fn min_content_width(b: &LayoutBox, containing_w: f32, own: bool, ctx: &mut Ctx) -> f32 {
+pub(super) fn min_content_width(b: &LayoutBox, containing_w: f32, own: bool, ctx: &mut Ctx) -> f32 {
     let style = &b.style;
+    if style.display.is_table() {
+        return table::intrinsic_width(b, containing_w, false, ctx);
+    }
     let font = style.font_size;
     let pad = style.used_padding();
     let frame = (style.border_width.left + style.border_width.right) * ctx.scale
@@ -421,7 +424,7 @@ fn resolve_flexible(items: &mut [Item], line: &[usize], room: f32) {
 /// Where the first baseline of a laid-out box is, from the top of its border
 /// box: the first line in it, else its bottom edge (as a browser synthesizes
 /// one for a box without text).
-fn first_baseline(b: &LayoutBox) -> f32 {
+pub(super) fn first_baseline(b: &LayoutBox) -> f32 {
     fn first_line(b: &LayoutBox) -> Option<&LineBox> {
         b.all_lines
             .first()

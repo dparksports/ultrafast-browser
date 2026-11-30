@@ -12,7 +12,7 @@ crates/
 ├── uf-html      HTML5 tokenizer + tree builder (the spec's insertion modes; 87.6% of html5lib)
 ├── uf-css       CSS tokenizer, parser, selectors, cascade, UA stylesheet, custom properties, calc(), media queries
 ├── uf-text      Text shaping via cosmic-text (word-level, cached)
-├── uf-layout    Block + inline layout, inline-block, flexbox, overflow clipping + scroll containers, positioned boxes
+├── uf-layout    Block + inline layout, inline-block, flexbox, tables, overflow clipping + scroll containers, positioned boxes
 ├── uf-render    CPU rasterizer (tiny-skia): boxes, borders, gradients, text, images, clipping, stacking
 ├── uf-net       HTTP (reqwest/rustls), file:// and data: URLs, cookie jar, cache, request API, WebSocket codec + transport, storage
 ├── uf-js        ES2020 parser + a tree-walking interpreter (lexer, parser, evaluator)
@@ -118,8 +118,9 @@ picked and connects directly, without a proxy; a synchronous XMLHttpRequest
 blocks the window, as in browsers. An explicit `height`
 acts as a floor when a box shows its overflow. An absolutely positioned
 child of a flex container sits at the corner the items start from. A table
-is a stack of flex rows, its cells growing from what they hold, until
-tables have a layout of their own. A scroll container (`overflow: auto` or `scroll`) scrolls
+lays out by the automatic algorithm only (`table-layout: fixed` acts the
+same), without `rowspan`, and `border-collapse: collapse` stands the
+neighbours' borders side by side instead of merging them. A scroll container (`overflow: auto` or `scroll`) scrolls
 vertically only — by the wheel, or `scrollTop` from a script — without a
 scrollbar and without `scroll` events on the element. A form control shows
 what its markup says: typing into it changes

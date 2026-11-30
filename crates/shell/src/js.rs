@@ -12,10 +12,10 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use uf_css::{
-    AlignContent, AlignItems, BorderStyle, BoxSizing, CalcLength, Color, ComputedStyle, Display,
-    FamilyKind, FlexDirection, FlexWrap, FontStyle, GradientDirection, JustifyContent, LineHeight,
-    LinearGradient, Overflow, Position, Selector, TextAlign, TextOverflow, TextTransform,
-    VerticalAlign, Visibility, WhiteSpace, ZIndex,
+    AlignContent, AlignItems, BorderCollapse, BorderStyle, BoxSizing, CalcLength, Color,
+    ComputedStyle, Display, FamilyKind, FlexDirection, FlexWrap, FontStyle, GradientDirection,
+    JustifyContent, LineHeight, LinearGradient, Overflow, Position, Selector, TextAlign,
+    TextOverflow, TextTransform, VerticalAlign, Visibility, WhiteSpace, ZIndex,
 };
 use uf_dom::{Node, NodeId, NodeKind, NodeRef};
 use uf_js::{parse, strict_eq, Array, Interp, NativeVal, Object, Value};
@@ -2325,6 +2325,12 @@ fn display_css(d: Display) -> &'static str {
         Display::InlineBlock => "inline-block",
         Display::ListItem => "list-item",
         Display::Flex => "flex",
+        Display::Table => "table",
+        Display::InlineTable => "inline-table",
+        Display::TableRow => "table-row",
+        Display::TableRowGroup => "table-row-group",
+        Display::TableCell => "table-cell",
+        Display::TableCaption => "table-caption",
         Display::None => "none",
     }
 }
@@ -2531,6 +2537,22 @@ pub fn style_object(style: &ComputedStyle, root_font: f32, used: Option<(f32, f3
             },
         );
         put("order", &style.order.to_string());
+        put(
+            "borderCollapse",
+            match style.border_collapse {
+                BorderCollapse::Separate => "separate",
+                BorderCollapse::Collapse => "collapse",
+            },
+        );
+        let (across, down) = style.border_spacing;
+        put(
+            "borderSpacing",
+            &format!(
+                "{} {}",
+                calc_css(&CalcLength::from(across), font, root_font),
+                calc_css(&CalcLength::from(down), font, root_font)
+            ),
+        );
         put(
             "alignItems",
             match style.align_items {

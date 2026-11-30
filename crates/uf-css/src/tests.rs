@@ -1010,15 +1010,15 @@ fn border_resets_and_undrawn_sides() {
 #[test]
 fn invalid_values_leave_earlier_declarations_alone() {
     // an unparsable value is ignored; it must not clear what came before
-    let s = cascade_for("td", None, &[], "td { padding: 10px foo; }", None); // UA: 2px 8px
+    let s = cascade_for("td", None, &[], "td { padding: 10px foo; }", None); // UA: 1px
     assert_eq!(
         s.padding,
         Sides {
-            top: Length(2.0, LengthUnit::Px),
-            right: Length(8.0, LengthUnit::Px),
-            bottom: Length(2.0, LengthUnit::Px),
-            left: Length(8.0, LengthUnit::Px),
-        }
+            top: Length(1.0, LengthUnit::Px),
+            right: Length(1.0, LengthUnit::Px),
+            bottom: Length(1.0, LengthUnit::Px),
+            left: Length(1.0, LengthUnit::Px),
+        },
     );
     let css = "div { border: 2px solid red; border-width: 3px foo; border-style: solid bar; border: 1px baz; }";
     let s = cascade_for("div", None, &[], css, None);

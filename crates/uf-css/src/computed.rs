@@ -27,7 +27,39 @@ pub enum Display {
     InlineBlock,
     ListItem,
     Flex,
+    /// A table: its rows' cells share a grid of columns.
+    Table,
+    /// A table laid out in a line, like an inline-block.
+    InlineTable,
+    TableRow,
+    /// `thead`, `tbody` and `tfoot`: rows that belong together.
+    TableRowGroup,
+    TableCell,
+    TableCaption,
     None,
+}
+
+impl Display {
+    /// A table, in a block of its own or in a line.
+    pub fn is_table(self) -> bool {
+        matches!(self, Display::Table | Display::InlineTable)
+    }
+
+    /// The parts a table is built from (the table itself apart).
+    pub fn is_table_part(self) -> bool {
+        matches!(
+            self,
+            Display::TableRow | Display::TableRowGroup | Display::TableCell | Display::TableCaption
+        )
+    }
+}
+
+/// `border-collapse`: whether a table's cells each keep their own border,
+/// with `border-spacing` between them, or the borders are one grid.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BorderCollapse {
+    Separate,
+    Collapse,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -418,6 +450,9 @@ pub struct ComputedStyle {
     pub flex_wrap: FlexWrap,
     /// `order`: items of a lower order come first on the main axis.
     pub order: i32,
+    pub border_collapse: BorderCollapse,
+    /// `border-spacing`: the room between a table's cells, across and down.
+    pub border_spacing: (Length, Length),
     pub border_radius: Option<Length>,
     pub background_image: Option<String>,
     pub opacity: f32,
@@ -497,6 +532,8 @@ impl Default for ComputedStyle {
             align_content: AlignContent::Stretch,
             flex_wrap: FlexWrap::NoWrap,
             order: 0,
+            border_collapse: BorderCollapse::Separate,
+            border_spacing: (zero_px(), zero_px()),
             gap: None,
             border_radius: None,
             background_image: None,
@@ -719,6 +756,8 @@ struct Partial {
     align_self: Option<AlignItems>,
     align_content: Option<AlignContent>,
     flex_wrap: Option<FlexWrap>,
+    border_collapse: Option<BorderCollapse>,
+    border_spacing: Option<(Length, Length)>,
     order: Option<i32>,
     gap: Option<Length>,
     border_radius: Option<Length>,
@@ -1181,6 +1220,8 @@ fn finish(
         align_self: p.align_self,
         align_content: p.align_content.unwrap_or(def.align_content),
         flex_wrap: p.flex_wrap.unwrap_or(def.flex_wrap),
+        border_collapse: p.border_collapse.unwrap_or(def.border_collapse),
+        border_spacing: p.border_spacing.unwrap_or(def.border_spacing),
         order: p.order.unwrap_or(def.order),
         gap: p.gap,
         border_radius: p.border_radius,
@@ -1511,6 +1552,28 @@ fn apply(p: &mut Partial, name: &str, v: &Value, env: &Env<'_>) -> bool {
                 };
             }
         }
+        "border-collapse" => {
+            if let Value::Keyword(k) = v {
+                p.border_collapse = match k.as_str() {
+                    "separate" => Some(BorderCollapse::Separate),
+                    "collapse" => Some(BorderCollapse::Collapse),
+                    _ => None,
+                };
+            }
+        }
+        // one length for both axes, or across then down
+        "border-spacing" => {
+            if let Some(parts) = components(v) {
+                let lengths: Vec<Option<Length>> = parts.iter().map(length_or_zero).collect();
+                match lengths.as_slice() {
+                    [Some(across)] => p.border_spacing = Some((*across, *across)),
+                    [Some(across), Some(down)] => p.border_spacing = Some((*across, *down)),
+                    _ => {}
+                }
+            }
+        }
+        // accepted; a `fixed` layout lays out like the automatic one
+        "table-layout" => {}
         "order" => {
             if let Value::Number(n) = v {
                 p.order = Some(n.round() as i32);
@@ -1772,6 +1835,9 @@ fn reset(p: &mut Partial, property: &str, s: &ComputedStyle) -> bool {
         }
         "place-items" => p.align_items = Some(s.align_items),
         "flex-wrap" => p.flex_wrap = Some(s.flex_wrap),
+        "border-collapse" => p.border_collapse = Some(s.border_collapse),
+        "border-spacing" => p.border_spacing = Some(s.border_spacing),
+        "table-layout" => {}
         "order" => p.order = Some(s.order),
         "gap" => p.gap = s.gap,
         "border-radius" => p.border_radius = s.border_radius,
@@ -1802,8 +1868,16 @@ fn display_from(v: &Value) -> Option<Display> {
             "inline-block" => Display::InlineBlock,
             "list-item" => Display::ListItem,
             "flex" => Display::Flex,
+            "table" => Display::Table,
+            "inline-table" => Display::InlineTable,
+            "table-row" => Display::TableRow,
+            "table-row-group" | "table-header-group" | "table-footer-group" => {
+                Display::TableRowGroup
+            }
+            "table-cell" => Display::TableCell,
+            "table-caption" => Display::TableCaption,
             "none" => Display::None,
-            // table/grid/... degrade to block for now
+            // grid and the rest degrade to block for now
             _ => Display::Block,
         },
         Value::None => Display::None,

@@ -54,13 +54,14 @@ hr { display: block; margin: 8px auto; border: 1px solid rgb(128,128,128); }
 img { display: inline; }
 br { display: inline; }
 
-/* A row is a flex row until tables have a layout of their own: its cells
-   grow from what they hold to fill the table. */
-table, thead, tbody, tfoot { display: block; }
-tr { display: flex; }
-td, th { display: block; padding: 2px 8px; flex: 1 1 auto; }
+/* Tables: a grid of columns sized by what the cells hold, the cells a
+   pixel apart either way (the UA default in browsers too). */
+table { display: table; border-collapse: separate; border-spacing: 2px; box-sizing: border-box; }
+thead, tbody, tfoot { display: table-row-group; }
+tr { display: table-row; }
+td, th { display: table-cell; padding: 1px; vertical-align: middle; }
 th { font-weight: bold; text-align: center; }
-caption { display: block; text-align: center; }
+caption { display: table-caption; text-align: center; }
 
 form, fieldset, legend { display: block; }
 button, input, select, textarea { display: inline-block; }

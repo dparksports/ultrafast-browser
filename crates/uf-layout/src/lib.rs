@@ -8,14 +8,15 @@
 //! All geometry in device pixels, document coordinates (y grows down).
 
 mod flex;
+mod table;
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use uf_css::{
-    compute_styles_in, ua_stylesheet, AlignContent, AlignItems, BoxSizing, CalcLength, Color,
-    ComputedStyle, Display, FlexWrap, FontStyle, JustifyContent, Length, LengthUnit, StyleCtx,
-    Stylesheet, TextAlign, VerticalAlign, Visibility, WhiteSpace, ZIndex,
+    compute_styles_in, ua_stylesheet, AlignContent, AlignItems, BorderCollapse, BoxSizing,
+    CalcLength, Color, ComputedStyle, Display, FlexWrap, FontStyle, JustifyContent, Length,
+    LengthUnit, StyleCtx, Stylesheet, TextAlign, VerticalAlign, Visibility, WhiteSpace, ZIndex,
 };
 use uf_dom::{NodeId, NodeKind, NodeRef};
 use uf_text::{FontSpec, ShapedWord, TextSystem};
@@ -253,6 +254,8 @@ pub struct LayoutBox {
     /// whose content is reached by scrolling up to this less its height.
     /// `None` for any other box.
     pub scroll_extent: Option<f32>,
+    /// How many columns a table cell spans (`colspan`, 1 unless said).
+    pub colspan: u32,
     /// Where an out-of-flow box stood in the flow it was taken out of: the
     /// box that flow was in (its node id), and the corner of its border box
     /// from that box's content corner. What a missing `top`/`left` means.
@@ -279,6 +282,7 @@ impl LayoutBox {
             clip: None,
             z_index: 0,
             scroll_extent: None,
+            colspan: 1,
             static_pos: None,
             inline_segments: Vec::new(),
             used_h: None,
@@ -705,11 +709,19 @@ fn build_tree(
         clip: None,
         z_index: 0,
         scroll_extent: None,
+        colspan: 1,
         inline_segments: Vec::new(),
         used_h: None,
         static_pos: None,
         flow: Vec::new(),
     };
+    // how many columns a cell says it spans
+    if lb.tag == "td" || lb.tag == "th" {
+        lb.colspan = uf_dom::int_attr(node, "colspan")
+            .filter(|n| *n > 0)
+            .unwrap_or(1)
+            .clamp(1, 1000) as u32;
+    }
     // `visibility: hidden` is laid out like anything else — the box keeps
     // the room its content takes — and only not painted (see `uf-render`)
 
@@ -729,7 +741,13 @@ fn build_tree(
         | Display::ListItem
         | Display::Inline
         | Display::InlineBlock
-        | Display::Flex => {
+        | Display::Flex
+        | Display::Table
+        | Display::InlineTable
+        | Display::TableRow
+        | Display::TableRowGroup
+        | Display::TableCell
+        | Display::TableCaption => {
             if display == Display::ListItem {
                 lb.marker = Some(marker_for(node));
             }
@@ -739,6 +757,12 @@ fn build_tree(
             // text (and an image, which has no box of its own) can start an
             // inline run.
             let is_flex = display == Display::Flex;
+            // a table and its rows hold cells, nothing inline: the whitespace
+            // between their tags lays out as nothing
+            let is_table_struct = matches!(
+                display,
+                Display::Table | Display::TableRow | Display::TableRowGroup
+            );
             let box_style = lb.style.clone();
             let mut cur: Vec<Atom> = Vec::new();
             // an <input> has no text of its own: its value (a button's label,
@@ -765,15 +789,17 @@ fn build_tree(
                 let kind = c.borrow().kind.clone();
                 match kind {
                     NodeKind::Text(_) => {
-                        append_atom(
-                            &mut cur,
-                            c,
-                            &box_style,
-                            ctx,
-                            false,
-                            depth,
-                            InlineCtx::none(node_id, &box_style),
-                        );
+                        if !is_table_struct {
+                            append_atom(
+                                &mut cur,
+                                c,
+                                &box_style,
+                                ctx,
+                                false,
+                                depth,
+                                InlineCtx::none(node_id, &box_style),
+                            );
+                        }
                     }
                     NodeKind::Comment(_) | NodeKind::Doctype(_) => {}
                     NodeKind::Element(_) => {
@@ -809,8 +835,8 @@ fn build_tree(
                             }
                             // an inline-block takes its room on the line it
                             // sits on (in a flex container it is an item, like
-                            // any block)
-                            Display::InlineBlock if !is_flex => {
+                            // any block); so does an inline table
+                            Display::InlineBlock | Display::InlineTable if !is_flex => {
                                 append_atom(
                                     &mut cur,
                                     c,
@@ -1496,7 +1522,12 @@ fn layout_box(
         b.flow = new_flow;
     }
 
-    if b.style.display == Display::Flex {
+    if b.style.display.is_table() {
+        let inner_h = table::layout_table(b, width, explicit_h, bx, by, ctx);
+        b.rect.h = inner_h;
+        *y_top +=
+            mt + b.border.top + b.padding.top + inner_h + b.padding.bottom + b.border.bottom + mb;
+    } else if b.style.display == Display::Flex {
         // a flex container has no flow spot for an out-of-flow child: its
         // static position is the corner the items start from
         for out in &mut positioned {
@@ -2980,6 +3011,10 @@ fn fitted_width(b: &LayoutBox, containing_w: f32, ctx: &mut Ctx) -> Option<f32> 
 /// to be; inline elements' own padding and borders are not counted.
 fn max_content_width(b: &LayoutBox, containing_w: f32, ctx: &mut Ctx) -> f32 {
     let style = &b.style;
+    // a table is as wide as its columns together
+    if style.display.is_table() {
+        return table::intrinsic_width(b, containing_w, true, ctx);
+    }
     let font = style.font_size;
     let pad = style.used_padding();
     let frame = (style.border_width.left + style.border_width.right) * ctx.scale
