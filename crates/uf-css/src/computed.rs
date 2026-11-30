@@ -48,6 +48,9 @@ pub enum TextAlign {
     Left,
     Center,
     Right,
+    /// Every line but the last of a block reaches both edges: the gaps
+    /// between its words share the room.
+    Justify,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1178,7 +1181,8 @@ fn apply(p: &mut Partial, name: &str, v: &Value, env: &Env<'_>) -> bool {
                 p.text_align = match k.as_str() {
                     "center" => Some(TextAlign::Center),
                     "right" => Some(TextAlign::Right),
-                    "left" | "start" | "justify" => Some(TextAlign::Left),
+                    "justify" => Some(TextAlign::Justify),
+                    "left" | "start" => Some(TextAlign::Left),
                     _ => None,
                 };
             }

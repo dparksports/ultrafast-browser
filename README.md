@@ -115,8 +115,7 @@ data: URLs (anything else is refused without being sent, and a local file
 reads nothing); a WebSocket does not report the subprotocol the server
 picked and connects directly, without a proxy; a synchronous XMLHttpRequest
 blocks the window, as in browsers. An explicit `height`
-acts as a floor when a box shows its overflow, and `text-align: justify` is
-accepted but not applied. An absolutely positioned box with neither offset
+acts as a floor when a box shows its overflow. An absolutely positioned box with neither offset
 given sits at the corner of its containing block, not where the flow would
 place it. A form control shows what its markup says: typing into it changes
 nothing. This is an engine, not

@@ -1745,6 +1745,16 @@ fn rect_union(a: Rect, b: Rect) -> Rect {
 
 // ---------------------------------------------------------------- line builder
 
+/// What every line of one block is laid out to.
+#[derive(Clone, Copy)]
+struct LineRule {
+    width: f32,
+    /// The least height a line takes: the author's `line-height`.
+    lh_min: f32,
+    x_height: f32,
+    align: TextAlign,
+}
+
 /// The line being packed.
 #[derive(Default)]
 struct Pending {
@@ -1752,6 +1762,9 @@ struct Pending {
     /// How each run sits on the line: by its shift, or against the finished line.
     aligns: Vec<VAlign>,
     cur_x: f32,
+    /// The cursor after the last word, image or inline-block: a space that
+    /// trails is not part of what a justified line must stretch.
+    content_x: f32,
     /// The tallest run box above the baseline: where the line's baseline is.
     ascent: f32,
     /// The lowest run bottom below the baseline.
@@ -1810,30 +1823,40 @@ impl Pending {
     }
 
     /// End the line: align it and advance `y`. `None` when it holds nothing.
-    fn take_line(
-        &mut self,
-        y: &mut f32,
-        line_width: f32,
-        lh_min: f32,
-        x_height: f32,
-        align: TextAlign,
-    ) -> Option<LineBox> {
+    /// A justified `align` stretches a line that wrapped (`justify`), never
+    /// the last line of a block.
+    fn take_line(&mut self, y: &mut f32, rule: LineRule, justify: bool) -> Option<LineBox> {
         if self.runs.is_empty() {
             return None;
         }
         if self.aligns.iter().any(|a| *a != VAlign::Shifted) {
-            self.place_against_line(x_height);
+            self.place_against_line(rule.x_height);
         }
-        let shift = match align {
-            TextAlign::Left => 0.0,
-            TextAlign::Center => ((line_width - self.cur_x) / 2.0).max(0.0),
-            TextAlign::Right => (line_width - self.cur_x).max(0.0),
+        let shift = match rule.align {
+            TextAlign::Left | TextAlign::Justify => 0.0,
+            TextAlign::Center => ((rule.width - self.cur_x) / 2.0).max(0.0),
+            TextAlign::Right => (rule.width - self.cur_x).max(0.0),
         };
-        for run in &mut self.runs {
-            run.x += shift;
+        // the room left over on a justified line, shared by the gaps between
+        // its runs (a trailing space is not part of what must reach the edge)
+        let gaps = self.runs.len().saturating_sub(1);
+        let stretch = if justify && rule.align == TextAlign::Justify && gaps > 0 {
+            (rule.width - self.content_x).max(0.0) / gaps as f32
+        } else {
+            0.0
+        };
+        for (i, run) in self.runs.iter_mut().enumerate() {
+            run.x += shift + stretch * i as f32;
+            // a run whose background covers the space after it grows with it
+            if stretch > 0.0 && run.run.inline().bg_w > run.width {
+                run_inline_mut(run).bg_w += stretch;
+            }
         }
         // every run box fits the line, and so does the author's line-height
-        let height = self.tallest.max(self.ascent + self.descent).max(lh_min);
+        let height = self
+            .tallest
+            .max(self.ascent + self.descent)
+            .max(rule.lh_min);
         let line = LineBox {
             y: *y,
             height,
@@ -1888,6 +1911,12 @@ fn build_lines(
     // the block's own font: measures a blank line, and `vertical-align: middle`
     let spec = ctx.spec_for(style);
     let x_height = 0.5 * style.font_size * ctx.scale;
+    let rule = LineRule {
+        width: line_width,
+        lh_min,
+        x_height,
+        align: style.text_align,
+    };
     // a line only wraps when the block's text allows it
     let wraps = style.white_space.wraps();
     let mut pending = Pending::default();
@@ -1899,15 +1928,7 @@ fn build_lines(
             Atom::Break => {
                 let blank = pending.runs.is_empty();
                 // the line ends whether or not it holds anything
-                flush_into(
-                    &mut pending,
-                    &mut lines,
-                    &mut y,
-                    line_width,
-                    lh_min,
-                    x_height,
-                    style.text_align,
-                );
+                flush_into(&mut pending, &mut lines, &mut y, rule, false);
                 if blank {
                     // a break on an empty line leaves a blank line behind
                     // (a<br><br>b, empty lines in <pre>)
@@ -1956,15 +1977,7 @@ fn build_lines(
                 let stick = word.nowrap && pending.nowrap_tail;
                 let breaks = must_break(&pending, wraps, stick, word.shaped.width, line_width);
                 if breaks {
-                    flush_into(
-                        &mut pending,
-                        &mut lines,
-                        &mut y,
-                        line_width,
-                        lh_min,
-                        x_height,
-                        style.text_align,
-                    );
+                    flush_into(&mut pending, &mut lines, &mut y, rule, true);
                 }
                 let shift = word.inline.shift;
                 pending.ascent = pending.ascent.max(word.shaped.baseline_y + shift);
@@ -1989,6 +2002,7 @@ fn build_lines(
                 pending.last = Some((pending.runs.len() - 1, word.owner));
                 pending.nowrap_tail = word.nowrap;
                 pending.cur_x += word.shaped.width;
+                pending.content_x = pending.cur_x;
             }
             Atom::Image {
                 node_id,
@@ -2003,15 +2017,7 @@ fn build_lines(
                 let img_h = (*h).max(16.0 * ctx.scale);
                 let stick = *nowrap && pending.nowrap_tail;
                 if must_break(&pending, wraps, stick, *w, line_width) {
-                    flush_into(
-                        &mut pending,
-                        &mut lines,
-                        &mut y,
-                        line_width,
-                        lh_min,
-                        x_height,
-                        style.text_align,
-                    );
+                    flush_into(&mut pending, &mut lines, &mut y, rule, true);
                 }
                 pending.ascent = pending.ascent.max(img_h + inline.shift);
                 pending.descent = pending.descent.max(-(inline.shift));
@@ -2033,6 +2039,7 @@ fn build_lines(
                 pending.last = Some((pending.runs.len() - 1, *owner));
                 pending.nowrap_tail = *nowrap;
                 pending.cur_x += *w;
+                pending.content_x = pending.cur_x;
             }
             Atom::InlineBox {
                 node,
@@ -2048,15 +2055,7 @@ fn build_lines(
                 let bb = laid.border_box();
                 let advance = laid.margin.left + bb.w + laid.margin.right;
                 if must_break(&pending, wraps, false, advance, line_width) {
-                    flush_into(
-                        &mut pending,
-                        &mut lines,
-                        &mut y,
-                        line_width,
-                        lh_min,
-                        x_height,
-                        style.text_align,
-                    );
+                    flush_into(&mut pending, &mut lines, &mut y, rule, true);
                 }
                 // after the break, if there was one: where the line starts now
                 let x = x_start + pending.cur_x;
@@ -2088,19 +2087,12 @@ fn build_lines(
                 pending.last = None;
                 pending.nowrap_tail = false;
                 pending.cur_x += advance;
+                pending.content_x = pending.cur_x;
                 boxes.push(laid);
             }
         }
     }
-    flush_into(
-        &mut pending,
-        &mut lines,
-        &mut y,
-        line_width,
-        lh_min,
-        x_height,
-        style.text_align,
-    );
+    flush_into(&mut pending, &mut lines, &mut y, rule, false);
     // each inline-block goes where its run is: its border box's left past
     // its margin, its baseline (shift applied) on the line's
     let mut boxes = boxes.into_iter();
@@ -2167,12 +2159,10 @@ fn flush_into(
     pending: &mut Pending,
     lines: &mut Vec<LineBox>,
     y: &mut f32,
-    line_width: f32,
-    lh_min: f32,
-    x_height: f32,
-    align: TextAlign,
+    rule: LineRule,
+    justify: bool,
 ) {
-    if let Some(line) = pending.take_line(y, line_width, lh_min, x_height, align) {
+    if let Some(line) = pending.take_line(y, rule, justify) {
         lines.push(line);
     } else {
         *pending = Pending::default();
@@ -5066,6 +5056,70 @@ mod css_layout_tests {
         // a box to tick shows no value
         let (_, tick_box) = inline_box(&r, line, &tick);
         assert!(tick_box.all_lines.is_empty());
+    }
+
+    #[test]
+    fn justified_lines_reach_both_edges_except_the_last() {
+        // <p style="width: 130px; text-align: justify">one two three ... </p>
+        let p = styled("p", "width: 130px; text-align: justify");
+        append_text(
+            &p,
+            "one two three four five six seven eight nine ten eleven twelve thirteen",
+        );
+        let mut text = make_text();
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let para = box_of(&r, &p).unwrap();
+        let lines = &para.all_lines;
+        assert!(lines.len() > 2, "{} lines", lines.len());
+        let (left, right) = (para.rect.x, para.rect.x + para.rect.w);
+        for (i, line) in lines.iter().enumerate() {
+            let first = &line.runs[0];
+            let last = line.runs.last().unwrap();
+            let gaps: Vec<f32> = line
+                .runs
+                .windows(2)
+                .map(|pair| pair[1].x - (pair[0].x + pair[0].width))
+                .collect();
+            assert!(close(first.x, left), "line {i} starts at the left edge");
+            if i + 1 < lines.len() {
+                assert!(
+                    close(last.x + last.width, right),
+                    "line {i} reaches the right edge: {} vs {right}",
+                    last.x + last.width
+                );
+                // and it is the gaps that grew, by the same amount each
+                let (min, max): (f32, f32) = gaps
+                    .iter()
+                    .fold((f32::MAX, 0.0), |(a, b), g| (a.min(*g), b.max(*g)));
+                assert!(min > 4.0 && max - min < 0.5, "line {i} gaps {gaps:?}");
+            } else {
+                // the last line keeps its word spaces and stops short
+                assert!(
+                    last.x + last.width < right - 10.0,
+                    "{:?}",
+                    last.x + last.width
+                );
+                assert!(gaps.iter().all(|g| *g < 8.0), "{gaps:?}");
+            }
+        }
+
+        // a line that ends at a forced break is a last line too
+        let p = styled("p", "width: 200px; text-align: justify");
+        append_text(&p, "one two three four");
+        append_child(&p, Node::element("br"));
+        append_text(&p, "five six seven eight");
+        let mut text = make_text();
+        let r = lay(&doc_with(&[&p]), 800.0, &mut text, "");
+        let para = box_of(&r, &p).unwrap();
+        assert_eq!(para.all_lines.len(), 2);
+        for line in &para.all_lines {
+            let last = line.runs.last().unwrap();
+            assert!(
+                last.x + last.width < para.rect.x + 150.0,
+                "{:?}",
+                last.x + last.width
+            );
+        }
     }
 
     #[test]

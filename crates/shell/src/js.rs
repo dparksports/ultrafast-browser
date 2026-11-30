@@ -2398,6 +2398,7 @@ pub fn style_object(style: &ComputedStyle, root_font: f32, used: Option<(f32, f3
                 TextAlign::Left => "left",
                 TextAlign::Center => "center",
                 TextAlign::Right => "right",
+                TextAlign::Justify => "justify",
             },
         );
         put(
