@@ -687,15 +687,66 @@ impl MediaScope {
     }
 }
 
+/// A web font a stylesheet declares: `@font-face { font-family: "X";
+/// src: url(f.woff2) }`. The `font-weight` and `font-style` descriptors are
+/// left to the font file itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontFace {
+    /// The family name, as the page writes it in `font-family`.
+    pub family: String,
+    /// The `src` URL, as written (resolved against the sheet's URL).
+    pub src: String,
+}
+
+impl FontFace {
+    /// Read the two descriptors an inline font needs; anything without both
+    /// is nothing.
+    fn parse(body: &str) -> Option<FontFace> {
+        let mut family = None;
+        let mut src = None;
+        for decl in parse_declarations(body) {
+            match (&decl.name[..], &decl.value) {
+                ("font-family", Value::Keyword(k)) => family = Some(unquote(k.trim())),
+                ("src", Value::Url(u)) => src = Some(u.clone()),
+                _ => {}
+            }
+        }
+        let (family, src) = (family?, src?);
+        (family.len() < 128 && src.len() < 4096).then_some(FontFace { family, src })
+    }
+}
+
+/// Drop one layer of matching quotes.
+pub(crate) fn unquote(s: &str) -> String {
+    s.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| s.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(s)
+        .to_string()
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Stylesheet {
     pub rules: Vec<Rule>,
+    /// The web fonts the sheet declares, in order.
+    pub font_faces: Vec<FontFace>,
 }
 
 impl Stylesheet {
     pub fn parse(css: &str) -> Stylesheet {
         let mut sheet = Stylesheet::default();
         for (selectors_text, body, media) in split_rules(css) {
+            // `@font-face`: a web font a page may name in `font-family`
+            if selectors_text
+                .trim_start()
+                .get(..10)
+                .is_some_and(|head| head.eq_ignore_ascii_case("@font-face"))
+            {
+                if let Some(face) = FontFace::parse(&body) {
+                    sheet.font_faces.push(face);
+                }
+                continue;
+            }
             let selectors = split_top_level(&selectors_text, ',')
                 .into_iter()
                 .map(|s| parse_selector(s.trim()))
@@ -843,6 +894,21 @@ fn split_rules_media(css: &str, scope: MediaScope) -> Vec<(String, String, Optio
                 let (body, end) = balanced_block(&text, j);
                 let inner = scope.and(parse_media_condition(cond));
                 out.extend(split_rules_media(body, inner));
+                i = end;
+                continue;
+            }
+            if head
+                .get(..10)
+                .is_some_and(|h| h.eq_ignore_ascii_case("@font-face"))
+            {
+                // a web font: kept, under the enclosing `@media`'s scope (a
+                // font behind a `@media` that does not hold is not loaded)
+                let (body, end) = balanced_block(&text, j);
+                let media = match scope {
+                    MediaScope::When(mq) => Some(mq),
+                    _ => None,
+                };
+                out.push((head.to_string(), body.to_string(), media));
                 i = end;
                 continue;
             }
@@ -1250,7 +1316,8 @@ fn flush_compound(
 /// Parse `color: red; margin: 0 auto` into declarations.
 pub fn parse_declarations(text: &str) -> Vec<Declaration> {
     let mut out = Vec::new();
-    for chunk in text.split(';') {
+    // (a `;` inside `url(data:…;base64,…)` does not separate)
+    for chunk in split_top_level(text, ';') {
         let chunk = chunk.trim();
         if chunk.is_empty() {
             continue;

@@ -15,6 +15,7 @@ uf-html = { path = "crates/uf-html" }
 uf-css = { path = "crates/uf-css" }
 uf-text = { path = "crates/uf-text" }
 uf-svg = { path = "crates/uf-svg" }
+fontdb = "0.16"
 uf-layout = { path = "crates/uf-layout" }
 uf-render = { path = "crates/uf-render" }
 uf-net = { path = "crates/uf-net" }

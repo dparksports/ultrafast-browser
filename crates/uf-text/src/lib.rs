@@ -25,13 +25,15 @@ impl From<FamilyKind> for Family<'_> {
     }
 }
 
-/// Fully resolved font for shaping (device pixels).
+/// Fully resolved font for shaping (device pixels). `web` names a font a
+/// page loaded with `@font-face`, which then stands in for the family kind.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FontSpec {
     pub size_px: f32,
     pub weight: u16,
     pub italic: bool,
     pub family: FamilyKind,
+    pub web: Option<Rc<str>>,
 }
 
 impl Eq for FontSpec {}
@@ -42,6 +44,11 @@ impl Hash for FontSpec {
         self.weight.hash(state);
         self.italic.hash(state);
         self.family.hash(state);
+        if let Some(name) = &self.web {
+            name[..].hash(state);
+        } else {
+            0u8.hash(state);
+        }
     }
 }
 
@@ -98,6 +105,25 @@ pub struct TextSystem {
     swash: RefCell<SwashCache>,
     cache: HashMap<FontSpec, CacheSlot>,
     total_words: usize,
+    /// The `@font-face` fonts loaded so far, each in a system of its own:
+    /// cosmic-text matches fonts by style and weight only (`Attrs::matches`
+    /// of 0.12 takes no family into account), so a family name can't pick a
+    /// face out of the shared system — a dedicated one with a single face
+    /// can, exactly.
+    web_fonts: Vec<WebFont>,
+}
+
+/// One web font: the name the page declared, a system holding just its
+/// face, and a glyph cache of its own.
+struct WebFont {
+    declared: Rc<str>,
+    /// The face's own family ("Impact" and the like), style and stretch:
+    /// what shaping has to name and match to reach it.
+    real: Rc<str>,
+    style: cosmic_text::Style,
+    stretch: cosmic_text::Stretch,
+    system: FontSystem,
+    swash: RefCell<SwashCache>,
 }
 
 impl TextSystem {
@@ -107,6 +133,7 @@ impl TextSystem {
             total_words: 0,
             swash: RefCell::new(SwashCache::new()),
             cache: HashMap::new(),
+            web_fonts: Vec::new(),
         }
     }
 
@@ -117,9 +144,13 @@ impl TextSystem {
         })
     }
 
-    fn attrs_for(spec: &FontSpec) -> Attrs<'static> {
+    fn attrs_for(spec: &FontSpec) -> Attrs<'_> {
         Attrs::new()
-            .family(Family::from(spec.family))
+            .family(match &spec.web {
+                // the page's own font, by the name it was given
+                Some(name) => Family::Name(name.as_ref()),
+                None => Family::from(spec.family),
+            })
             .weight(Weight(spec.weight))
             .style(if spec.italic {
                 Style::Italic
@@ -128,23 +159,23 @@ impl TextSystem {
             })
     }
 
-    /// Shape a single line of text (word or unbreakable chunk). Returns None
-    /// if the font system has no usable font.
-    fn shape_uncached(&mut self, text: &str, spec: &FontSpec) -> Option<ShapedWord> {
+    /// Shape a single line of text (word or unbreakable chunk) in `fs`, the
+    /// attributes deciding the face. Returns None if there is no usable font.
+    fn shape_attrs(
+        fs: &mut FontSystem,
+        swash: &RefCell<SwashCache>,
+        text: &str,
+        spec: &FontSpec,
+        attrs: Attrs,
+    ) -> Option<ShapedWord> {
         let metrics = Metrics {
             font_size: spec.size_px,
             line_height: spec.size_px * 1.35,
         };
-        let mut font_system = self.font_system.borrow_mut();
-        let mut buffer = Buffer::new(&mut font_system, metrics);
-        buffer.set_size(&mut font_system, None, None);
-        buffer.set_text(
-            &mut font_system,
-            text,
-            Self::attrs_for(spec),
-            Shaping::Advanced,
-        );
-        buffer.shape_until_scroll(&mut font_system, true);
+        let mut buffer = Buffer::new(fs, metrics);
+        buffer.set_size(fs, None, None);
+        buffer.set_text(fs, text, attrs, Shaping::Advanced);
+        buffer.shape_until_scroll(fs, true);
 
         // measure: first layout run gives baseline + line width
         let run = buffer.layout_runs().next()?;
@@ -155,11 +186,11 @@ impl TextSystem {
         // rasterize each glyph once, as a whole bitmap
         let mut patches = Vec::new();
         {
-            let mut swash = self.swash.borrow_mut();
+            let mut swash = swash.borrow_mut();
             for run in buffer.layout_runs() {
                 for glyph in run.glyphs.iter() {
                     let physical = glyph.physical((0., 0.), 1.0);
-                    if let Some(image) = swash.get_image(&mut font_system, physical.cache_key) {
+                    if let Some(image) = swash.get_image(fs, physical.cache_key) {
                         // the baseline is `line_y` down the line; the pen has
                         // already advanced to this glyph's own position
                         let pen_y = run.line_y as i32 + physical.y;
@@ -174,6 +205,35 @@ impl TextSystem {
             baseline_y,
             line_height,
         })
+    }
+
+    /// Shape a single line of text (word or unbreakable chunk) — in the web
+    /// font's own system when the spec names one, in the shared one (with
+    /// the system fonts) otherwise. Returns None if there is no usable font.
+    fn shape_uncached(&mut self, text: &str, spec: &FontSpec) -> Option<ShapedWord> {
+        // the spec names the face's own family; find the web font by it and
+        // shape with the face's own style and stretch — the dedicated
+        // system's only face, so the match is exact
+        if let Some(real) = &spec.web {
+            let web: &mut WebFont = self
+                .web_fonts
+                .iter_mut()
+                .find(|w| w.real.as_ref() == &**real)?;
+            let attrs = Attrs::new()
+                .family(Family::Name(&web.real))
+                .weight(Weight(spec.weight))
+                .style(web.style)
+                .stretch(web.stretch);
+            return Self::shape_attrs(&mut web.system, &web.swash, text, spec, attrs);
+        }
+        let mut font_system = self.font_system.borrow_mut();
+        Self::shape_attrs(
+            &mut font_system,
+            &self.swash,
+            text,
+            spec,
+            Self::attrs_for(spec),
+        )
     }
 
     /// Cached shaped word.
@@ -226,6 +286,57 @@ impl TextSystem {
     pub fn font_count(&mut self) -> usize {
         self.font_system.borrow_mut().db().faces().count()
     }
+
+    /// Register the bytes of a web font under the family name a page's
+    /// `@font-face` gave it. Whether it was new (the caller then has to lay
+    /// the page out again: every word was measured without it).
+    pub fn register_web_font(&mut self, name: &str, data: Vec<u8>) -> bool {
+        if data.is_empty() || self.has_web_font(name) {
+            return false;
+        }
+        // a system of its own, holding just this face: family selection in
+        // cosmic-text 0.12 looks at each face's own families against the
+        // requested name — in a system of many fonts a web face is missed
+        // (its real name is not what the page declared), in one with a
+        // single face it is found exactly.
+        let mut db = fontdb::Database::new();
+        db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(data)));
+        let real = db
+            .faces()
+            .next()
+            .and_then(|f| f.families.first().map(|(name, _)| name.clone()));
+        let Some(real) = real else {
+            return false; // not a font file anybody can shape with
+        };
+        let face = db.faces().next().expect("one face just loaded");
+        let (style, stretch) = (face.style, face.stretch);
+        let system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+        // every measurement so far was made without this font
+        self.cache.clear();
+        self.web_fonts.push(WebFont {
+            declared: Rc::from(name),
+            real: Rc::from(&*real),
+            style,
+            stretch,
+            system,
+            swash: RefCell::new(SwashCache::new()),
+        });
+        true
+    }
+
+    /// Whether a web font of that family name has been loaded.
+    pub fn has_web_font(&self, name: &str) -> bool {
+        self.web_fonts.iter().any(|w| &*w.declared == name)
+    }
+
+    /// The family a declared `@font-face` name shapes with: the font file's
+    /// own. `None` for a name nothing registered.
+    pub fn web_family_name(&self, declared: &str) -> Option<Rc<str>> {
+        self.web_fonts
+            .iter()
+            .find(|w| &*w.declared == declared)
+            .map(|w| w.real.clone())
+    }
 }
 
 impl Default for TextSystem {
@@ -254,6 +365,7 @@ mod tests {
             weight: 400,
             italic: false,
             family: FamilyKind::Sans,
+            web: None,
         };
         let w = ts.shape_word("Hello", &spec);
         assert!(w.width > 0.0);
@@ -279,12 +391,14 @@ mod tests {
             weight: 400,
             italic: false,
             family: FamilyKind::Sans,
+            web: None,
         };
         let bold = FontSpec {
             size_px: 16.0,
             weight: 700,
             italic: false,
             family: FamilyKind::Sans,
+            web: None,
         };
         let w1 = ts.shape_word("M", &regular);
         let w2 = ts.shape_word("M", &bold);
@@ -303,6 +417,7 @@ mod tests {
             weight: 400,
             italic: false,
             family: FamilyKind::Sans,
+            web: None,
         };
         for word in ["Hello", "\u{1F600}"] {
             let w = ts.shape_word(word, &spec);
@@ -336,6 +451,7 @@ mod cache_tests {
             weight: 400,
             italic: false,
             family: FamilyKind::Sans,
+            web: None,
         };
         for i in 0..200 {
             ts.shape_word(&format!("word{i}"), &spec);
@@ -343,5 +459,46 @@ mod cache_tests {
         assert!(ts.total_words > 0);
         ts.clear_cache();
         assert_eq!(ts.total_words, 0);
+    }
+
+    #[test]
+    fn a_web_font_shapes_by_its_declared_name() {
+        // a face with metrics of its own, not the fallback the query would
+        // land on anyway
+        let bytes = std::fs::read("C:/Windows/Fonts/impact.ttf")
+            .or_else(|_| std::fs::read("C:/Windows/Fonts/arialbd.ttf"))
+            .or_else(|_| std::fs::read("/System/Library/Fonts/Helvetica.ttc"));
+        let Ok(bytes) = bytes else {
+            return; // no known system font on this machine
+        };
+        let mut ts = TextSystem::new();
+        let plain = FontSpec {
+            size_px: 24.0,
+            weight: 400,
+            italic: false,
+            family: FamilyKind::Sans,
+            web: None,
+        };
+        // before: the plain spec (nothing registered yet)
+        let before = ts.shape_word("illinois", &plain).width;
+        assert!(!ts.has_web_font("webtest"));
+        assert!(ts.register_web_font("webtest", bytes));
+        assert!(!ts.register_web_font("webtest", vec![]), "registered once");
+        assert!(ts.has_web_font("webtest"));
+        // after: the name shaping has to use is what the face itself carries
+        let web = FontSpec {
+            web: ts.web_family_name("webtest"),
+            ..plain.clone()
+        };
+        // after: the spec shapes with the loaded font — visibly another one
+        let after = ts.shape_word("illinois", &web).width;
+        assert!(after > 0.0);
+        assert!(
+            (before - after).abs() > 1.0,
+            "the registered font did not change the shaping: {before} vs {after}"
+        );
+        // (arial and the sans fallback differ in width for this word; the
+        // point is that the shape ran through the registered face at all)
+        let _ = (before, after, plain);
     }
 }

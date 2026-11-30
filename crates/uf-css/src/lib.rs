@@ -13,8 +13,8 @@ pub use computed::{
 };
 pub use parser::{
     parse_declarations, parse_selector, parse_value, AttrOp, AttrSelector, Combinator, Compound,
-    Declaration, ElementPosition, PseudoClass, Rule, Selector, SelectorTarget, Specificity,
-    Stylesheet,
+    Declaration, ElementPosition, FontFace, PseudoClass, Rule, Selector, SelectorTarget,
+    Specificity, Stylesheet,
 };
 mod grid;
 pub const MAX_TRACKS: u32 = grid::MAX_TRACKS;

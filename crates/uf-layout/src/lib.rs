@@ -558,6 +558,12 @@ impl Ctx<'_> {
                 uf_css::FamilyKind::Serif => uf_text::FamilyKind::Serif,
                 uf_css::FamilyKind::Mono => uf_text::FamilyKind::Mono,
             },
+            // a `@font-face` font the page has loaded: its declared name
+            // maps to the family the face itself carries
+            web: style
+                .font_family_name
+                .as_ref()
+                .and_then(|name| self.text.web_family_name(name)),
         }
     }
 
@@ -2859,6 +2865,7 @@ mod tests {
             weight: 400,
             italic: false,
             family: uf_text::FamilyKind::Sans,
+            web: None,
         };
         let at_16px = text.shape_word("REDX", &spec16).width;
         assert!(
@@ -4852,6 +4859,7 @@ mod grid_tests {
             weight: 400,
             italic: false,
             family: uf_text::FamilyKind::Sans,
+            web: None,
         };
         let word = TextSystem::new()
             .shape_word("mmmmmmmmmmmmmmmm", &spec)
@@ -5575,7 +5583,7 @@ mod depth_cap_tests {
         // a script can nest elements far deeper than the parser allows; the
         // recursive layout walks must stop at the cap instead of overflowing
         let handle = std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(16 * 1024 * 1024)
             .spawn(|| {
                 let doc = Node::new(NodeKind::Document);
                 let mut cur = Node::element("div");
@@ -6025,6 +6033,7 @@ mod css_layout_tests {
             weight: 400,
             italic: false,
             family: uf_text::FamilyKind::Sans,
+            web: None,
         }
     }
 

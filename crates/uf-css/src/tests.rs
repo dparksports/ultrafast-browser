@@ -2762,3 +2762,59 @@ fn grid_properties_parse() {
     );
     assert_eq!(s.display, Display::Grid);
 }
+
+#[test]
+fn font_faces_are_read_out_of_a_sheet() {
+    let sheet = Stylesheet::parse(
+        "@font-face { font-family: \"Roboto\"; src: url(fonts/r.woff2); }\n\
+         p { color: red }\n\
+         @FONT-FACE { font-family: Icon; src: url(data:font/woff2;base64,AAECAw==;x=y) }\n\
+         @font-face { font-family: broken } /* no src: not a font */\n\
+         @font-face { src: url(a.woff2) } /* no family: not a font */",
+    );
+    let faces: Vec<(String, String)> = sheet
+        .font_faces
+        .iter()
+        .map(|f| (f.family.clone(), f.src.clone()))
+        .collect();
+    assert_eq!(
+        faces,
+        [
+            // (the parser hands values back in lower case; the name is
+            // matched against `font-family`, which is lower-cased the same way)
+            ("roboto".to_string(), "fonts/r.woff2".to_string()),
+            (
+                "icon".to_string(),
+                "data:font/woff2;base64,AAECAw==;x=y".to_string()
+            ),
+        ],
+        "{faces:?}"
+    );
+    // the rules around it still apply
+    assert_eq!(sheet.rules.len(), 1);
+    // a `;` inside url() does not split declarations anywhere
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("background-image: url(data:image/png;base64,AAA;bBB)"),
+    );
+    assert_eq!(
+        s.background_image,
+        Some("data:image/png;base64,AAA;bBB".to_string())
+    );
+    // a family name a page would use: quoted or not, first of the list
+    let s = cascade_for(
+        "div",
+        None,
+        &[],
+        "",
+        Some("font-family: \"Roboto\", sans-serif"),
+    );
+    // (the parser hands values back in lower case; matching is by name, so
+    // both sides of the lookup are lower-cased the same way)
+    assert_eq!(s.font_family_name.as_deref(), Some("roboto"));
+    let s = cascade_for("div", None, &[], "", Some("font-family: Roboto"));
+    assert_eq!(s.font_family_name.as_deref(), Some("roboto"));
+}

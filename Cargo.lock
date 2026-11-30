@@ -3202,6 +3202,7 @@ name = "uf-text"
 version = "0.9.0"
 dependencies = [
  "cosmic-text",
+ "fontdb",
 ]
 
 [[package]]

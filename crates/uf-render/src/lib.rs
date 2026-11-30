@@ -987,6 +987,7 @@ fn paint_box_inner(
             weight: b.style.font_weight,
             italic: false,
             family: FamilyKind::Sans,
+            web: None,
         };
         let shaped = painter.text.shape_word(m, &spec);
         let space = painter.text.space_width(&spec);

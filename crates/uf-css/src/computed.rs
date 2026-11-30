@@ -10,6 +10,7 @@
 //! accessors of `ComputedStyle` read the plain field and its shadow as one.
 
 use crate::grid::GridLine;
+use crate::parser::unquote;
 use crate::parser::{components, parse_declarations, parse_value};
 use crate::parser::{SelectorTarget, Specificity, Stylesheet};
 use crate::values::{
@@ -441,6 +442,9 @@ pub struct ComputedStyle {
     pub font_weight: u16,
     pub font_style: FontStyle,
     pub font_family: FamilyKind,
+    /// The first family a `font-family` names, as written (without quotes):
+    /// what a `@font-face` font is looked up by.
+    pub font_family_name: Option<Rc<str>>,
     pub text_align: TextAlign,
     pub underline: bool,
     pub margin: MarginSides,
@@ -540,6 +544,7 @@ impl Default for ComputedStyle {
             font_weight: 400,
             font_style: FontStyle::Normal,
             font_family: FamilyKind::Sans,
+            font_family_name: None,
             text_align: TextAlign::Left,
             underline: false,
             margin: Sides {
@@ -783,6 +788,7 @@ struct Partial {
     font_weight: Option<u16>,
     font_style: Option<FontStyle>,
     font_family: Option<FamilyKind>,
+    font_family_name: Option<Rc<str>>,
     text_align: Option<TextAlign>,
     underline: Option<bool>,
     line_through: Option<bool>,
@@ -1243,6 +1249,11 @@ fn finish(
             .font_family
             .or_else(|| parent.map(|x| x.font_family))
             .unwrap_or(def.font_family),
+        font_family_name: p
+            .font_family_name
+            .clone()
+            .or_else(|| parent.and_then(|x| x.font_family_name.clone()))
+            .or_else(|| def.font_family_name.clone()),
         text_align: p
             .text_align
             .or_else(|| parent.map(|x| x.text_align))
@@ -1421,6 +1432,10 @@ fn apply(p: &mut Partial, name: &str, v: &Value, env: &Env<'_>) -> bool {
         "font-family" => {
             if let Value::Keyword(k) = v {
                 p.font_family = Some(family_from_keywords(k));
+                // the first name in the list is what a web font is looked up by
+                let first = k.split(',').next().unwrap_or("").trim();
+                p.font_family_name = (!first.is_empty())
+                    .then(|| Rc::from(first.trim_matches(|c| c == '"' || c == '\'')));
             }
         }
         "font" => apply_font_shorthand(p, v, parent_font, ctx),
@@ -1927,12 +1942,16 @@ fn reset(p: &mut Partial, property: &str, s: &ComputedStyle) -> bool {
             p.font_weight = Some(s.font_weight);
             p.font_style = Some(s.font_style);
             p.font_family = Some(s.font_family);
+            p.font_family_name = s.font_family_name.clone();
             p.line_height = Some(s.line_height.clone());
         }
         "font-size" => p.font_size = Some(s.font_size),
         "font-weight" => p.font_weight = Some(s.font_weight),
         "font-style" => p.font_style = Some(s.font_style),
-        "font-family" => p.font_family = Some(s.font_family),
+        "font-family" => {
+            p.font_family = Some(s.font_family);
+            p.font_family_name = s.font_family_name.clone();
+        }
         "text-align" => p.text_align = Some(s.text_align),
         "text-decoration" | "text-decoration-line" => {
             p.underline = Some(s.underline);
@@ -2293,6 +2312,8 @@ fn apply_font_shorthand(p: &mut Partial, v: &Value, parent_font: f32, ctx: &Styl
     p.font_weight = Some(weight.unwrap_or(400));
     p.font_style = Some(style.unwrap_or(FontStyle::Normal));
     p.font_family = Some(family_from_keywords(&family));
+    // the shorthand names the family too
+    p.font_family_name = (!family.is_empty()).then(|| Rc::from(unquote(&family)));
 }
 
 /// A declared `flex-basis`.

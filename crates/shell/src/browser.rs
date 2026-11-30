@@ -149,6 +149,14 @@ pub struct Browser {
     pub just_ingested: bool,
     /// author stylesheets of the current document, in document order
     pub sheets: Vec<SheetSlot>,
+    /// the `@font-face` fonts seen so far, each with its resolved URL; those
+    /// asked for already are not asked again
+    pub font_faces: Vec<(String, String)>,
+    /// family names registered in the text system (a second fetch of the
+    /// same face is a no-op)
+    pub web_fonts: Vec<String>,
+    /// family names whose font file failed (404, bad bytes): asked no more
+    pub failed_fonts: Vec<String>,
     pub scripts: Vec<ScriptJob>,
     /// index of the next script to execute
     pub next_script: usize,
@@ -270,6 +278,8 @@ pub enum SubResource {
     Image(String),
     Script(usize),
     Stylesheet(usize),
+    /// a `@font-face` font file, by its family name
+    Font(String),
 }
 
 /// Escape text for interpolation into generated HTML.
@@ -550,6 +560,9 @@ impl Browser {
             failed_images: HashSet::new(),
             just_ingested: false,
             sheets: Vec::new(),
+            font_faces: Vec::new(),
+            web_fonts: Vec::new(),
+            failed_fonts: Vec::new(),
             scripts: Vec::new(),
             next_script: 0,
             needs_relayout: false,
@@ -1026,6 +1039,9 @@ impl Browser {
         self.hover = None;
         self.cert_blocked = None;
         self.sheets.clear();
+        self.font_faces.clear();
+        self.web_fonts.clear();
+        self.failed_fonts.clear();
         self.scripts.clear();
         self.next_script = 0;
         self.pending_images.clear();
@@ -1330,6 +1346,47 @@ impl Browser {
         for (kind, url) in jobs {
             self.fetch_resource(kind, &url);
         }
+        self.queue_missing_fonts();
+    }
+
+    /// Collect the `@font-face` fonts of every stylesheet of the document —
+    /// inline `<style>` blocks and loaded external sheets — and ask for the
+    /// ones not here yet. Called whenever subresources are gathered, so a
+    /// font declared in a sheet that has just landed is picked up too.
+    fn queue_missing_fonts(&mut self) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        let base = doc.url.clone();
+        let mut faces: Vec<(String, String)> = Vec::new();
+        for node in uf_dom::walk(&doc.dom) {
+            if uf_dom::tag_name(&node) == "style" {
+                let css = element_text(&node);
+                for face in Stylesheet::parse(&css).font_faces {
+                    faces.push((face.family, face.src));
+                }
+            }
+        }
+        for slot in &self.sheets {
+            if let Some(sheet) = &slot.sheet {
+                for face in &sheet.font_faces {
+                    faces.push((face.family.clone(), face.src.clone()));
+                }
+            }
+        }
+        for (name, src) in faces {
+            if self.web_fonts.iter().any(|n| n == &name)
+                || self.font_faces.iter().any(|(n, _)| n == &name)
+            {
+                continue;
+            }
+            let Some(url) = uf_net::resolve(&base, &src) else {
+                continue;
+            };
+            self.font_faces.push((name.clone(), url.clone()));
+            eprintln!("[fonts] queue {name} -> {url}");
+            self.fetch_resource(SubResource::Font(name), &url);
+        }
     }
 
     /// Fetch one subresource: from the cache when fresh, otherwise on a
@@ -1349,6 +1406,12 @@ impl Browser {
         }
         if let Some(res) = self.loader.cached(url) {
             self.on_resource(kind, Ok(res));
+            return;
+        }
+        // a data: URL decodes at once — no thread for it
+        if url.starts_with("data:") {
+            let res = uf_net::http_get(url, "", false);
+            self.on_resource(kind, res);
             return;
         }
         let epoch = self.epoch;
@@ -1425,6 +1488,20 @@ impl Browser {
                 }
                 self.needs_relayout = true;
             }
+            SubResource::Font(name) => {
+                // a data: URL comes through the cache path at once; either
+                // way the bytes land here
+                eprintln!("[fonts] arrived {name}");
+                match result {
+                    Ok(res) => {
+                        if self.text.borrow_mut().register_web_font(&name, res.bytes) {
+                            self.web_fonts.push(name);
+                            self.needs_relayout = true;
+                        }
+                    }
+                    Err(_) => self.failed_fonts.push(name),
+                }
+            }
         }
     }
 
@@ -1457,6 +1534,10 @@ impl Browser {
                 .sheets
                 .iter()
                 .all(|s| s.href.is_none() || s.sheet.is_some() || s.failed)
+            && self
+                .font_faces
+                .iter()
+                .all(|(n, _)| self.web_fonts.contains(n) || self.failed_fonts.contains(n))
     }
 
     /// Link under a window point: the `<a href>` what is there belongs to.
@@ -1623,6 +1704,7 @@ impl Browser {
             weight: 400,
             italic: false,
             family: uf_text::FamilyKind::Sans,
+            web: None,
         };
         let shown = if self.omnibox_focus {
             self.url_bar.clone()
