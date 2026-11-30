@@ -2475,13 +2475,14 @@ impl Interp {
                 let arguments = self.make_arguments(args.clone(), callee);
                 env.declare("arguments", arguments);
             }
-            self.bind_params(cl, &args, env)?;
             // call-site receiver, or none; an arrow looks `this` up in the
             // function it is in instead
             env.declare("this", this.unwrap_or(Value::Undefined));
             env.declare("new.target", new_target);
             env.declare(HOME, home.unwrap_or(Value::Undefined));
         }
+        // an arrow has parameters of its own, whatever it takes from around it
+        self.bind_params(cl, &args, env)?;
         self.exec_block(&cl.def.body, env)
     }
 

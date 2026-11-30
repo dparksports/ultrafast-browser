@@ -45,7 +45,8 @@ fn shortest_digits(x: f64) -> (String, i32) {
 /// number that is `0.<digits>` times `10^e`.
 fn layout(digits: &str, e: i32) -> String {
     let k = digits.len() as i32;
-    if e > k || e < -5 {
+    // in exponent form only from 1e21 up, and below 1e-6
+    if e > 21 || e <= -6 {
         // exponent notation
         let exp = e - 1;
         let sign = if exp < 0 { '-' } else { '+' };
@@ -56,7 +57,7 @@ fn layout(digits: &str, e: i32) -> String {
             format!("{head}.{}e{sign}{}", &digits[1..], exp.abs())
         };
     }
-    // e is in [-5, k]
+    // e is in (-6, 21]
     if e <= 0 {
         return format!("0.{}{digits}", "0".repeat((-e) as usize));
     }
