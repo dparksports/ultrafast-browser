@@ -13,7 +13,8 @@ crates/
 ├── uf-css       CSS tokenizer, parser, selectors, cascade, UA stylesheet, custom properties, calc(), media queries
 ├── uf-text      Text shaping via cosmic-text (word-level, cached)
 ├── uf-layout    Block + inline layout, inline-block, flexbox, grid, tables, floats, overflow clipping + scroll containers, positioned and sticky boxes
-├── uf-render    CPU rasterizer (tiny-skia): boxes, borders, gradients, text, images, clipping, stacking
+├── uf-svg       An inline <svg> element as a picture: path data, shapes, transforms, viewBox, use/defs/symbol
+├── uf-render    CPU rasterizer (tiny-skia): boxes, borders, gradients, text, images, SVG pictures, clipping, stacking
 ├── uf-net       HTTP (reqwest/rustls), file:// and data: URLs, cookie jar, cache, request API, WebSocket codec + transport, storage
 ├── uf-js        ES2020 parser + a tree-walking interpreter (lexer, parser, evaluator)
 └── shell        winit + softbuffer window, omnibox, scrolling, links, events, focus, DOM, network, history + URL bindings
@@ -106,10 +107,11 @@ committed.
 | M11 | Tables (automatic column sizing, spanning cells, row groups, captions); floats and `clear`; `position: sticky` | ✅ |
 | M12 | Grid: track templates (`fr`, `minmax`, `repeat` incl. `auto-fill`), placement by lines, spans and the flow, `align`/`justify-self` | ✅ |
 | M13 | History API (`pushState`, `replaceState`, `back`/`forward`/`go`, `popstate`), `location` methods and parts, the `URL` class with `URLSearchParams`, `postMessage` | ✅ |
+| M14 | Inline SVG: shapes and paths (arcs included), groups with inherited paint, transforms, `viewBox`, `use`/`defs`/`symbol`, `currentColor` | ✅ |
 
 ## Known limits (by design)
 
-No SVG/video/canvas/WebGL/animations/webfonts/workers/extensions. Single
+No video/canvas/WebGL/animations/webfonts/workers/extensions. Single
 process. The JS engine parses the ES2020 grammar, but regex literals,
 getters/setters, `class` with `extends` or fields, generators, modules and
 tagged templates are not evaluated yet, `async` functions run synchronously
@@ -128,7 +130,11 @@ acts as a floor when a box shows its overflow. An absolutely positioned
 child of a flex container sits at the corner the items start from. A table
 lays out by the automatic algorithm only (`table-layout: fixed` acts the
 same), without `rowspan`, and `border-collapse: collapse` stands the
-neighbours' borders side by side instead of merging them. A grid lays out
+neighbours' borders side by side instead of merging them. An inline `<svg>`
+draws its shapes, groups, transforms, `viewBox` and `<use>` of a `<symbol>`
+or `<defs>` — but no text, images, gradients (a paint by `url()` paints
+nothing), clipping, masking or filters, and a stylesheet beyond the
+element's own `style` reaches nothing inside it. A grid lays out
 by `grid-auto-flow: row` whatever it says, knows no named lines, areas or
 subgrids, and lays an `inline-grid` out as a block. A scroll container (`overflow: auto` or `scroll`) scrolls
 vertically only — by the wheel, or `scrollTop` from a script — without a

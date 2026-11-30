@@ -259,6 +259,8 @@ pub struct LayoutBox {
     /// What a `position: sticky` box needs to know to be placed once the page
     /// is scrolled; `None` for any other box.
     pub sticky: Option<Sticky>,
+    /// An `<svg>` element: the picture it is, laid out as one box of its own.
+    pub svg: Option<Rc<uf_svg::Picture>>,
     /// How many columns a table cell spans (`colspan`, 1 unless said).
     pub colspan: u32,
     /// Where an out-of-flow box stood in the flow it was taken out of: the
@@ -288,6 +290,7 @@ impl LayoutBox {
             z_index: 0,
             scroll_extent: None,
             sticky: None,
+            svg: None,
             colspan: 1,
             static_pos: None,
             inline_segments: Vec::new(),
@@ -383,6 +386,8 @@ struct Ctx<'a> {
     /// coordinates: what the lines beside them have to keep clear of. A box
     /// that starts a context of its own lays its floats out in an empty one.
     floats: Vec<FloatBox>,
+    /// the document being laid out, for what needs its whole tree (`<use>` of an id)
+    document: NodeRef,
 }
 
 /// A floated box, by its border box, once it is placed.
@@ -746,7 +751,9 @@ pub fn layout(
         absolute: Vec::new(),
         alt_images: Vec::new(),
         floats: Vec::new(),
+        document: dom_root.clone(),
     };
+    ctx.document = dom_root.clone();
     ctx.set_root_font(dom_root);
     let built = build_tree(dom_root, None, 0, &mut ctx);
     let mut box_root = match built {
@@ -882,6 +889,7 @@ fn build_tree(
         z_index: 0,
         scroll_extent: None,
         sticky: None,
+        svg: None,
         colspan: 1,
         inline_segments: Vec::new(),
         used_h: None,
@@ -895,6 +903,13 @@ fn build_tree(
             .unwrap_or(1)
             .clamp(1, 1000) as u32;
     }
+    // An `<svg>` is one picture (see `uf-svg`): its content is not laid out,
+    // only a box is found for it.
+    if lb.tag == "svg" {
+        lb.svg = Some(Rc::new(uf_svg::build(node, &ctx.document, lb.style.color)));
+        return Some(lb);
+    }
+
     // `visibility: hidden` is laid out like anything else — the box keeps
     // the room its content takes — and only not painted (see `uf-render`)
 
@@ -1497,7 +1512,7 @@ fn append_atom(
                 return;
             }
             // an inline-block is laid out as a whole when its line is built
-            if child_style.display == Display::InlineBlock {
+            if child_style.display == Display::InlineBlock || tag == "svg" {
                 let (align, shift) = valign(&child_style, ctx);
                 atoms.push(Atom::InlineBox {
                     node: node.clone(),
@@ -1589,6 +1604,12 @@ fn layout_box(
             containing_width - ml_resolved.unwrap_or(0.0) - mr_resolved.unwrap_or(0.0) - frame_w,
         );
     width = width.max(0.0);
+    // a picture goes by its own size when nothing else says how wide it is
+    if let Some(pic) = &b.svg {
+        if used_width.is_none() && b.style.used_width().is_none() {
+            width = pic.intrinsic.0 * ctx.scale;
+        }
+    }
 
     // clamp to min/max-width (max-width + auto margins centers too)
     if let Some(mw) = b.style.used_max_width() {
@@ -1812,6 +1833,13 @@ fn layout_box(
         // after the blocks of the flow: painted with them, at their level
         b.children.extend(inline_blocks);
         b.all_lines = all_lines;
+        // a picture is as tall as its own size says, in the width it got
+        if let Some(pic) = &b.svg {
+            if explicit_h.is_none() {
+                let own = pic.intrinsic.0 * ctx.scale;
+                inner_y = by + pic.intrinsic.1 * ctx.scale * (width / own.max(1e-6));
+            }
+        }
         // a box that holds its own floats is as tall as they reach; in any
         // other box they hang below the flow, as they do in a browser
         if bfc {
@@ -3320,6 +3348,10 @@ fn fitted_width(b: &LayoutBox, containing_w: f32, ctx: &mut Ctx) -> Option<f32> 
     let style = &b.style;
     if style.used_width().is_some() {
         return None;
+    }
+    // a picture has a size of its own
+    if let Some(pic) = &b.svg {
+        return Some(pic.intrinsic.0 * ctx.scale);
     }
     let font = style.font_size;
     let offsets = style.used_offsets();

@@ -281,6 +281,10 @@ pub(super) fn min_content_width(b: &LayoutBox, containing_w: f32, own: bool, ctx
     let frame = (style.border_width.left + style.border_width.right) * ctx.scale
         + ctx.resolve_used(&pad.left, font, containing_w)
         + ctx.resolve_used(&pad.right, font, containing_w);
+    // a picture is as wide as its own size says
+    if let Some(pic) = &b.svg {
+        return frame + pic.intrinsic.0 * ctx.scale;
+    }
     if let Some(width) = style.used_width().filter(|_| !own) {
         let declared = ctx.resolve_used(&width, font, containing_w);
         return if style.box_sizing == BoxSizing::BorderBox {

@@ -1027,8 +1027,74 @@ fn paint_box_inner(
     } else {
         port_scroll
     };
+    // an `<svg>` box's content is its picture, fitted into the padding box
+    if let Some(pic) = &b.svg {
+        if own {
+            let into = padding_box_of(b);
+            paint_picture(pic, &into, bb.y - into.y, pixmap);
+        }
+    }
     paint_content(painter, b, pixmap, content_scroll, port_scroll);
     painter.clip = outer;
+}
+
+/// The padding box of a laid-out box, in document coordinates.
+fn padding_box_of(b: &LayoutBox) -> Rect {
+    Rect {
+        x: b.rect.x - b.padding.left,
+        y: b.rect.y - b.padding.top,
+        w: b.rect.w + b.padding.left + b.padding.right,
+        h: b.rect.h + b.padding.top + b.padding.bottom,
+    }
+}
+
+/// Paint an SVG picture into the box `into` (in document coordinates):
+/// the drawing scaled to fit and centred, as `preserveAspectRatio`'s
+/// `meet` does. The fitted drawing stays within the box, so the box's own
+/// `overflow` needs no clip of its own here.
+fn paint_picture(pic: &uf_svg::Picture, into: &Rect, scroll_y: f32, pixmap: &mut Pixmap) {
+    if pic.shapes.is_empty() || into.w <= 0.0 || into.h <= 0.0 {
+        return;
+    }
+    let view = (pic.view.0.max(1e-6), pic.view.1.max(1e-6));
+    let scale = (into.w / view.0).min(into.h / view.1);
+    let transform = uf_svg::fit(view, into.w, into.h).post_translate(into.x, into.y - scroll_y);
+    for shape in &pic.shapes {
+        let alpha = (shape.paint.opacity * 255.0).round() as u8;
+        if alpha == 0 {
+            continue;
+        }
+        if let Some(fill) = shape.paint.fill {
+            let (r, g, b, a) = at_alpha(fill, alpha);
+            let paint = tiny_skia::Paint {
+                anti_alias: true,
+                shader: tiny_skia::Shader::SolidColor(tiny_skia::Color::from_rgba8(r, g, b, a)),
+                ..tiny_skia::Paint::default()
+            };
+            pixmap.fill_path(&shape.path, &paint, shape.paint.fill_rule, transform, None);
+        }
+        if let Some(stroke_colour) = shape.paint.stroke {
+            let stroke = tiny_skia::Stroke {
+                width: (shape.paint.stroke_width * scale).max(0.1),
+                line_cap: shape.paint.line_cap,
+                line_join: shape.paint.line_join,
+                ..tiny_skia::Stroke::default()
+            };
+            let (r, g, b, a) = at_alpha(stroke_colour, alpha);
+            let paint = tiny_skia::Paint {
+                anti_alias: true,
+                shader: tiny_skia::Shader::SolidColor(tiny_skia::Color::from_rgba8(r, g, b, a)),
+                ..tiny_skia::Paint::default()
+            };
+            pixmap.stroke_path(&shape.path, &paint, &stroke, transform, None);
+        }
+    }
+}
+
+/// A colour at an extra `alpha` (0–255), straight as `set_color_rgba8`
+/// wants it.
+fn at_alpha(c: Color, alpha: u8) -> (u8, u8, u8, u8) {
+    (c.r, c.g, c.b, (c.a as u16 * u16::from(alpha) / 255) as u8)
 }
 
 /// A box's content, in the order CSS 2.1's Appendix E paints it: the
@@ -1362,6 +1428,92 @@ mod css_paint_tests {
             e.set_attr("style", style);
         }
         n
+    }
+
+    /// An element with attributes.
+    fn with_attrs(tag: &str, attrs: &[(&str, &str)]) -> NodeRef {
+        let n = Node::element(tag);
+        if let NodeKind::Element(e) = &mut n.borrow_mut().kind {
+            for (k, v) in attrs {
+                e.set_attr(k, v);
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn an_svg_paints_its_picture() {
+        // a green triangle on a red circle, from a viewBox that has to be
+        // fitted into the box the layout gives the element
+        let svg = with_attrs(
+            "svg",
+            &[
+                ("viewBox", "0 0 20 10"),
+                (
+                    "style",
+                    "display: block; width: 40px; height: 20px; margin: 0",
+                ),
+                ("fill", "red"),
+            ],
+        );
+        append_child(
+            &svg,
+            with_attrs(
+                "circle",
+                &[
+                    ("cx", "5"),
+                    ("cy", "5"),
+                    ("r", "5"),
+                    ("fill", "rgb(200, 0, 0)"),
+                ],
+            ),
+        );
+        append_child(
+            &svg,
+            with_attrs(
+                "polygon",
+                &[("points", "10,0 20,0 20,10"), ("fill", "rgb(0, 180, 0)")],
+            ),
+        );
+        append_child(
+            &svg,
+            with_attrs(
+                "line",
+                &[
+                    ("x1", "0"),
+                    ("y1", "1"),
+                    ("x2", "4"),
+                    ("y2", "1"),
+                    ("stroke", "blue"),
+                    ("stroke-width", "2"),
+                ],
+            ),
+        );
+        let (r, pm) = render(&[&svg], "body{margin:0}", 60, 40);
+        let box_ = &r.root.as_ref().unwrap().children[0].children[0];
+        let at = box_.border_box();
+        assert!(
+            (at.w - 40.0).abs() < 0.1 && (at.h - 20.0).abs() < 0.1,
+            "{at:?}"
+        );
+        let px = |x: i32, y: i32| pixel(&pm, x, y);
+        // the circle, scaled ×2: centre at (10, 10), radius 10
+        assert!(
+            near(px(10, 10), Color::rgb(200, 0, 0), 12),
+            "{:?}",
+            px(10, 10)
+        );
+        // the triangle fills its corner
+        assert!(
+            near(px(38, 2), Color::rgb(0, 180, 0), 12),
+            "{:?}",
+            px(38, 2)
+        );
+        // outside the circle (its centre scales to (10, 10), radius 10) and
+        // out of the triangle's corner: white
+        assert_eq!(px(2, 18), rgba(Color::WHITE));
+        // the stroked line: blue at its middle, two pixels tall
+        assert!(near(px(4, 2), BLUE, 60), "{:?}", px(4, 2));
     }
 
     fn with_text(node: &NodeRef, text: &str) -> NodeRef {

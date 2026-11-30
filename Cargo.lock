@@ -3158,6 +3158,7 @@ version = "0.9.0"
 dependencies = [
  "uf-css",
  "uf-dom",
+ "uf-svg",
  "uf-text",
 ]
 
@@ -3183,7 +3184,17 @@ dependencies = [
  "uf-css",
  "uf-dom",
  "uf-layout",
+ "uf-svg",
  "uf-text",
+]
+
+[[package]]
+name = "uf-svg"
+version = "0.9.0"
+dependencies = [
+ "tiny-skia",
+ "uf-css",
+ "uf-dom",
 ]
 
 [[package]]
