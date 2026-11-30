@@ -101,6 +101,7 @@ committed.
 | M6 | Foundation: document-order scripts, cookies + cache, navigation epochs, script budget, conformance ratchets | ✅ |
 | M7 | Spec HTML tree construction, ES2020 grammar, CSS coverage (custom properties, calc(), media queries, clipping, gradients, stacking), events + focus + DOM API, net groundwork (request API, WebSocket codec, storage) | ✅ |
 | M8 | Network APIs for pages: XMLHttpRequest, WebSocket (its own TLS transport), localStorage + sessionStorage | ✅ |
+| M9 | Positioning to the rule (containing block, shrink to fit, scroll range); inline-block; form controls as boxes | ✅ |
 
 ## Known limits (by design)
 
@@ -115,5 +116,8 @@ reads nothing); a WebSocket does not report the subprotocol the server
 picked and connects directly, without a proxy; a synchronous XMLHttpRequest
 blocks the window, as in browsers. An explicit `height`
 acts as a floor when a box shows its overflow, and `text-align: justify` is
-accepted but not applied. This is an engine, not
+accepted but not applied. An absolutely positioned box with neither offset
+given sits at the corner of its containing block, not where the flow would
+place it. A form control shows what its markup says: typing into it changes
+nothing. This is an engine, not
 a Chrome replacement — the "reading web", not the app web.
