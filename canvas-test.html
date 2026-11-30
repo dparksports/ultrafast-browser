@@ -1,0 +1,32 @@
+<!doctype html><html><head><title>canvas 2D</title><style>
+body{margin:0;padding:16px;font:14px sans-serif;background:#fafafa}
+canvas{display:block;margin-bottom:10px;border:1px solid #ddd}
+</style></head><body>
+<canvas id="a" width="220" height="90"></canvas>
+<canvas id="b" width="220" height="90"></canvas>
+<script>
+var a = document.getElementById('a').getContext('2d');
+a.fillStyle = '#2a6fdb';
+a.fillRect(10, 10, 200, 30);
+a.fillStyle = '#e5484d';
+a.fillRect(10, 50, 100, 30);
+a.beginPath();
+a.moveTo(120, 50);
+a.lineTo(210, 50);
+a.lineTo(165, 80);
+a.closePath();
+a.fillStyle = '#30a46c';
+a.fill();
+
+var b = document.getElementById('b').getContext('2d');
+b.fillStyle = '#f5a623';
+b.fillRect(0, 0, 220, 90);
+b.clearRect(10, 10, 200, 40);
+b.strokeStyle = '#14417d';
+b.lineWidth = 4;
+b.strokeRect(15, 15, 190, 60);
+b.beginPath();
+b.arc(110, 45, 35, 0, 6.2832, false);
+b.stroke();
+</script>
+</body></html>

@@ -285,6 +285,10 @@ pub(super) fn min_content_width(b: &LayoutBox, containing_w: f32, own: bool, ctx
     if let Some(pic) = &b.svg {
         return frame + pic.intrinsic.0 * ctx.scale;
     }
+    // a canvas too, by its attributes
+    if let Some((own_w, _)) = b.intrinsic {
+        return frame + own_w * ctx.scale;
+    }
     if let Some(width) = style.used_width().filter(|_| !own) {
         let declared = ctx.resolve_used(&width, font, containing_w);
         return if style.box_sizing == BoxSizing::BorderBox {

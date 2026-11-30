@@ -7,10 +7,14 @@
 //! inline content of a flex container becomes an anonymous block item.
 //! All geometry in device pixels, document coordinates (y grows down).
 
+mod canvas;
 mod flex;
 mod grid;
 mod table;
 
+pub use canvas::{arc_points, CanvasCommands, CanvasOp};
+
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -261,6 +265,11 @@ pub struct LayoutBox {
     pub sticky: Option<Sticky>,
     /// An `<svg>` element: the picture it is, laid out as one box of its own.
     pub svg: Option<Rc<uf_svg::Picture>>,
+    /// A `<canvas>` element: the drawing commands its 2D context recorded.
+    pub canvas: Option<Rc<RefCell<CanvasCommands>>>,
+    /// A replaced element's own size in CSS px: a `<canvas>`'s `width`/
+    /// `height` attributes. What the box is when CSS says nothing.
+    pub intrinsic: Option<(f32, f32)>,
     /// How many columns a table cell spans (`colspan`, 1 unless said).
     pub colspan: u32,
     /// Where an out-of-flow box stood in the flow it was taken out of: the
@@ -290,6 +299,8 @@ impl LayoutBox {
             z_index: 0,
             scroll_extent: None,
             sticky: None,
+            canvas: None,
+            intrinsic: None,
             svg: None,
             colspan: 1,
             static_pos: None,
@@ -360,6 +371,9 @@ struct Ctx<'a> {
     /// font size of the root element in CSS px: what `rem` resolves against
     root_font: f32,
     text: &'a mut TextSystem,
+    /// the drawing commands of the canvases seen so far, by element id —
+    /// shared with the page, which appends to them as it draws
+    canvases: Option<&'a HashMap<NodeId, Rc<RefCell<CanvasCommands>>>>,
     image_dims: &'a HashMap<String, (u32, u32)>,
     /// text-node-id / img-id -> href, precomputed from the DOM
     hrefs: &'a HashMap<NodeId, String>,
@@ -731,6 +745,8 @@ impl Ctx<'_> {
 }
 
 /// Public entry: lay out a document into `viewport_width` device pixels.
+/// Canvases without drawing commands (no `<canvas>` in the page) — use
+/// [`layout_with_canvases`] when a page draws.
 pub fn layout(
     dom_root: &NodeRef,
     author_sheets: &[&Stylesheet],
@@ -740,6 +756,31 @@ pub fn layout(
     text: &mut TextSystem,
     image_dims: &HashMap<String, (u32, u32)>,
 ) -> LayoutResult {
+    layout_with_canvases(
+        dom_root,
+        author_sheets,
+        viewport_width,
+        viewport_height,
+        scale,
+        text,
+        image_dims,
+        None,
+    )
+}
+
+/// The same, with the `<canvas>` drawing commands a page has issued (by
+/// element id): each canvas box carries its own list for the renderer.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_with_canvases(
+    dom_root: &NodeRef,
+    author_sheets: &[&Stylesheet],
+    viewport_width: f32,
+    viewport_height: f32,
+    scale: f32,
+    text: &mut TextSystem,
+    image_dims: &HashMap<String, (u32, u32)>,
+    canvases: Option<&HashMap<NodeId, Rc<RefCell<CanvasCommands>>>>,
+) -> LayoutResult {
     let hrefs = collect_hrefs(dom_root);
     let mut ctx = Ctx {
         scale,
@@ -747,6 +788,7 @@ pub fn layout(
         root_font: ROOT_FONT_PX,
         text,
         image_dims,
+        canvases,
         hrefs: &hrefs,
         ua: ua_stylesheet(),
         authors: author_sheets,
@@ -896,6 +938,8 @@ fn build_tree(
         scroll_extent: None,
         sticky: None,
         svg: None,
+        canvas: None,
+        intrinsic: None,
         colspan: 1,
         inline_segments: Vec::new(),
         used_h: None,
@@ -913,6 +957,13 @@ fn build_tree(
     // only a box is found for it.
     if lb.tag == "svg" {
         lb.svg = Some(Rc::new(uf_svg::build(node, &ctx.document, lb.style.color)));
+        return Some(lb);
+    }
+    // A `<canvas>` is one painted area: its content is the commands its 2D
+    // context has recorded (see `shell`), and only a box is found for it.
+    if lb.tag == "canvas" {
+        lb.canvas = ctx.canvases.and_then(|m| m.get(&node_id)).cloned();
+        lb.intrinsic = Some(CanvasCommands::pixel_size(&|name| uf_dom::attr(node, name)));
         return Some(lb);
     }
 
@@ -1531,7 +1582,7 @@ fn append_atom(
                 return;
             }
             // an inline-block is laid out as a whole when its line is built
-            if child_style.display == Display::InlineBlock || tag == "svg" {
+            if child_style.display == Display::InlineBlock || tag == "svg" || tag == "canvas" {
                 let (align, shift) = valign(&child_style, ctx);
                 atoms.push(Atom::InlineBox {
                     node: node.clone(),
@@ -1627,6 +1678,12 @@ fn layout_box(
     if let Some(pic) = &b.svg {
         if used_width.is_none() && b.style.used_width().is_none() {
             width = pic.intrinsic.0 * ctx.scale;
+        }
+    }
+    // a canvas goes by its attribute size when nothing else says how wide it is
+    if let Some((own_w, _)) = b.intrinsic {
+        if used_width.is_none() && b.style.used_width().is_none() {
+            width = own_w * ctx.scale;
         }
     }
 
@@ -1857,6 +1914,13 @@ fn layout_box(
             if explicit_h.is_none() {
                 let own = pic.intrinsic.0 * ctx.scale;
                 inner_y = by + pic.intrinsic.1 * ctx.scale * (width / own.max(1e-6));
+            }
+        }
+        // a canvas is as tall as its attribute size says, in the width it got
+        if let Some((own_w, own_h)) = b.intrinsic {
+            if explicit_h.is_none() {
+                let scaled = own_w * ctx.scale;
+                inner_y = by + own_h * ctx.scale * (width / scaled.max(1e-6));
             }
         }
         // a box that holds its own floats is as tall as they reach; in any
@@ -3108,6 +3172,91 @@ mod tests {
         // it in the flow
         assert!(img_box.rect.h >= 32.0, "h {}", img_box.rect.h);
     }
+
+    #[test]
+    fn a_canvas_is_the_size_its_attributes_say() {
+        let mut text = make_text();
+        // block canvas with a size: the box is that size
+        let c = element(
+            "canvas",
+            &[
+                ("width", "220"),
+                ("height", "90"),
+                ("style", "display: block"),
+            ],
+        );
+        let doc = doc_with(&[c]);
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        let c = &r.root.unwrap().children[0].children[0];
+        assert!(
+            (c.rect.w - 220.0).abs() < 0.01 && (c.rect.h - 90.0).abs() < 0.01,
+            "a canvas's box is its attribute size, got {}x{}",
+            c.rect.w,
+            c.rect.h
+        );
+        // no attributes at all, in inline flow: 300 x 150, per the spec
+        let c = element("canvas", &[]);
+        let doc = doc_with(&[c]);
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        let c = &r.root.unwrap().children[0].children[0];
+        assert!(
+            (c.rect.w - 300.0).abs() < 0.01 && (c.rect.h - 150.0).abs() < 0.01,
+            "a canvas with no attributes is 300x150, got {}x{}",
+            c.rect.w,
+            c.rect.h
+        );
+        // CSS says otherwise: the CSS wins
+        let c = element(
+            "canvas",
+            &[
+                ("width", "220"),
+                ("height", "90"),
+                ("style", "display: block; width: 110px; height: 45px"),
+            ],
+        );
+        let doc = doc_with(&[c]);
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        let c = &r.root.unwrap().children[0].children[0];
+        assert!(
+            (c.rect.w - 110.0).abs() < 0.01 && (c.rect.h - 45.0).abs() < 0.01,
+            "CSS width/height override the attributes, got {}x{}",
+            c.rect.w,
+            c.rect.h
+        );
+    }
+
+    #[test]
+    fn a_canvas_box_carries_its_drawing_commands() {
+        let c = element("canvas", &[("width", "220"), ("height", "90")]);
+        let id = c.borrow().id;
+        let mut canvases = HashMap::new();
+        canvases.insert(
+            id,
+            Rc::new(RefCell::new(CanvasCommands {
+                ops: vec![CanvasOp::FillColor(Color::rgb(0x2a, 0x6f, 0xdb))],
+            })),
+        );
+        let doc = doc_with(&[c]);
+        let mut text = make_text();
+        let r = layout_with_canvases(
+            &doc,
+            &[],
+            800.0,
+            600.0,
+            1.0,
+            &mut text,
+            &HashMap::new(),
+            Some(&canvases),
+        );
+        let c = &r.root.unwrap().children[0].children[0];
+        assert!(c.canvas.is_some(), "the canvas's box carries its commands");
+        // a canvas that has not drawn yet carries none
+        let c = element("canvas", &[("width", "10")]);
+        let doc = doc_with(&[c]);
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        let c = &r.root.unwrap().children[0].children[0];
+        assert!(c.canvas.is_none(), "an undrawn canvas has no commands");
+    }
 }
 
 /// Lay the floated box `b` out beside the floats already in the context,
@@ -3408,6 +3557,10 @@ fn fitted_width(b: &LayoutBox, containing_w: f32, ctx: &mut Ctx) -> Option<f32> 
     // a picture has a size of its own
     if let Some(pic) = &b.svg {
         return Some(pic.intrinsic.0 * ctx.scale);
+    }
+    // a canvas too, by its attributes
+    if let Some((own_w, _)) = b.intrinsic {
+        return Some(own_w * ctx.scale);
     }
     let font = style.font_size;
     let offsets = style.used_offsets();

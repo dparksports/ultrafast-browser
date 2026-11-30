@@ -1108,6 +1108,8 @@ pub(crate) enum Proxy {
     Xhr(u64),
     Socket(u64),
     Storage(bool),
+    /// a canvas 2D context, for the canvas element's node id
+    Context(NodeRef),
 }
 
 pub struct JsState {
@@ -1130,6 +1132,8 @@ pub struct JsState {
     pub(crate) proxies: RefCell<HashMap<NodeId, Proxy>>,
     classlist_of: RefCell<HashMap<NodeId, NodeRef>>,
     dataset_of: RefCell<HashMap<NodeId, NodeRef>>,
+    /// a canvas's context façade, by the canvas element's id
+    context_of: RefCell<HashMap<NodeId, NodeRef>>,
     /// what the page's scripts use the network for
     pub(crate) net: crate::net::Net,
     /// `history.state`, by history entry: what `pushState` and
@@ -1173,6 +1177,7 @@ impl JsState {
             proxies: RefCell::new(HashMap::new()),
             classlist_of: RefCell::new(HashMap::new()),
             dataset_of: RefCell::new(HashMap::new()),
+            context_of: RefCell::new(HashMap::new()),
             net: crate::net::Net::new(&browser.borrow()),
             history_states: RefCell::new(HashMap::new()),
             messages: RefCell::new(std::collections::VecDeque::new()),
@@ -2936,6 +2941,7 @@ fn dom_get(
                 Some(Proxy::Xhr(id)) => crate::net::xhr_get(js, id, key),
                 Some(Proxy::Socket(id)) => crate::net::socket_get(js, id, key),
                 Some(Proxy::Storage(session)) => crate::net::storage_get(js, session, key),
+                Some(Proxy::Context(canvas)) => context_get(&canvas, key, js),
                 None => node_get(it, node, key, browser, js),
             }
         }
@@ -2973,6 +2979,10 @@ fn dom_set(
                 Some(Proxy::Storage(session)) => {
                     crate::net::storage_set(&js.borrow(), session, key, &value)
                 }
+                Some(Proxy::Context(canvas)) => {
+                    canvas_set(js, &canvas, key, &value);
+                    Ok(())
+                }
                 None => node_set(node, key, value, browser, &js.borrow()),
             }
         }
@@ -3009,6 +3019,186 @@ fn dataset_proxy(js: &JsState, el: &NodeRef) -> Value {
         .insert(proxy.borrow().id, Proxy::DataSet(el.clone()));
     js.dataset_of.borrow_mut().insert(id, proxy.clone());
     Value::DomNode(proxy)
+}
+
+/// The 2D context façade of a canvas: one per canvas, its drawing commands
+/// landing in the browser's store for the renderer to replay.
+fn context_proxy(js: &JsState, canvas: &NodeRef) -> Value {
+    let id = canvas.borrow().id;
+    if let Some(proxy) = js.context_of.borrow().get(&id).cloned() {
+        return Value::DomNode(proxy);
+    }
+    let proxy = Node::element("__context2d");
+    js.proxies
+        .borrow_mut()
+        .insert(proxy.borrow().id, Proxy::Context(canvas.clone()));
+    js.context_of.borrow_mut().insert(id, proxy.clone());
+    // the canvas's own command list, created on first use; this runs once per
+    // canvas, and the first time it can be after the boxes were laid out —
+    // relayout so the canvas's box picks the list up for the renderer
+    js.browser
+        .borrow_mut()
+        .canvases
+        .entry(id)
+        .or_insert_with(|| Rc::new(RefCell::new(uf_layout::CanvasCommands::default())));
+    js.browser.borrow_mut().needs_relayout = true;
+    Value::DomNode(proxy)
+}
+
+/// The commands of the canvas `canvas`'s context draws into.
+fn canvas_commands(
+    js: &JsState,
+    canvas: &NodeRef,
+) -> Option<Rc<RefCell<uf_layout::CanvasCommands>>> {
+    let id = canvas.borrow().id;
+    js.browser.borrow().canvases.get(&id).cloned()
+}
+
+/// Parse a colour the way a page writes canvas colours (`#rgb`, a name, a
+/// functional colour); `None` for anything else.
+fn canvas_colour(value: &str) -> Option<Color> {
+    let value = value.trim();
+    if value.is_empty() || value == "none" {
+        return None;
+    }
+    uf_css::parse_color(value)
+}
+
+/// The 2D context's properties and methods: state writes record ops, the
+/// drawing calls append to the path or paint.
+fn context_get(canvas: &NodeRef, key: &str, js: &JsRef) -> Result<Value, String> {
+    let state = js.borrow();
+    let commands = canvas_commands(&state, canvas)
+        .ok_or_else(|| "TypeError: the canvas is gone".to_string())?;
+    // the last value an op of one kind set on the canvas (scanned backwards)
+    let last = |is: fn(&uf_layout::CanvasOp) -> bool, default: &str| -> String {
+        commands
+            .borrow()
+            .ops
+            .iter()
+            .rev()
+            .find(|op| is(op))
+            .map(|op| match op {
+                uf_layout::CanvasOp::FillColor(c) | uf_layout::CanvasOp::StrokeColor(c) => {
+                    format_color(*c)
+                }
+                uf_layout::CanvasOp::LineWidth(w) => uf_js::fmt_num(f64::from(*w)),
+                _ => default.to_string(),
+            })
+            .unwrap_or_else(|| default.to_string())
+    };
+    // (canvas coordinates are f32; the JS numbers are f64)
+    fn num(args: &[Value], i: usize) -> f32 {
+        args.get(i).map(|v| v.num()).unwrap_or(0.0) as f32
+    }
+    let op_fixed =
+        |commands: Rc<RefCell<uf_layout::CanvasCommands>>, op: uf_layout::CanvasOp| -> Value {
+            let js = js.clone();
+            let op = op.clone();
+            native("canvas-op", move |_it, _args| {
+                commands.borrow_mut().push(op.clone());
+                js.borrow().repaint.set(true);
+                Ok(Value::Undefined)
+            })
+        };
+    let op_method = |commands: Rc<RefCell<uf_layout::CanvasCommands>>,
+                     op_of: fn(&[Value]) -> uf_layout::CanvasOp|
+     -> Value {
+        let js = js.clone();
+        native("canvas-op", move |_it, args| {
+            commands.borrow_mut().push(op_of(&args));
+            js.borrow().repaint.set(true);
+            Ok(Value::Undefined)
+        })
+    };
+    Ok(match key {
+        "canvas" => Value::DomNode(canvas.clone()),
+        "fillStyle" => text(last(
+            |op| matches!(op, uf_layout::CanvasOp::FillColor(_)),
+            "#000000",
+        )),
+        "strokeStyle" => text(last(
+            |op| matches!(op, uf_layout::CanvasOp::StrokeColor(_)),
+            "#000000",
+        )),
+        "lineWidth" => Value::Num(
+            last(|op| matches!(op, uf_layout::CanvasOp::LineWidth(_)), "1")
+                .parse::<f64>()
+                .unwrap_or(1.0),
+        ),
+        "fillRect" => op_method(commands, |args| uf_layout::CanvasOp::FillRect {
+            x: num(args, 0),
+            y: num(args, 1),
+            w: num(args, 2),
+            h: num(args, 3),
+        }),
+        "clearRect" => op_method(commands, |args| uf_layout::CanvasOp::ClearRect {
+            x: num(args, 0),
+            y: num(args, 1),
+            w: num(args, 2),
+            h: num(args, 3),
+        }),
+        "strokeRect" => op_method(commands, |args| uf_layout::CanvasOp::StrokeRect {
+            x: num(args, 0),
+            y: num(args, 1),
+            w: num(args, 2),
+            h: num(args, 3),
+        }),
+        "beginPath" => op_fixed(commands, uf_layout::CanvasOp::BeginPath),
+        "closePath" => op_fixed(commands, uf_layout::CanvasOp::ClosePath),
+        "fill" => op_fixed(commands, uf_layout::CanvasOp::Fill),
+        "stroke" => op_fixed(commands, uf_layout::CanvasOp::Stroke),
+        "moveTo" => op_method(commands, |args| uf_layout::CanvasOp::MoveTo {
+            x: num(args, 0),
+            y: num(args, 1),
+        }),
+        "lineTo" => op_method(commands, |args| uf_layout::CanvasOp::LineTo {
+            x: num(args, 0),
+            y: num(args, 1),
+        }),
+        "arc" => op_method(commands, |args| uf_layout::CanvasOp::Arc {
+            x: num(args, 0),
+            y: num(args, 1),
+            r: num(args, 2),
+            start: num(args, 3),
+            end: num(args, 4),
+            anticlockwise: args.get(5).map(|v| v.truthy()).unwrap_or(false),
+        }),
+        _ => Value::Undefined,
+    })
+}
+
+/// The 2D context's state writes: `fillStyle`, `strokeStyle`, `lineWidth`
+/// record the matching op.
+fn canvas_set(js: &JsRef, canvas: &NodeRef, key: &str, value: &Value) {
+    let state = js.borrow();
+    let Some(commands) = canvas_commands(&state, canvas) else {
+        return;
+    };
+    let text_value = value.str_value();
+    let draw = |op: uf_layout::CanvasOp| {
+        commands.borrow_mut().push(op);
+        js.borrow().repaint.set(true);
+    };
+    match key {
+        "fillStyle" => {
+            if let Some(c) = canvas_colour(&text_value) {
+                draw(uf_layout::CanvasOp::FillColor(c));
+            }
+        }
+        "strokeStyle" => {
+            if let Some(c) = canvas_colour(&text_value) {
+                draw(uf_layout::CanvasOp::StrokeColor(c));
+            }
+        }
+        "lineWidth" => {
+            let w = value.num();
+            if w.is_finite() && w >= 0.0 {
+                draw(uf_layout::CanvasOp::LineWidth(w as f32));
+            }
+        }
+        _ => {}
+    }
 }
 
 fn set_class(el: &NodeRef, class: &str, js: &JsState) {
@@ -3737,6 +3927,20 @@ fn node_get(
         }),
         "dataset" => Ok(if element {
             dataset_proxy(&js.borrow(), node)
+        } else {
+            Value::Undefined
+        }),
+        // `canvas.getContext('2d')`: the one context, per canvas
+        "getContext" => Ok(if element && uf_dom::tag_name(node) == "canvas" {
+            let node = node.clone();
+            let js = js.clone();
+            native("getContext", move |_it, args| {
+                let kind = args.first().map(|v| v.str_value()).unwrap_or_default();
+                if kind != "2d" {
+                    return Err(format!("TypeError: {kind:?} contexts are not supported"));
+                }
+                Ok(context_proxy(&js.borrow(), &node))
+            })
         } else {
             Value::Undefined
         }),
@@ -4553,6 +4757,7 @@ fn performance(js: &JsRef) -> Object {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browser::find_layout_box;
     use uf_css::{Length, LengthUnit};
 
     macro_rules! assert_near {
@@ -5853,6 +6058,10 @@ mod tests {
             (
                 "document.title and location reach the shell",
                 title_and_location_reach_the_shell,
+            ),
+            (
+                "the 2D context records the draw calls",
+                the_2d_context_records_the_draw_calls,
             ),
         ];
         let mut failed = Vec::new();
@@ -7246,5 +7455,122 @@ mod tests {
         p.browser.borrow_mut().js_navigate = None;
         p.eval("location.href = 'http://test.local/page.html';");
         assert!(p.browser.borrow().js_navigate.is_none());
+    }
+
+    fn the_2d_context_records_the_draw_calls() {
+        let p = Page::new("<canvas id=\"c\" width=\"220\" height=\"90\"></canvas><p>x</p>");
+        p.eval(
+            "var ctx = document.getElementById('c').getContext('2d');
+            ctx.fillStyle = '#e5484d';
+            ctx.fillRect(10, 20, 30, 40);
+            ctx.strokeStyle = '#14417d';
+            ctx.lineWidth = 4;
+            ctx.strokeRect(1, 2, 3, 4);
+            ctx.beginPath();
+            ctx.moveTo(5, 5);
+            ctx.lineTo(50, 5);
+            ctx.arc(50, 30, 20, 0, 6.2832, false);
+            ctx.fill();",
+        );
+        // the context is one object per canvas, and it knows its canvas
+        p.expect(
+            "document.getElementById('c').getContext('2d') === ctx",
+            "true",
+        );
+        p.expect("ctx.canvas === document.getElementById('c')", "true");
+        // state reads back from the recorded ops
+        p.expect("ctx.fillStyle", "rgb(229, 72, 77)");
+        p.expect("ctx.strokeStyle", "rgb(20, 65, 125)");
+        p.expect("ctx.lineWidth", "4");
+        // the browser holds the ops, in the order they were called
+        let id = p.id("c").borrow().id;
+        let commands = p
+            .browser
+            .borrow()
+            .canvases
+            .get(&id)
+            .expect("the drawn canvas has commands")
+            .clone();
+        let ops = commands.borrow().ops.clone();
+        let name = |op: &uf_layout::CanvasOp| match op {
+            uf_layout::CanvasOp::FillColor(_) => "FillColor",
+            uf_layout::CanvasOp::StrokeColor(_) => "StrokeColor",
+            uf_layout::CanvasOp::LineWidth(_) => "LineWidth",
+            uf_layout::CanvasOp::ClearRect { .. } => "ClearRect",
+            uf_layout::CanvasOp::FillRect { .. } => "FillRect",
+            uf_layout::CanvasOp::StrokeRect { .. } => "StrokeRect",
+            uf_layout::CanvasOp::BeginPath => "BeginPath",
+            uf_layout::CanvasOp::ClosePath => "ClosePath",
+            uf_layout::CanvasOp::MoveTo { .. } => "MoveTo",
+            uf_layout::CanvasOp::LineTo { .. } => "LineTo",
+            uf_layout::CanvasOp::Arc { .. } => "Arc",
+            uf_layout::CanvasOp::Fill => "Fill",
+            uf_layout::CanvasOp::Stroke => "Stroke",
+        };
+        let got: Vec<&str> = ops.iter().map(name).collect();
+        assert_eq!(
+            got,
+            [
+                "FillColor",
+                "FillRect",
+                "StrokeColor",
+                "LineWidth",
+                "StrokeRect",
+                "BeginPath",
+                "MoveTo",
+                "LineTo",
+                "Arc",
+                "Fill"
+            ],
+            "the ops land in call order"
+        );
+        // and they carry their arguments
+        assert!(
+            matches!(&ops[0], uf_layout::CanvasOp::FillColor(c)
+                if *c == uf_css::Color::rgb(0xe5, 0x48, 0x4d)),
+            "ops[0] is the fill colour"
+        );
+        assert!(
+            matches!(&ops[1], uf_layout::CanvasOp::FillRect { x, y, w, h }
+                if near(f64::from(*x), 10.0)
+                    && near(f64::from(*y), 20.0)
+                    && near(f64::from(*w), 30.0)
+                    && near(f64::from(*h), 40.0)),
+            "ops[1] is the fill rect"
+        );
+        assert!(
+            matches!(&ops[8], uf_layout::CanvasOp::Arc { x, y, r, anticlockwise, .. }
+                if near(f64::from(*x), 50.0)
+                    && near(f64::from(*y), 30.0)
+                    && near(f64::from(*r), 20.0)
+                    && !*anticlockwise),
+            "ops[8] is the arc"
+        );
+        // a canvas drawn after the first layout: its box picks the commands
+        // up on the relayout the fresh context asks for
+        p.eval(
+            "var d = document.createElement('canvas');
+            d.id = 'd'; d.width = 40; d.height = 30;
+            document.body.appendChild(d);
+            d.getContext('2d').fillRect(0, 0, 10, 10);",
+        );
+        p.browser.borrow_mut().relayout();
+        let did = uf_dom::find_by_id(&p.browser.borrow().doc.as_ref().expect("doc").dom, "d")
+            .expect("the added canvas")
+            .borrow()
+            .id;
+        let browser = p.browser.borrow();
+        let root = browser.doc.as_ref().and_then(|d| d.layout.root.as_ref());
+        let box_ = find_layout_box(root, did).expect("the added canvas is laid out");
+        assert!(
+            box_.canvas.is_some(),
+            "the new canvas's box carries its ops"
+        );
+        assert!(
+            (box_.rect.w - 40.0).abs() < 0.01 && (box_.rect.h - 30.0).abs() < 0.01,
+            "the new canvas is its attribute size, {}x{}",
+            box_.rect.w,
+            box_.rect.h
+        );
     }
 }

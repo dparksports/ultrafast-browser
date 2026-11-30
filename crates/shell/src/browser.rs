@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use tiny_skia::Pixmap;
 use uf_css::{Color, ComputedStyle, Position, StyleCtx, Stylesheet, Visibility};
 use uf_dom::{NodeId, NodeKind, NodeRef};
-use uf_layout::{layout, LayoutBox, LayoutResult, Rect, CLIP_UNBOUNDED};
+use uf_layout::{LayoutBox, LayoutResult, Rect, CLIP_UNBOUNDED};
 use uf_render::{clamp_scroll, paint, ImageStore};
 use uf_text::TextSystem;
 
@@ -197,6 +197,9 @@ pub struct Browser {
     /// how far each scroll container (`overflow: auto` or `scroll` with more
     /// content than room) is scrolled down, in device pixels
     pub scrolls: HashMap<NodeId, f32>,
+    /// the drawing commands of each `<canvas>` element, by node id — shared
+    /// with the page, which appends to them as its scripts draw
+    pub canvases: HashMap<NodeId, Rc<RefCell<uf_layout::CanvasCommands>>>,
 }
 
 #[derive(Debug)]
@@ -589,6 +592,7 @@ impl Browser {
             document_bg: PAGE_BG,
             focus: None,
             scrolls: HashMap::new(),
+            canvases: HashMap::new(),
         }
     }
 
@@ -1045,6 +1049,7 @@ impl Browser {
     fn begin_navigation(&mut self) {
         self.scroll = 0.0;
         self.scrolls.clear();
+        self.canvases.clear();
         self.hover = None;
         self.cert_blocked = None;
         self.sheets.clear();
@@ -1231,7 +1236,7 @@ impl Browser {
         let authors: Vec<&Stylesheet> = authors.iter().map(|s| &**s).collect();
         let dims = self.images.dims_map();
         let mut text = self.text.borrow_mut();
-        layout(
+        uf_layout::layout_with_canvases(
             dom,
             &authors,
             self.viewport.0 as f32,
@@ -1239,6 +1244,7 @@ impl Browser {
             self.scale,
             &mut text,
             &dims,
+            Some(&self.canvases),
         )
     }
 
