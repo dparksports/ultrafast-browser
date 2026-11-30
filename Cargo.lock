@@ -3129,32 +3129,32 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "uf-css"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "uf-dom",
 ]
 
 [[package]]
 name = "uf-dom"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "uf-html"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "uf-dom",
 ]
 
 [[package]]
 name = "uf-js"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "uf-dom",
 ]
 
 [[package]]
 name = "uf-layout"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "uf-css",
  "uf-dom",
@@ -3164,7 +3164,7 @@ dependencies = [
 
 [[package]]
 name = "uf-net"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "encoding_rs",
  "reqwest",
@@ -3177,7 +3177,7 @@ dependencies = [
 
 [[package]]
 name = "uf-render"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "image",
  "tiny-skia",
@@ -3190,7 +3190,7 @@ dependencies = [
 
 [[package]]
 name = "uf-svg"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "tiny-skia",
  "uf-css",
@@ -3199,7 +3199,7 @@ dependencies = [
 
 [[package]]
 name = "uf-text"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "cosmic-text",
  "fontdb",
@@ -3207,7 +3207,7 @@ dependencies = [
 
 [[package]]
 name = "ultrafast"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "reqwest",
  "softbuffer",

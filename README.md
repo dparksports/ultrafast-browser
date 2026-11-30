@@ -109,6 +109,7 @@ committed.
 | M13 | History API (`pushState`, `replaceState`, `back`/`forward`/`go`, `popstate`), `location` methods and parts, the `URL` class with `URLSearchParams`, `postMessage` | ✅ |
 | M14 | Inline SVG: shapes and paths (arcs included), groups with inherited paint, transforms, `viewBox`, `use`/`defs`/`symbol`, `currentColor` | ✅ |
 | M15 | Web fonts: `@font-face` fetched and shaped through (data: URLs included), laid out again when they land | ✅ |
+| M16 | Performance: image decode off the UI thread, paint-benchmark ratchet, block-level `<img>` draws | ✅ |
 
 ## Known limits (by design)
 
