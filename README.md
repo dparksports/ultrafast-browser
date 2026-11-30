@@ -115,10 +115,10 @@ data: URLs (anything else is refused without being sent, and a local file
 reads nothing); a WebSocket does not report the subprotocol the server
 picked and connects directly, without a proxy; a synchronous XMLHttpRequest
 blocks the window, as in browsers. An explicit `height`
-acts as a floor when a box shows its overflow. An absolutely positioned box with neither offset
-given sits at the corner of its containing block, not where the flow would
-place it. A table is a stack of flex rows, its cells growing from what they
-hold, until tables have a layout of their own. A scroll container (`overflow: auto` or `scroll`) scrolls
+acts as a floor when a box shows its overflow. An absolutely positioned
+child of a flex container sits at the corner the items start from. A table
+is a stack of flex rows, its cells growing from what they hold, until
+tables have a layout of their own. A scroll container (`overflow: auto` or `scroll`) scrolls
 vertically only — by the wheel, or `scrollTop` from a script — without a
 scrollbar and without `scroll` events on the element. A form control shows
 what its markup says: typing into it changes

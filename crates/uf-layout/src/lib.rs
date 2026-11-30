@@ -217,6 +217,10 @@ enum Flow {
     Inline(usize),
     /// children[index] is a laid-out block child.
     Block(usize),
+    /// An absolutely positioned (or fixed) child, out of the flow: where it
+    /// stands in the flow is its static position, recorded as the flow
+    /// passes it. The index is into the container's `positioned` boxes.
+    Positioned(usize),
 }
 
 /// A block-level box in the layout tree.
@@ -249,9 +253,11 @@ pub struct LayoutBox {
     /// whose content is reached by scrolling up to this less its height.
     /// `None` for any other box.
     pub scroll_extent: Option<f32>,
+    /// Where an out-of-flow box stood in the flow it was taken out of: the
+    /// box that flow was in (its node id), and the corner of its border box
+    /// from that box's content corner. What a missing `top`/`left` means.
+    static_pos: Option<(NodeId, f32, f32)>,
     inline_segments: Vec<Vec<Atom>>,
-    /// The height a flex container hands the box down as a column item,
-    /// as a content size; `layout_box` takes it in place of a declared one.
     used_h: Option<f32>,
     flow: Vec<Flow>,
 }
@@ -273,6 +279,7 @@ impl LayoutBox {
             clip: None,
             z_index: 0,
             scroll_extent: None,
+            static_pos: None,
             inline_segments: Vec::new(),
             used_h: None,
             flow: Vec::new(),
@@ -700,6 +707,7 @@ fn build_tree(
         scroll_extent: None,
         inline_segments: Vec::new(),
         used_h: None,
+        static_pos: None,
         flow: Vec::new(),
     };
     // `visibility: hidden` is laid out like anything else — the box keeps
@@ -1475,6 +1483,7 @@ fn layout_box(
                         uf_css::Position::Absolute | uf_css::Position::Fixed
                     ) {
                         positioned.push(child);
+                        new_flow.push(Flow::Positioned(positioned.len() - 1));
                     } else {
                         new_children.push(child);
                         new_flow.push(Flow::Block(new_children.len() - 1));
@@ -1488,6 +1497,11 @@ fn layout_box(
     }
 
     if b.style.display == Display::Flex {
+        // a flex container has no flow spot for an out-of-flow child: its
+        // static position is the corner the items start from
+        for out in &mut positioned {
+            out.static_pos = Some((b.node_id, 0.0, 0.0));
+        }
         let inner_h = flex::layout_flex(b, width, explicit_h, bx, by, ctx);
         b.rect.h = inner_h;
         *y_top +=
@@ -1533,6 +1547,22 @@ fn layout_box(
                         ctx,
                     );
                 }
+                // out of the flow: it takes no room, but where it stood is
+                // where it goes when no offset says otherwise
+                Flow::Positioned(pi) => {
+                    let style = &positioned[*pi].style;
+                    let margin = style.used_margin();
+                    let side = |m: &Option<CalcLength>| {
+                        m.as_ref()
+                            .map_or(0.0, |m| ctx.resolve_used(m, style.font_size, width))
+                    };
+                    let at = (
+                        b.node_id,
+                        side(&margin.left),
+                        inner_y - by + side(&margin.top),
+                    );
+                    positioned[*pi].static_pos = Some(at);
+                }
             }
         }
         b.children = children;
@@ -1559,7 +1589,7 @@ fn layout_box(
             let vh = ctx.viewport.1 * ctx.scale;
             let mut yy = 0.0;
             layout_box(&mut pb, vw, Some(vh), None, 0.0, &mut yy, ctx);
-            apply_offsets(&mut pb, 0.0, 0.0, vw, vh, ctx);
+            apply_offsets(&mut pb, 0.0, 0.0, vw, vh, (0.0, 0.0), ctx);
             ctx.fixed_boxes.push(pb);
         } else {
             absolute.push(pb);
@@ -2761,8 +2791,19 @@ fn clip_rect(b: &LayoutBox) -> Option<Rect> {
     Some(Rect { x, y, w, h })
 }
 
-// Apply absolute/fixed offset properties, shifting the laid-out subtree.
-fn apply_offsets(child: &mut LayoutBox, cx: f32, cy: f32, cw: f32, ch: f32, ctx: &Ctx) {
+/// Place an out-of-flow box by its offsets against its containing block
+/// (the padding box `cx, cy, cw, ch`), shifting the laid-out subtree. The
+/// offsets measure to the box's margin edges. An axis with no offset puts
+/// the box at `static_pos`: where it stood in the flow it came out of.
+fn apply_offsets(
+    child: &mut LayoutBox,
+    cx: f32,
+    cy: f32,
+    cw: f32,
+    ch: f32,
+    static_pos: (f32, f32),
+    ctx: &Ctx,
+) {
     let off = &child.style.used_offsets();
     let f = child.style.font_size;
     // left/right percentages resolve against the containing block's width,
@@ -2770,21 +2811,31 @@ fn apply_offsets(child: &mut LayoutBox, cx: f32, cy: f32, cw: f32, ch: f32, ctx:
     let res = |c: &CalcLength| ctx.resolve_used(c, f, cw);
     let res_v = |c: &CalcLength| ctx.resolve_used_v(c, f, cw, Some(ch)).unwrap_or(0.0);
     let bb = child.border_box();
-    let mut dx = 0.0;
-    let mut dy = 0.0;
-    if let Some(l) = &off.left {
-        dx = cx + res(l) - bb.x;
+    let dx = if let Some(l) = &off.left {
+        cx + res(l) + child.margin.left - bb.x
     } else if let Some(r) = &off.right {
-        dx = cx + cw - bb.w - res(r) - bb.x;
-    }
-    if let Some(t) = &off.top {
-        dy = cy + res_v(t) - bb.y;
+        cx + cw - res(r) - child.margin.right - bb.w - bb.x
+    } else {
+        static_pos.0 - bb.x
+    };
+    let dy = if let Some(t) = &off.top {
+        cy + res_v(t) + child.margin.top - bb.y
     } else if let Some(bt) = &off.bottom {
-        dy = cy + ch - bb.h - res_v(bt) - bb.y;
-    }
+        cy + ch - res_v(bt) - child.margin.bottom - bb.h - bb.y
+    } else {
+        static_pos.1 - bb.y
+    };
     if dx != 0.0 || dy != 0.0 {
         shift_box(child, dx, dy);
     }
+}
+
+/// The box laid out for the element `id` in a laid-out subtree.
+fn find_box(b: &LayoutBox, id: NodeId) -> Option<&LayoutBox> {
+    if b.node_id == id {
+        return Some(b);
+    }
+    b.children.iter().find_map(|c| find_box(c, id))
 }
 
 /// How far down anything in a box tree is drawn: the lowest edge of a
@@ -2860,16 +2911,31 @@ fn padding_box(b: &LayoutBox) -> Rect {
 }
 
 /// Lay absolutely positioned `boxes` out against their containing block
-/// `of`, and keep them as `owner`'s children, for painting. In document
-/// order: a node's id is given as the node is made, so for what the parser
-/// built an order by id is an order by position in the source.
+/// `of` (its padding box), and keep them as `owner`'s children, for
+/// painting. In document order: a node's id is given as the node is made,
+/// so for what the parser built an order by id is an order by position in
+/// the source.
 fn place_absolute(owner: &mut LayoutBox, mut boxes: Vec<LayoutBox>, of: Rect, ctx: &mut Ctx) {
     boxes.sort_by_key(|b| b.node_id);
     for mut pb in boxes {
         let fit = fitted_width(&pb, of.w, ctx);
         let mut y_top = of.y;
         layout_box(&mut pb, of.w, Some(of.h), fit, of.x, &mut y_top, ctx);
-        apply_offsets(&mut pb, of.x, of.y, of.w, of.h, ctx);
+        // where it stood in the flow, as laid out: from the content corner
+        // of the box that flow was in, by now in its final place
+        let static_pos = match pb.static_pos {
+            Some((parent, x, y)) => {
+                let (ox, oy) = if parent == owner.node_id {
+                    (owner.rect.x, owner.rect.y)
+                } else {
+                    find_box(owner, parent)
+                        .map_or((owner.rect.x, owner.rect.y), |p| (p.rect.x, p.rect.y))
+                };
+                (ox + x, oy + y)
+            }
+            None => (of.x, of.y),
+        };
+        apply_offsets(&mut pb, of.x, of.y, of.w, of.h, static_pos, ctx);
         owner.children.push(pb);
     }
 }
@@ -4201,6 +4267,111 @@ mod position_tests {
             ids,
             vec![id(&middle), id(&a1), id(&a2), id(&a3)],
             "the in-flow box, then the absolute ones in document order"
+        );
+    }
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.05
+    }
+
+    #[test]
+    fn an_absolute_box_without_an_offset_sits_where_the_flow_would_put_it() {
+        // <div style="position: relative">
+        //   <div style="height: 30px"></div>
+        //   <div style="position: absolute; margin-top: 10px">abs</div>
+        //   <div style="height: 50px"></div>
+        let first = styled_div("height: 30px", "");
+        let abs = styled_div("position: absolute; margin-top: 10px", "abs");
+        let last = styled_div("height: 50px", "");
+        let outer = styled_div("position: relative", "");
+        for kid in [&first, &abs, &last] {
+            append_child(&outer, kid.clone());
+        }
+        let doc = doc_with(std::slice::from_ref(&outer));
+        let mut text = make_text();
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        let root = r.root.as_ref().unwrap();
+        let (outer, first, abs, last) = (
+            box_of(root, &outer).unwrap(),
+            box_of(root, &first).unwrap(),
+            box_of(root, &abs).unwrap(),
+            box_of(root, &last).unwrap(),
+        );
+        let (at, bb) = (abs.border_box(), first.border_box());
+        assert!(
+            near(at.y, bb.y + 40.0),
+            "below the first box, by its margin: {} vs {}",
+            at.y,
+            bb.y + 40.0
+        );
+        assert!(near(at.x, outer.rect.x), "at the left edge of the content");
+        // the flow closed over it: the last box follows the first directly
+        assert!(near(last.rect.y, first.rect.y + 30.0));
+    }
+
+    #[test]
+    fn a_static_position_reaches_through_the_boxes_in_between() {
+        // <div style="position: relative">
+        //   <div style="margin-top: 20px"><p>line<div style="position: absolute; left: 5px">abs</div></p></div>
+        let abs = styled_div("position: absolute; left: 5px", "abs");
+        let p = Node::element("p");
+        append_text(&p, "line");
+        append_child(&p, abs.clone());
+        let middle = styled_div("margin-top: 20px", "");
+        append_child(&middle, p.clone());
+        let outer = styled_div("position: relative", "");
+        append_child(&outer, middle.clone());
+        let doc = doc_with(std::slice::from_ref(&outer));
+        let mut text = make_text();
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        let root = r.root.as_ref().unwrap();
+        let (outer, p, abs) = (
+            box_of(root, &outer).unwrap(),
+            box_of(root, &p).unwrap(),
+            box_of(root, &abs).unwrap(),
+        );
+        // the containing block is the outer box (so `left` is from it), but
+        // where it stands is inside the <p>, after its line of text
+        let at = abs.border_box();
+        assert!(near(at.x, outer.rect.x + 5.0), "{}", at.x);
+        assert!(
+            near(at.y, p.rect.y + p.all_lines[0].height),
+            "{} vs {}",
+            at.y,
+            p.rect.y + p.all_lines[0].height
+        );
+    }
+
+    #[test]
+    fn absolute_offsets_measure_to_the_margin_edges() {
+        // <div style="position: relative; width: 200px; height: 100px">
+        //   <div style="position: absolute; top: 10px; left: 20px; margin: 5px"></div>
+        //   <div style="position: absolute; bottom: 10px; right: 20px; margin: 5px; height: 20px"></div>
+        let corner = styled_div("position: absolute; top: 10px; left: 20px; margin: 5px", "");
+        let far = styled_div(
+            "position: absolute; bottom: 10px; right: 20px; margin: 5px; height: 20px",
+            "",
+        );
+        let outer = styled_div("position: relative; width: 200px; height: 100px", "");
+        for kid in [&corner, &far] {
+            append_child(&outer, kid.clone());
+        }
+        let doc = doc_with(std::slice::from_ref(&outer));
+        let mut text = make_text();
+        let r = layout(&doc, &[], 800.0, 600.0, 1.0, &mut text, &HashMap::new());
+        let root = r.root.as_ref().unwrap();
+        let (o, c, f) = (
+            box_of(root, &outer).unwrap(),
+            box_of(root, &corner).unwrap().border_box(),
+            box_of(root, &far).unwrap().border_box(),
+        );
+        assert!(
+            near(c.x, o.rect.x + 25.0) && near(c.y, o.rect.y + 15.0),
+            "{c:?}"
+        );
+        assert!(
+            near(f.x + f.w, o.rect.x + 200.0 - 25.0) && near(f.y + f.h, o.rect.y + 100.0 - 15.0),
+            "{f:?}"
         );
     }
 

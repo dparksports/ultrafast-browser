@@ -1112,8 +1112,9 @@ fn finish(
     } else if overflow_y == Overflow::Visible && scrolls(overflow_x) {
         overflow_y = Overflow::Auto;
     }
+    let position = p.position.unwrap_or(def.position);
     ComputedStyle {
-        display: p.display.unwrap_or(def.display),
+        display: blockified(p.display.unwrap_or(def.display), position),
         background_color,
         color,
         font_size: p
@@ -1187,7 +1188,7 @@ fn finish(
         background_gradient,
         // opacity is NOT inherited (spec)
         opacity: p.opacity.unwrap_or(1.0),
-        position: p.position.unwrap_or(def.position),
+        position,
         offsets: p.offsets.unwrap_or(def.offsets),
         custom,
         calc: p.calc,
@@ -1205,6 +1206,18 @@ fn finish(
             .or_else(|| parent.map(|x| x.line_through))
             .unwrap_or(def.line_through),
         text_overflow: p.text_overflow.unwrap_or(def.text_overflow),
+    }
+}
+
+/// The `display` of a box taken out of the flow: absolutely positioned (or
+/// fixed), it is block-level whatever it says — `inline` and `inline-block`
+/// lay out as `block`.
+fn blockified(display: Display, position: Position) -> Display {
+    match (display, position) {
+        (Display::Inline | Display::InlineBlock, Position::Absolute | Position::Fixed) => {
+            Display::Block
+        }
+        _ => display,
     }
 }
 

@@ -1097,6 +1097,28 @@ fn flex_item_properties_parse() {
     // `align-self: auto` follows the container's `align-items`
     let s = cascade_for("div", None, &[], "", Some("align-self: auto"));
     assert_eq!(s.align_self, None);
+    // out of the flow, an inline box is a block: `inline` and `inline-block`
+    // lay out as `block` once absolutely positioned, but not when relative
+    let s = cascade_for("span", None, &[], "", Some("position: absolute"));
+    assert_eq!(s.display, Display::Block);
+    let s = cascade_for("span", None, &[], "", Some("position: fixed"));
+    assert_eq!(s.display, Display::Block);
+    let s = cascade_for(
+        "span",
+        None,
+        &[],
+        "",
+        Some("display: inline-block; position: fixed"),
+    );
+    assert_eq!(s.display, Display::Block);
+    let s = cascade_for(
+        "span",
+        None,
+        &[],
+        "",
+        Some("display: inline-block; position: relative"),
+    );
+    assert_eq!(s.display, Display::InlineBlock);
 }
 
 // ---------------------------------------- custom properties and var()
