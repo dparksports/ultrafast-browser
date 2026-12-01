@@ -4,6 +4,7 @@
 
 mod browser;
 mod canvas;
+mod images;
 mod js;
 mod net;
 mod web;
@@ -793,9 +794,11 @@ impl ApplicationHandler<ShellEvent> for App {
             ShellEvent::Resource { kind, result, .. } => {
                 self.browser.borrow_mut().on_resource(kind, result);
             }
-            // an image fetched and decoded off the UI thread
+            // an image fetched and decoded off the UI thread: in the store,
+            // and every `<img>` waiting for it told
             ShellEvent::Image { key, image, .. } => {
                 self.browser.borrow_mut().on_image(&key, image);
+                images::fire_due(&self.js.borrow());
             }
             // an XMLHttpRequest's response, or a WebSocket's next event
             ShellEvent::Script { message, .. } => net::deliver(&self.js.borrow(), message),

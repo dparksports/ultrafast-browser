@@ -145,6 +145,9 @@ pub struct Browser {
     pub pending_images: Vec<String>,
     /// image store keys that failed to load (never retried within a document)
     pub failed_images: HashSet<String>,
+    /// images that came in since the page's script last looked, each with
+    /// whether it could be had — what tells an `<img>` its `load` or `error`
+    pub image_arrivals: Vec<(String, bool)>,
     /// set at the end of every ingest_document (drives the screenshot timer)
     pub just_ingested: bool,
     /// author stylesheets of the current document, in document order
@@ -281,6 +284,18 @@ impl ScriptSink {
                 .collect(),
         }
     }
+}
+
+/// Where an image stands for a script that asked for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageState {
+    /// decoded and in the store
+    Loaded,
+    /// it could not be had: not found, undecodable, or a local file a web page
+    /// may not read
+    Failed,
+    /// on its way
+    Pending,
 }
 
 /// What finished loading. Images are keyed by their store key (the `src` or
@@ -570,6 +585,7 @@ impl Browser {
             hover: None,
             pending_images: Vec::new(),
             failed_images: HashSet::new(),
+            image_arrivals: Vec::new(),
             just_ingested: false,
             sheets: Vec::new(),
             font_faces: Vec::new(),
@@ -1061,6 +1077,7 @@ impl Browser {
         self.pending_images.clear();
         self.failed_images.clear();
         self.js_navigate = None;
+        self.image_arrivals.clear();
         self.js_replace = None;
         self.pending_popstate = None;
     }
@@ -1341,6 +1358,35 @@ impl Browser {
         }
     }
 
+    /// Where the image a script asked for stands, by its `src` as written.
+    /// One that is neither on hand nor on its way is asked for first — an
+    /// element the script holds but the layout has not seen gets its image
+    /// this way, from the same cache, `data:` and thread paths as the rest.
+    pub fn image_state(&mut self, src: &str) -> ImageState {
+        if !self.images.images.contains_key(src) && !self.failed_images.contains(src) {
+            let url = self.doc.as_ref().and_then(|d| uf_net::resolve(&d.url, src));
+            match url {
+                // already on its way for the layout: nothing to start
+                Some(url) if !self.pending_images.contains(&src.to_string()) => {
+                    self.pending_images.push(src.to_string());
+                    self.fetch_resource(SubResource::Image(src.to_string()), &url);
+                }
+                // a source that cannot be resolved to anything is not coming
+                None => {
+                    self.failed_images.insert(src.to_string());
+                }
+                Some(_) => {}
+            }
+        }
+        if self.images.images.contains_key(src) {
+            ImageState::Loaded
+        } else if self.failed_images.contains(src) {
+            ImageState::Failed
+        } else {
+            ImageState::Pending
+        }
+    }
+
     /// Kick off the fetches for external stylesheets and scripts.
     fn fetch_subresources(&mut self) {
         let mut jobs: Vec<(SubResource, String)> = Vec::new();
@@ -1527,9 +1573,7 @@ impl Browser {
                 self.pending_images.retain(|p| p != &key);
                 match result {
                     Ok(res) => self.on_image(&key, Ok(Self::decode_image(&key, &res.bytes))),
-                    Err(_) => {
-                        self.failed_images.insert(key);
-                    }
+                    Err(e) => self.on_image(&key, Err(e)),
                 }
             }
             SubResource::Script(i) => {
@@ -1577,6 +1621,7 @@ impl Browser {
         image: Result<Option<uf_render::DecodedImage>, uf_net::LoadError>,
     ) {
         self.pending_images.retain(|p| p != key);
+        let ok = matches!(image, Ok(Some(_)));
         match image {
             Ok(Some(decoded)) => {
                 self.images.images.insert(key.to_string(), decoded);
@@ -1586,6 +1631,7 @@ impl Browser {
                 self.failed_images.insert(key.to_string());
             }
         }
+        self.image_arrivals.push((key.to_string(), ok));
     }
 
     /// Decode image bytes for `key`; `None` when there are no bytes or the

@@ -1132,9 +1132,11 @@ pub struct JsState {
     pub(crate) proxies: RefCell<HashMap<NodeId, Proxy>>,
     classlist_of: RefCell<HashMap<NodeId, NodeRef>>,
     dataset_of: RefCell<HashMap<NodeId, NodeRef>>,
-    /// a canvas's context façade, by the canvas element's id
     /// what the page's canvas contexts keep (their façades, the page's gradients)
     pub(crate) canvas: crate::canvas::Canvases,
+    /// what the page's script-loaded images keep (the elements waiting on
+    /// one, the events to fire)
+    pub(crate) images: crate::images::Images,
     /// what the page's scripts use the network for
     pub(crate) net: crate::net::Net,
     /// `history.state`, by history entry: what `pushState` and
@@ -1180,6 +1182,7 @@ impl JsState {
             dataset_of: RefCell::new(HashMap::new()),
             canvas: crate::canvas::Canvases::default(),
             net: crate::net::Net::new(&browser.borrow()),
+            images: crate::images::Images::default(),
             history_states: RefCell::new(HashMap::new()),
             messages: RefCell::new(std::collections::VecDeque::new()),
             focus: RefCell::new(None),
@@ -1270,6 +1273,9 @@ impl JsState {
         self.nesting.set(self.nesting.get() - 1);
         if top {
             self.sync_page_changes();
+            // an image that was on hand when its source was set tells its
+            // element now that the script has let go
+            crate::images::fire_due(self);
         }
         out
     }
@@ -1379,6 +1385,7 @@ impl JsState {
         self.dataset_of.borrow_mut().clear();
         self.canvas.reset();
         self.doc_parts.borrow_mut().take();
+        self.images.reset();
         self.focus.borrow_mut().take();
         self.time_origin.set(None);
         self.ready_state.set(ReadyState::Loading);
@@ -1518,7 +1525,7 @@ impl JsState {
     }
 
     /// The node scripts know as `document`: an empty one until a page is loaded.
-    fn document_node(&self) -> NodeRef {
+    pub(crate) fn document_node(&self) -> NodeRef {
         match self.doc_parts() {
             Some(parts) => parts.node,
             None => self.no_document.clone(),
@@ -3336,6 +3343,7 @@ fn remove_attribute(node: &NodeRef, name: &str, js: &JsState) -> bool {
 /// for that event, as it does in a browser.
 fn attribute_changed(node: &NodeRef, name: &str, js: &JsState) {
     crate::canvas::attribute_changed(node, name, js);
+    crate::images::attribute_changed(node, name, js);
     let Some(kind) = name
         .to_ascii_lowercase()
         .strip_prefix("on")
@@ -3735,6 +3743,18 @@ fn node_get(
         }),
         "nodeName" => Ok(node_name(node)),
         "nodeType" => Ok(Value::Num(f64::from(node_type(node)))),
+        // an `<img>`: whether its image is in, and the image's own size
+        "complete" if uf_dom::tag_name(node) == "img" => {
+            Ok(Value::Bool(crate::images::complete(node, &js.borrow())))
+        }
+        "naturalWidth" | "naturalHeight" if uf_dom::tag_name(node) == "img" => {
+            let (width, height) = crate::images::natural_size(node, &js.borrow());
+            Ok(Value::Num(if key == "naturalWidth" {
+                width
+            } else {
+                height
+            }))
+        }
         "style" => Ok(if element {
             Value::StyleProxy(node.clone())
         } else {
@@ -4532,6 +4552,7 @@ fn install_globals(js: &JsRef, browser: &BrowserRef) {
     g.declare("getComputedStyle", prop(&window, "getComputedStyle"));
     crate::net::install(js);
     crate::web::install(js);
+    crate::images::install(js);
 }
 
 fn navigator() -> Object {
@@ -5899,6 +5920,10 @@ mod tests {
             (
                 "a canvas made a different size starts over",
                 a_resized_canvas_starts_over,
+            ),
+            (
+                "a script's images load, and it is told",
+                a_scripts_images_load_and_tell_it,
             ),
         ];
         let mut failed = Vec::new();
@@ -7680,5 +7705,95 @@ mod tests {
             panic!("a context");
         };
         assert!(!Rc::ptr_eq(&after, &before));
+    }
+
+    /// `bytes` in base64 (the one encoding a test needs, and nowhere else).
+    fn base64(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+            let chars = [(n >> 18) & 63, (n >> 12) & 63, (n >> 6) & 63, n & 63]
+                .map(|c| TABLE[c as usize] as char);
+            out.push(chars[0]);
+            out.push(chars[1]);
+            out.push(if chunk.len() > 1 { chars[2] } else { '=' });
+            out.push(if chunk.len() > 2 { chars[3] } else { '=' });
+        }
+        out
+    }
+
+    fn a_scripts_images_load_and_tell_it() {
+        // a 3 x 2 red PNG, as a data: URL: decoded on the spot, with no network
+        let mut pixmap = tiny_skia::Pixmap::new(3, 2).expect("pixmap");
+        pixmap.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+        let url = format!(
+            "data:image/png;base64,{}",
+            base64(&pixmap.encode_png().expect("png"))
+        );
+        let p = Page::new("<img id=\"in\" src=\"missing.png\"><img id=\"holder\">");
+        p.eval(&format!(
+            r#"
+            var log = [], fired = '';
+            var img = new Image(7, 8);
+            new Image(0, -3).id = 'sized';
+            log.push([img.tagName, img.getAttribute('width'), img.getAttribute('height'), img.complete,
+                      img.naturalWidth, img.parentNode === null].join(' '));
+            img.onload = function (e) {{
+                fired = ['prop', e.target === img, img.naturalWidth, img.naturalHeight, img.complete].join(':');
+            }};
+            img.addEventListener('load', function () {{ log.push('listener'); }});
+            img.onerror = function () {{ fired = 'error'; }};
+            img.src = '{url}';
+            // the image is in the store already, though the element is told only once this turn is over
+            log.push('set ' + img.complete + ' ' + img.naturalWidth + ' ' + fired);
+            "#
+        ));
+        // once the script has let go: told as a property handler, and as a listener — once each
+        p.expect("fired", "prop:true:3:2:true");
+        // an `<img>` with no source is complete: there is nothing to wait for
+        p.expect("log.join('|')", "IMG 7 8 true 0 true|set true 3 |listener");
+        // an image that is not in yet, and one that cannot be had
+        p.expect("document.getElementById('in').complete", "false");
+        p.eval(
+            "var bad = new Image(); var badLog = [];
+            bad.onload = function () { badLog.push('load'); };
+            bad.onerror = function () { badLog.push('error:' + bad.complete + ':' + bad.naturalWidth); };
+            bad.src = 'data:image/png;base64,i_am_not_a_png';",
+        );
+        p.expect("badLog.join(',')", "error:true:0");
+        // the same image asked for again is on hand: told without a new arrival, once
+        p.eval(
+            "var again = new Image(), againLog = [];
+            again.onload = function () { againLog.push('load'); };
+            again.src = img.src;",
+        );
+        p.expect("againLog.join(',')", "load");
+        // an element of the document, its source set through the attribute: told once
+        p.eval(
+            "var held = document.getElementById('holder'), heldLog = [];
+            held.onload = function () { heldLog.push('prop'); };
+            held.addEventListener('load', function () { heldLog.push('listener'); });
+            held.setAttribute('src', img.src);",
+        );
+        // told once by each. (This engine runs `addEventListener` listeners
+        // before an `on*` property handler; the spec would run them in
+        // registration order — a deviation of the dispatch, not of images.)
+        p.expect("heldLog.join(',')", "listener,prop");
+        p.expect(
+            "[held.complete, held.naturalWidth, held.naturalHeight].join('x')",
+            "truex3x2",
+        );
+        // the one that never comes back stays on its way
+        p.expect("document.getElementById('in').complete", "false");
+        // and leaving the page forgets what was waiting
+        p.js.borrow().reset_for_navigation();
+        assert!(p.js.borrow().images.is_empty());
     }
 }
