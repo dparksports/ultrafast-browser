@@ -3,7 +3,10 @@
 //! Backgrounds, gradients and borders; glyph bitmaps alpha-blended, images
 //! scaled and blitted, inline backgrounds and text decorations. Viewport
 //! clipping via scroll offset + bounds checks, and a clip stack that cuts a
-//! box's content off at its `overflow` padding box.
+//! box's content off at its `overflow` padding box. A `<canvas>` box's
+//! content is the draws its 2D context recorded (`canvas`).
+
+mod canvas;
 
 use std::collections::HashMap;
 
@@ -12,6 +15,8 @@ use uf_css::{Color, Display, Float, LinearGradient, Position, Visibility};
 use uf_dom::NodeId;
 use uf_layout::{LayoutBox, LayoutResult, LineBox, Rect, Run};
 use uf_text::{FamilyKind, FontSpec, TextSystem};
+
+pub use canvas::{measure_text, TextMetrics};
 
 /// The clip painting starts from: the whole plane, so that nothing is cut off.
 pub const UNCLIPPED: Rect = Rect {
@@ -601,100 +606,6 @@ mod tests {
     }
 
     #[test]
-    fn canvas_ops_replay_into_pixels() {
-        // a 100x100 canvas at (10, 10): blue over the whole of it, red in
-        // the middle ring, clearRect wiping the innermost square back to the
-        // backdrop (transparent: nothing was under the canvas)
-        let cmds = uf_layout::CanvasCommands {
-            ops: vec![
-                uf_layout::CanvasOp::FillColor(Color::rgb(0x2a, 0x6f, 0xdb)),
-                uf_layout::CanvasOp::FillRect {
-                    x: 0.0,
-                    y: 0.0,
-                    w: 100.0,
-                    h: 100.0,
-                },
-                uf_layout::CanvasOp::FillColor(Color::rgb(0xe5, 0x48, 0x4d)),
-                uf_layout::CanvasOp::FillRect {
-                    x: 20.0,
-                    y: 20.0,
-                    w: 60.0,
-                    h: 60.0,
-                },
-                uf_layout::CanvasOp::ClearRect {
-                    x: 30.0,
-                    y: 30.0,
-                    w: 40.0,
-                    h: 40.0,
-                },
-            ],
-        };
-        let mut pixmap = Pixmap::new(200, 200).expect("pixmap");
-        paint_canvas(
-            &cmds,
-            Some((100.0, 100.0)),
-            &Rect {
-                x: 10.0,
-                y: 10.0,
-                w: 100.0,
-                h: 100.0,
-            },
-            0.0,
-            &mut pixmap,
-        );
-        let px = |x: usize, y: usize| {
-            let i = (y * 200 + x) * 4;
-            let d = pixmap.data();
-            (d[i], d[i + 1], d[i + 2], d[i + 3])
-        };
-        // the red ring, untouched by the clear
-        assert_eq!(px(35, 35), (0xe5, 0x48, 0x4d, 255));
-        // the wiped middle is the backdrop again
-        assert_eq!(px(55, 55), (0, 0, 0, 0));
-        // the outer ring is still the first fill
-        assert_eq!(px(12, 12), (0x2a, 0x6f, 0xdb, 255));
-        // nothing outside the box was touched
-        assert_eq!(px(5, 5), (0, 0, 0, 0));
-    }
-
-    #[test]
-    fn canvas_ops_scale_to_the_box() {
-        // a 200x200 canvas laid out 100x100: its right/bottom quadrant fill
-        // lands in the box's right/bottom quarter
-        let cmds = uf_layout::CanvasCommands {
-            ops: vec![
-                uf_layout::CanvasOp::FillColor(Color::rgb(0x30, 0xa4, 0x6c)),
-                uf_layout::CanvasOp::FillRect {
-                    x: 100.0,
-                    y: 100.0,
-                    w: 100.0,
-                    h: 100.0,
-                },
-            ],
-        };
-        let mut pixmap = Pixmap::new(100, 100).expect("pixmap");
-        paint_canvas(
-            &cmds,
-            Some((200.0, 200.0)),
-            &Rect {
-                x: 0.0,
-                y: 0.0,
-                w: 100.0,
-                h: 100.0,
-            },
-            0.0,
-            &mut pixmap,
-        );
-        let px = |x: usize, y: usize| {
-            let i = (y * 100 + x) * 4;
-            let d = pixmap.data();
-            (d[i], d[i + 1], d[i + 2], d[i + 3])
-        };
-        assert_eq!(px(75, 75), (0x30, 0xa4, 0x6c, 255));
-        assert_eq!(px(25, 25), (0, 0, 0, 0));
-    }
-
-    #[test]
     fn fill_rect_clips_and_blends() {
         let mut pixmap = Pixmap::new(10, 10).expect("pixmap");
         pixmap.fill(tiny_skia::Color::from_rgba8(255, 255, 255, 255));
@@ -1134,7 +1045,15 @@ fn paint_box_inner(
     if let Some(canvas) = &b.canvas {
         if own {
             let into = padding_box_of(b);
-            paint_canvas(&canvas.borrow(), b.intrinsic, &into, bb.y - into.y, pixmap);
+            canvas::paint_canvas(
+                &canvas.borrow(),
+                b.intrinsic,
+                &into,
+                bb.y - into.y,
+                clip,
+                pixmap,
+                painter.text,
+            );
         }
     }
     paint_content(painter, b, pixmap, content_scroll, port_scroll);
@@ -1198,333 +1117,6 @@ fn paint_picture(pic: &uf_svg::Picture, into: &Rect, scroll_y: f32, pixmap: &mut
 /// wants it.
 fn at_alpha(c: Color, alpha: u8) -> (u8, u8, u8, u8) {
     (c.r, c.g, c.b, (c.a as u16 * u16::from(alpha) / 255) as u8)
-}
-
-/// Replay a canvas's 2D commands into the box `into` (in document
-/// coordinates): the canvas's own pixel coordinates (its `width`/`height`
-/// attributes, `own`) scaled to the box, the area outside the drawing left
-/// transparent as the spec says.
-fn paint_canvas(
-    canvas: &uf_layout::CanvasCommands,
-    own: Option<(f32, f32)>,
-    into: &Rect,
-    scroll_y: f32,
-    pixmap: &mut Pixmap,
-) {
-    use uf_layout::CanvasOp;
-    if canvas.is_empty() || into.w <= 0.0 || into.h <= 0.0 {
-        return;
-    }
-    // canvas px -> box px: the box's content size over the canvas's own
-    // (1:1 while nothing says the canvas's pixel size)
-    let (sx, sy) = own
-        .map(|(w, h)| (into.w / w.max(1e-6), into.h / h.max(1e-6)))
-        .unwrap_or((1.0, 1.0));
-    let (mut fill, mut stroke) = (Color::rgb(0, 0, 0), None);
-    let mut line_width = 1.0f32;
-    let at = |x: f32, y: f32| (x * sx + into.x, y * sy + into.y - scroll_y);
-    // the backdrop: the pixels under the box as they stood before the first
-    // op — what a `clearRect` reveals is the page behind the canvas
-    let (ox, oy) = (
-        into.x.floor().max(0.0) as i32,
-        into.y.floor().max(0.0) as i32,
-    );
-    let ex = (into.x + into.w).ceil().min(pixmap.width() as f32) as i32;
-    let ey = (into.y + into.h).ceil().min(pixmap.height() as f32) as i32;
-    let (snap_w, snap_h) = ((ex - ox).max(0) as usize, (ey - oy).max(0) as usize);
-    let mut backdrop = vec![0u8; snap_w * snap_h * 4];
-    if snap_w > 0 && snap_h > 0 {
-        let (pw, data) = (pixmap.width() as usize, pixmap.data());
-        for row in 0..snap_h {
-            let src = ((oy as usize + row) * pw + ox as usize) * 4
-                ..((oy as usize + row) * pw + ox as usize + snap_w) * 4;
-            backdrop[row * snap_w * 4..(row + 1) * snap_w * 4].copy_from_slice(&data[src]);
-        }
-    }
-    // the open path: the points collected since BeginPath
-    let mut path: Vec<(f32, f32)> = Vec::new();
-    let mut subpath_open = false;
-    let mut start_point: Option<(f32, f32)> = None;
-    for op in &canvas.ops {
-        match op {
-            CanvasOp::FillColor(c) => fill = *c,
-            CanvasOp::StrokeColor(c) => stroke = Some(*c),
-            CanvasOp::LineWidth(w) => line_width = *w * sx,
-            CanvasOp::ClearRect { x, y, w, h } => {
-                let (x, y) = at(*x, *y);
-                restore_backdrop(
-                    pixmap,
-                    &backdrop,
-                    (ox, oy, snap_w, snap_h),
-                    Rect {
-                        x,
-                        y,
-                        w: *w * sx,
-                        h: *h * sy,
-                    },
-                );
-            }
-            CanvasOp::FillRect { x, y, w, h } => {
-                let (x, y) = at(*x, *y);
-                painter_fill(
-                    pixmap,
-                    Rect {
-                        x,
-                        y,
-                        w: *w * sx,
-                        h: *h * sy,
-                    },
-                    fill,
-                );
-            }
-            CanvasOp::StrokeRect { x, y, w, h } => {
-                let (x, y) = at(*x, *y);
-                stroke_rect_outline(
-                    pixmap,
-                    Rect {
-                        x,
-                        y,
-                        w: *w * sx,
-                        h: *h * sy,
-                    },
-                    stroke.unwrap_or(fill),
-                    line_width,
-                );
-            }
-            CanvasOp::BeginPath => {
-                path.clear();
-                subpath_open = false;
-                start_point = None;
-            }
-            CanvasOp::ClosePath => {
-                // the path closes back to where the subpath began
-                if let Some(start) = start_point {
-                    path.push(start);
-                }
-                subpath_open = false;
-            }
-            CanvasOp::MoveTo { x, y } => {
-                let p = at(*x, *y);
-                path.push(p);
-                start_point = Some(p);
-                subpath_open = true;
-            }
-            CanvasOp::LineTo { x, y } => {
-                let p = at(*x, *y);
-                path.push(p);
-                subpath_open = true;
-            }
-            CanvasOp::Arc {
-                x,
-                y,
-                r,
-                start,
-                end,
-                anticlockwise,
-            } => {
-                let pts = uf_layout::arc_points(*x, *y, *r * sx, *start, *end, *anticlockwise);
-                if !subpath_open {
-                    if let Some(first) = pts.first() {
-                        let p = at(first.0, first.1);
-                        path.push(p);
-                    }
-                }
-                for p in pts {
-                    let p = at(p.0, p.1);
-                    path.push(p);
-                }
-                subpath_open = true;
-            }
-            CanvasOp::Fill => {
-                if path.len() >= 3 {
-                    painter_fill_polygon(pixmap, &path, fill);
-                }
-                path.clear();
-                subpath_open = false;
-            }
-            CanvasOp::Stroke => {
-                if path.len() >= 2 {
-                    painter_stroke_polygon(pixmap, &path, stroke.unwrap_or(fill), line_width);
-                }
-                path.clear();
-                subpath_open = false;
-            }
-        }
-    }
-}
-
-/// Restore the canvas's backdrop over `rect`: what a canvas's `clearRect`
-/// reveals is the page behind it, so the pixels under the box as they stood
-/// before the first op are copied back. `snap` is the snapshot's origin and
-/// size in pixmap pixels (the box's bounds, integer-clipped).
-fn restore_backdrop(
-    pixmap: &mut Pixmap,
-    backdrop: &[u8],
-    snap: (i32, i32, usize, usize),
-    rect: Rect,
-) {
-    let (ox, oy, snap_w, snap_h) = snap;
-    if snap_w == 0 || snap_h == 0 {
-        return;
-    }
-    let (pw, ph) = (pixmap.width() as i32, pixmap.height() as i32);
-    let x0 = (rect.x.floor() as i32).max(ox);
-    let y0 = (rect.y.floor() as i32).max(oy);
-    let x1 = ((rect.x + rect.w).ceil() as i32)
-        .min(ox + snap_w as i32)
-        .min(pw);
-    let y1 = ((rect.y + rect.h).ceil() as i32)
-        .min(oy + snap_h as i32)
-        .min(ph);
-    for py in y0.max(0)..y1 {
-        for px in x0.max(0)..x1 {
-            let src = ((py - oy) as usize * snap_w + (px - ox) as usize) * 4;
-            let dst = ((py * pw + px) * 4) as usize;
-            let data = pixmap.data_mut();
-            data[dst..dst + 4].copy_from_slice(&backdrop[src..src + 4]);
-        }
-    }
-}
-
-/// Fill a rectangle in a solid colour.
-fn painter_fill(pixmap: &mut Pixmap, rect: Rect, colour: Color) {
-    if colour.a == 0 {
-        return;
-    }
-    crate::fill_rect(pixmap, rect.x, rect.y, rect.w, rect.h, colour);
-}
-
-/// Outline a rectangle with `width`-thick sides in one colour.
-fn stroke_rect_outline(pixmap: &mut Pixmap, rect: Rect, colour: Color, width: f32) {
-    if colour.a == 0 || width <= 0.0 {
-        return;
-    }
-    let sides = [
-        (rect.x, rect.y, rect.w, width),
-        (rect.x, rect.y + rect.h - width, rect.w, width),
-        (rect.x, rect.y, width, rect.h),
-        (rect.x + rect.w - width, rect.y, width, rect.h),
-    ];
-    for (x, y, w, h) in sides {
-        crate::fill_rect(pixmap, x, y, w, h, colour);
-    }
-}
-
-/// Fill the polygon `points` enclose (a scanline fan: the point sequence is
-/// treated as its outline).
-fn painter_fill_polygon(pixmap: &mut Pixmap, points: &[(f32, f32)], colour: Color) {
-    if points.len() < 3 || colour.a == 0 {
-        return;
-    }
-    // scanlines: for each pixel row the polygon spans, the crossings sorted
-    // pairwise fill the spans between them
-    let min_y = points.iter().fold(f32::MAX, |m, p| m.min(p.1));
-    let max_y = points.iter().fold(f32::MIN, |m, p| m.max(p.1));
-    let mut y = min_y.ceil() as i32;
-    let last_y = max_y.floor() as i32;
-    while y <= last_y {
-        let fy = y as f32 + 0.5;
-        let mut crossings: Vec<f32> = Vec::new();
-        for (a, b) in points
-            .iter()
-            .zip(points.iter().skip(1).chain(points.first()))
-        {
-            let (y0, y1) = (a.1, b.1);
-            if (y0 <= fy && y1 > fy) || (y1 <= fy && y0 > fy) {
-                let t = (fy - y0) / (y1 - y0);
-                crossings.push(a.0 + t * (b.0 - a.0));
-            }
-        }
-        crossings.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        for pair in crossings.as_chunks::<2>().0 {
-            let (x0, x1) = (pair[0], pair[1]);
-            if x1 > x0 {
-                painter_fill(
-                    pixmap,
-                    Rect {
-                        x: x0,
-                        y: y as f32,
-                        w: x1 - x0,
-                        h: 1.0,
-                    },
-                    colour,
-                );
-            }
-        }
-        y += 1;
-    }
-}
-
-/// Stroke the polyline `points` in `colour`, `width` thick.
-fn painter_stroke_polygon(pixmap: &mut Pixmap, points: &[(f32, f32)], colour: Color, width: f32) {
-    if colour.a == 0 || width <= 0.0 {
-        return;
-    }
-    for (a, b) in points.iter().zip(points.iter().skip(1)) {
-        stroke_segment(pixmap, *a, *b, colour, width);
-    }
-}
-
-/// One thick segment: the line's bounding run of pixel rows, the span each
-/// row covers.
-fn stroke_segment(pixmap: &mut Pixmap, a: (f32, f32), b: (f32, f32), colour: Color, width: f32) {
-    let (ax, ay) = a;
-    let (bx, by) = b;
-    let dx = bx - ax;
-    let dy = by - ay;
-    let len = (dx * dx + dy * dy).sqrt();
-    if len < 1e-6 {
-        // a dot
-        let r = width / 2.0;
-        painter_fill(
-            pixmap,
-            Rect {
-                x: ax - r,
-                y: ay - r,
-                w: width,
-                h: width,
-            },
-            colour,
-        );
-        return;
-    }
-    // the segment's half-thickness across its normal
-    let half = width / 2.0;
-    let y0 = (ay.min(by) - half).ceil() as i32;
-    let y1 = (ay.max(by) + half).floor() as i32;
-    let x0 = (ax.min(bx) - half).ceil() as i32;
-    let x1 = (ax.max(bx) + half).floor() as i32;
-    for py in y0..=y1 {
-        for px in x0..=x1 {
-            // distance from the pixel centre to the segment
-            let (cx, cy) = (px as f32 + 0.5, py as f32 + 0.5);
-            let t = ((cx - ax) * dx + (cy - ay) * dy) / (len * len);
-            let t = t.clamp(0.0, 1.0);
-            let (qx, qy) = (ax + t * dx, ay + t * dy);
-            let dist = ((cx - qx).powi(2) + (cy - qy).powi(2)).sqrt();
-            if dist <= half {
-                blend_pixel(pixmap, px, py, colour);
-            }
-        }
-    }
-}
-
-/// Blend one pixel in a colour (a tiny helper for the canvas strokes).
-fn blend_pixel(pixmap: &mut Pixmap, x: i32, y: i32, colour: Color) {
-    let (w, h) = (pixmap.width() as i32, pixmap.height() as i32);
-    if x < 0 || y < 0 || x >= w || y >= h {
-        return;
-    }
-    let i = ((y * w + x) * 4) as usize;
-    let data = pixmap.data_mut();
-    let (sr, sg, sb, sa) = (colour.r, colour.g, colour.b, colour.a);
-    let (dr, dg, db, da) = (data[i], data[i + 1], data[i + 2], data[i + 3]);
-    let alpha = sa as u32;
-    let inv = 255 - alpha;
-    data[i] = ((sr as u32 * alpha + dr as u32 * inv) / 255) as u8;
-    data[i + 1] = ((sg as u32 * alpha + dg as u32 * inv) / 255) as u8;
-    data[i + 2] = ((sb as u32 * alpha + db as u32 * inv) / 255) as u8;
-    data[i + 3] = (alpha + da as u32 * inv / 255) as u8;
 }
 
 /// A box's content, in the order CSS 2.1's Appendix E paints it: the

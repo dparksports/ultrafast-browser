@@ -3,6 +3,7 @@
 //! focus navigation and link navigation.
 
 mod browser;
+mod canvas;
 mod js;
 mod net;
 mod web;

@@ -1133,7 +1133,8 @@ pub struct JsState {
     classlist_of: RefCell<HashMap<NodeId, NodeRef>>,
     dataset_of: RefCell<HashMap<NodeId, NodeRef>>,
     /// a canvas's context façade, by the canvas element's id
-    context_of: RefCell<HashMap<NodeId, NodeRef>>,
+    /// what the page's canvas contexts keep (their façades, the page's gradients)
+    pub(crate) canvas: crate::canvas::Canvases,
     /// what the page's scripts use the network for
     pub(crate) net: crate::net::Net,
     /// `history.state`, by history entry: what `pushState` and
@@ -1177,7 +1178,7 @@ impl JsState {
             proxies: RefCell::new(HashMap::new()),
             classlist_of: RefCell::new(HashMap::new()),
             dataset_of: RefCell::new(HashMap::new()),
-            context_of: RefCell::new(HashMap::new()),
+            canvas: crate::canvas::Canvases::default(),
             net: crate::net::Net::new(&browser.borrow()),
             history_states: RefCell::new(HashMap::new()),
             messages: RefCell::new(std::collections::VecDeque::new()),
@@ -1376,6 +1377,7 @@ impl JsState {
         self.proxies.borrow_mut().clear();
         self.classlist_of.borrow_mut().clear();
         self.dataset_of.borrow_mut().clear();
+        self.canvas.reset();
         self.doc_parts.borrow_mut().take();
         self.focus.borrow_mut().take();
         self.time_origin.set(None);
@@ -2941,7 +2943,7 @@ fn dom_get(
                 Some(Proxy::Xhr(id)) => crate::net::xhr_get(js, id, key),
                 Some(Proxy::Socket(id)) => crate::net::socket_get(js, id, key),
                 Some(Proxy::Storage(session)) => crate::net::storage_get(js, session, key),
-                Some(Proxy::Context(canvas)) => context_get(&canvas, key, js),
+                Some(Proxy::Context(canvas)) => crate::canvas::get(&canvas, key, js),
                 None => node_get(it, node, key, browser, js),
             }
         }
@@ -2979,10 +2981,7 @@ fn dom_set(
                 Some(Proxy::Storage(session)) => {
                     crate::net::storage_set(&js.borrow(), session, key, &value)
                 }
-                Some(Proxy::Context(canvas)) => {
-                    canvas_set(js, &canvas, key, &value);
-                    Ok(())
-                }
+                Some(Proxy::Context(canvas)) => crate::canvas::set(js, &canvas, key, &value),
                 None => node_set(node, key, value, browser, &js.borrow()),
             }
         }
@@ -3019,186 +3018,6 @@ fn dataset_proxy(js: &JsState, el: &NodeRef) -> Value {
         .insert(proxy.borrow().id, Proxy::DataSet(el.clone()));
     js.dataset_of.borrow_mut().insert(id, proxy.clone());
     Value::DomNode(proxy)
-}
-
-/// The 2D context façade of a canvas: one per canvas, its drawing commands
-/// landing in the browser's store for the renderer to replay.
-fn context_proxy(js: &JsState, canvas: &NodeRef) -> Value {
-    let id = canvas.borrow().id;
-    if let Some(proxy) = js.context_of.borrow().get(&id).cloned() {
-        return Value::DomNode(proxy);
-    }
-    let proxy = Node::element("__context2d");
-    js.proxies
-        .borrow_mut()
-        .insert(proxy.borrow().id, Proxy::Context(canvas.clone()));
-    js.context_of.borrow_mut().insert(id, proxy.clone());
-    // the canvas's own command list, created on first use; this runs once per
-    // canvas, and the first time it can be after the boxes were laid out —
-    // relayout so the canvas's box picks the list up for the renderer
-    js.browser
-        .borrow_mut()
-        .canvases
-        .entry(id)
-        .or_insert_with(|| Rc::new(RefCell::new(uf_layout::CanvasCommands::default())));
-    js.browser.borrow_mut().needs_relayout = true;
-    Value::DomNode(proxy)
-}
-
-/// The commands of the canvas `canvas`'s context draws into.
-fn canvas_commands(
-    js: &JsState,
-    canvas: &NodeRef,
-) -> Option<Rc<RefCell<uf_layout::CanvasCommands>>> {
-    let id = canvas.borrow().id;
-    js.browser.borrow().canvases.get(&id).cloned()
-}
-
-/// Parse a colour the way a page writes canvas colours (`#rgb`, a name, a
-/// functional colour); `None` for anything else.
-fn canvas_colour(value: &str) -> Option<Color> {
-    let value = value.trim();
-    if value.is_empty() || value == "none" {
-        return None;
-    }
-    uf_css::parse_color(value)
-}
-
-/// The 2D context's properties and methods: state writes record ops, the
-/// drawing calls append to the path or paint.
-fn context_get(canvas: &NodeRef, key: &str, js: &JsRef) -> Result<Value, String> {
-    let state = js.borrow();
-    let commands = canvas_commands(&state, canvas)
-        .ok_or_else(|| "TypeError: the canvas is gone".to_string())?;
-    // the last value an op of one kind set on the canvas (scanned backwards)
-    let last = |is: fn(&uf_layout::CanvasOp) -> bool, default: &str| -> String {
-        commands
-            .borrow()
-            .ops
-            .iter()
-            .rev()
-            .find(|op| is(op))
-            .map(|op| match op {
-                uf_layout::CanvasOp::FillColor(c) | uf_layout::CanvasOp::StrokeColor(c) => {
-                    format_color(*c)
-                }
-                uf_layout::CanvasOp::LineWidth(w) => uf_js::fmt_num(f64::from(*w)),
-                _ => default.to_string(),
-            })
-            .unwrap_or_else(|| default.to_string())
-    };
-    // (canvas coordinates are f32; the JS numbers are f64)
-    fn num(args: &[Value], i: usize) -> f32 {
-        args.get(i).map(|v| v.num()).unwrap_or(0.0) as f32
-    }
-    let op_fixed =
-        |commands: Rc<RefCell<uf_layout::CanvasCommands>>, op: uf_layout::CanvasOp| -> Value {
-            let js = js.clone();
-            let op = op.clone();
-            native("canvas-op", move |_it, _args| {
-                commands.borrow_mut().push(op.clone());
-                js.borrow().repaint.set(true);
-                Ok(Value::Undefined)
-            })
-        };
-    let op_method = |commands: Rc<RefCell<uf_layout::CanvasCommands>>,
-                     op_of: fn(&[Value]) -> uf_layout::CanvasOp|
-     -> Value {
-        let js = js.clone();
-        native("canvas-op", move |_it, args| {
-            commands.borrow_mut().push(op_of(&args));
-            js.borrow().repaint.set(true);
-            Ok(Value::Undefined)
-        })
-    };
-    Ok(match key {
-        "canvas" => Value::DomNode(canvas.clone()),
-        "fillStyle" => text(last(
-            |op| matches!(op, uf_layout::CanvasOp::FillColor(_)),
-            "#000000",
-        )),
-        "strokeStyle" => text(last(
-            |op| matches!(op, uf_layout::CanvasOp::StrokeColor(_)),
-            "#000000",
-        )),
-        "lineWidth" => Value::Num(
-            last(|op| matches!(op, uf_layout::CanvasOp::LineWidth(_)), "1")
-                .parse::<f64>()
-                .unwrap_or(1.0),
-        ),
-        "fillRect" => op_method(commands, |args| uf_layout::CanvasOp::FillRect {
-            x: num(args, 0),
-            y: num(args, 1),
-            w: num(args, 2),
-            h: num(args, 3),
-        }),
-        "clearRect" => op_method(commands, |args| uf_layout::CanvasOp::ClearRect {
-            x: num(args, 0),
-            y: num(args, 1),
-            w: num(args, 2),
-            h: num(args, 3),
-        }),
-        "strokeRect" => op_method(commands, |args| uf_layout::CanvasOp::StrokeRect {
-            x: num(args, 0),
-            y: num(args, 1),
-            w: num(args, 2),
-            h: num(args, 3),
-        }),
-        "beginPath" => op_fixed(commands, uf_layout::CanvasOp::BeginPath),
-        "closePath" => op_fixed(commands, uf_layout::CanvasOp::ClosePath),
-        "fill" => op_fixed(commands, uf_layout::CanvasOp::Fill),
-        "stroke" => op_fixed(commands, uf_layout::CanvasOp::Stroke),
-        "moveTo" => op_method(commands, |args| uf_layout::CanvasOp::MoveTo {
-            x: num(args, 0),
-            y: num(args, 1),
-        }),
-        "lineTo" => op_method(commands, |args| uf_layout::CanvasOp::LineTo {
-            x: num(args, 0),
-            y: num(args, 1),
-        }),
-        "arc" => op_method(commands, |args| uf_layout::CanvasOp::Arc {
-            x: num(args, 0),
-            y: num(args, 1),
-            r: num(args, 2),
-            start: num(args, 3),
-            end: num(args, 4),
-            anticlockwise: args.get(5).map(|v| v.truthy()).unwrap_or(false),
-        }),
-        _ => Value::Undefined,
-    })
-}
-
-/// The 2D context's state writes: `fillStyle`, `strokeStyle`, `lineWidth`
-/// record the matching op.
-fn canvas_set(js: &JsRef, canvas: &NodeRef, key: &str, value: &Value) {
-    let state = js.borrow();
-    let Some(commands) = canvas_commands(&state, canvas) else {
-        return;
-    };
-    let text_value = value.str_value();
-    let draw = |op: uf_layout::CanvasOp| {
-        commands.borrow_mut().push(op);
-        js.borrow().repaint.set(true);
-    };
-    match key {
-        "fillStyle" => {
-            if let Some(c) = canvas_colour(&text_value) {
-                draw(uf_layout::CanvasOp::FillColor(c));
-            }
-        }
-        "strokeStyle" => {
-            if let Some(c) = canvas_colour(&text_value) {
-                draw(uf_layout::CanvasOp::StrokeColor(c));
-            }
-        }
-        "lineWidth" => {
-            let w = value.num();
-            if w.is_finite() && w >= 0.0 {
-                draw(uf_layout::CanvasOp::LineWidth(w as f32));
-            }
-        }
-        _ => {}
-    }
 }
 
 fn set_class(el: &NodeRef, class: &str, js: &JsState) {
@@ -3516,6 +3335,7 @@ fn remove_attribute(node: &NodeRef, name: &str, js: &JsState) -> bool {
 /// An `on*` attribute that changed re-arms (or clears) the element's handler
 /// for that event, as it does in a browser.
 fn attribute_changed(node: &NodeRef, name: &str, js: &JsState) {
+    crate::canvas::attribute_changed(node, name, js);
     let Some(kind) = name
         .to_ascii_lowercase()
         .strip_prefix("on")
@@ -3939,7 +3759,7 @@ fn node_get(
                 if kind != "2d" {
                     return Err(format!("TypeError: {kind:?} contexts are not supported"));
                 }
-                Ok(context_proxy(&js.borrow(), &node))
+                crate::canvas::context(&js.borrow(), &node, &kind)
             })
         } else {
             Value::Undefined
@@ -4759,6 +4579,7 @@ mod tests {
     use super::*;
     use crate::browser::find_layout_box;
     use uf_css::{Length, LengthUnit};
+    use uf_layout::{CanvasOp, CanvasTextAlign, GradientKind, Matrix, PaintStyle};
 
     macro_rules! assert_near {
         ($a:expr, $b:expr) => {
@@ -6060,8 +5881,24 @@ mod tests {
                 title_and_location_reach_the_shell,
             ),
             (
-                "the 2D context records the draw calls",
-                the_2d_context_records_the_draw_calls,
+                "the 2D context records its draws",
+                the_2d_context_records_its_draws,
+            ),
+            (
+                "the 2D context's state saves and restores",
+                the_context_state_saves_and_restores,
+            ),
+            (
+                "the 2D context transforms and builds paths",
+                the_context_transforms_and_builds_paths,
+            ),
+            (
+                "the 2D context measures text and makes gradients",
+                the_context_measures_text_and_makes_gradients,
+            ),
+            (
+                "a canvas made a different size starts over",
+                a_resized_canvas_starts_over,
             ),
         ];
         let mut failed = Vec::new();
@@ -7457,13 +7294,24 @@ mod tests {
         assert!(p.browser.borrow().js_navigate.is_none());
     }
 
-    fn the_2d_context_records_the_draw_calls() {
+    /// The commands of the canvas `id` on `p`.
+    fn commands_of(p: &Page, id: &str) -> Rc<RefCell<uf_layout::CanvasCommands>> {
+        let id = p.id(id).borrow().id;
+        p.browser
+            .borrow()
+            .canvases
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| panic!("canvas #{id} has no context"))
+    }
+
+    fn the_2d_context_records_its_draws() {
         let p = Page::new("<canvas id=\"c\" width=\"220\" height=\"90\"></canvas><p>x</p>");
         p.eval(
             "var ctx = document.getElementById('c').getContext('2d');
             ctx.fillStyle = '#e5484d';
             ctx.fillRect(10, 20, 30, 40);
-            ctx.strokeStyle = '#14417d';
+            ctx.strokeStyle = 'rgb(20, 65, 125)';
             ctx.lineWidth = 4;
             ctx.strokeRect(1, 2, 3, 4);
             ctx.beginPath();
@@ -7478,74 +7326,49 @@ mod tests {
             "true",
         );
         p.expect("ctx.canvas === document.getElementById('c')", "true");
-        // state reads back from the recorded ops
-        p.expect("ctx.fillStyle", "rgb(229, 72, 77)");
-        p.expect("ctx.strokeStyle", "rgb(20, 65, 125)");
+        // a colour reads back in the form the browser writes it in
+        p.expect("ctx.fillStyle", "#e5484d");
+        p.expect("ctx.strokeStyle", "#14417d");
         p.expect("ctx.lineWidth", "4");
-        // the browser holds the ops, in the order they were called
-        let id = p.id("c").borrow().id;
-        let commands = p
-            .browser
-            .borrow()
-            .canvases
-            .get(&id)
-            .expect("the drawn canvas has commands")
-            .clone();
-        let ops = commands.borrow().ops.clone();
-        let name = |op: &uf_layout::CanvasOp| match op {
-            uf_layout::CanvasOp::FillColor(_) => "FillColor",
-            uf_layout::CanvasOp::StrokeColor(_) => "StrokeColor",
-            uf_layout::CanvasOp::LineWidth(_) => "LineWidth",
-            uf_layout::CanvasOp::ClearRect { .. } => "ClearRect",
-            uf_layout::CanvasOp::FillRect { .. } => "FillRect",
-            uf_layout::CanvasOp::StrokeRect { .. } => "StrokeRect",
-            uf_layout::CanvasOp::BeginPath => "BeginPath",
-            uf_layout::CanvasOp::ClosePath => "ClosePath",
-            uf_layout::CanvasOp::MoveTo { .. } => "MoveTo",
-            uf_layout::CanvasOp::LineTo { .. } => "LineTo",
-            uf_layout::CanvasOp::Arc { .. } => "Arc",
-            uf_layout::CanvasOp::Fill => "Fill",
-            uf_layout::CanvasOp::Stroke => "Stroke",
+        // only the draws are in the list, each with the state it was made under
+        let ops = commands_of(&p, "c").borrow().ops.clone();
+        assert_eq!(ops.len(), 3, "fillRect, strokeRect and fill");
+        let CanvasOp::Fill {
+            path,
+            even_odd,
+            state,
+        } = &ops[0]
+        else {
+            panic!("fillRect is a fill");
         };
-        let got: Vec<&str> = ops.iter().map(name).collect();
+        assert!(!even_odd);
+        assert_eq!(path.bounds(), Some(((10.0, 20.0), (40.0, 60.0))));
+        assert_eq!(state.fill, PaintStyle::Color(Color::rgb(0xe5, 0x48, 0x4d)));
+        assert_eq!(state.line_width, 1.0, "it came before the width was set");
+        let CanvasOp::Stroke { path, state } = &ops[1] else {
+            panic!("strokeRect is a stroke");
+        };
+        assert_eq!(path.bounds(), Some(((1.0, 2.0), (4.0, 6.0))));
         assert_eq!(
-            got,
-            [
-                "FillColor",
-                "FillRect",
-                "StrokeColor",
-                "LineWidth",
-                "StrokeRect",
-                "BeginPath",
-                "MoveTo",
-                "LineTo",
-                "Arc",
-                "Fill"
-            ],
-            "the ops land in call order"
+            state.stroke,
+            PaintStyle::Color(Color::rgb(0x14, 0x41, 0x7d))
         );
-        // and they carry their arguments
+        assert_eq!(state.line_width, 4.0);
+        let CanvasOp::Fill { path, state, .. } = &ops[2] else {
+            panic!("fill() is a fill");
+        };
+        assert_eq!(path.subpaths.len(), 1, "the arc joins the line it followed");
+        let points = &path.subpaths[0].points;
+        assert_eq!(points[0], (5.0, 5.0));
+        assert_eq!(points[1], (50.0, 5.0));
+        assert!(points.len() > 50, "the arc is a run of pieces");
+        let last = *points.last().expect("pieces");
         assert!(
-            matches!(&ops[0], uf_layout::CanvasOp::FillColor(c)
-                if *c == uf_css::Color::rgb(0xe5, 0x48, 0x4d)),
-            "ops[0] is the fill colour"
+            (f64::from(last.0) - 70.0).abs() < 0.01 && (f64::from(last.1) - 30.0).abs() < 0.01,
+            "the full circle ends where it began: {last:?}"
         );
-        assert!(
-            matches!(&ops[1], uf_layout::CanvasOp::FillRect { x, y, w, h }
-                if near(f64::from(*x), 10.0)
-                    && near(f64::from(*y), 20.0)
-                    && near(f64::from(*w), 30.0)
-                    && near(f64::from(*h), 40.0)),
-            "ops[1] is the fill rect"
-        );
-        assert!(
-            matches!(&ops[8], uf_layout::CanvasOp::Arc { x, y, r, anticlockwise, .. }
-                if near(f64::from(*x), 50.0)
-                    && near(f64::from(*y), 30.0)
-                    && near(f64::from(*r), 20.0)
-                    && !*anticlockwise),
-            "ops[8] is the arc"
-        );
+        assert_eq!(state.fill, PaintStyle::Color(Color::rgb(0xe5, 0x48, 0x4d)));
+
         // a canvas drawn after the first layout: its box picks the commands
         // up on the relayout the fresh context asks for
         p.eval(
@@ -7572,5 +7395,290 @@ mod tests {
             box_.rect.w,
             box_.rect.h
         );
+    }
+
+    fn the_context_state_saves_and_restores() {
+        let p = Page::new("<canvas id=\"c\" width=\"220\" height=\"90\"></canvas>");
+        p.eval(
+            "var ctx = document.getElementById('c').getContext('2d');
+            ctx.lineWidth = 3; ctx.lineCap = 'round'; ctx.lineJoin = 'bevel'; ctx.miterLimit = 5;
+            ctx.setLineDash([1, 2, 3]); ctx.lineDashOffset = 1.5;
+            ctx.font = 'italic bold 12px Arial'; ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+            ctx.globalAlpha = 0.25; ctx.translate(5, 6);
+            ctx.save();
+            ctx.lineWidth = 9; ctx.globalAlpha = 1; ctx.setLineDash([]); ctx.resetTransform();
+            ctx.font = '20px serif'; ctx.textAlign = 'left'; ctx.lineCap = 'square'; ctx.lineDashOffset = -2;",
+        );
+        // under the save: everything changed
+        p.expect(
+            "[ctx.lineWidth, ctx.globalAlpha, ctx.getLineDash().length, ctx.font, ctx.textAlign, ctx.lineCap, ctx.lineDashOffset, ctx.getTransform().isIdentity].join('|')",
+            "9|1|0|20px serif|left|square|-2|true",
+        );
+        p.eval("ctx.restore();");
+        // and back again
+        p.expect(
+            "[ctx.lineWidth, ctx.globalAlpha, ctx.getLineDash().join(','), ctx.font, ctx.textAlign, ctx.textBaseline, ctx.lineCap, ctx.lineJoin, ctx.miterLimit, ctx.lineDashOffset, ctx.getTransform().e, ctx.getTransform().f].join('|')",
+            "3|0.25|1,2,3,1,2,3|italic bold 12px Arial|center|top|round|bevel|5|1.5|5|6",
+        );
+        // a value the spec has the context ignore changes nothing
+        p.eval(
+            "ctx.lineWidth = 0; ctx.lineWidth = -1; ctx.lineWidth = NaN;
+            ctx.globalAlpha = 2; ctx.globalAlpha = -0.5;
+            ctx.miterLimit = 0; ctx.setLineDash([1, -2]); ctx.setLineDash([NaN]); ctx.lineDashOffset = Infinity;
+            ctx.font = 'nonsense'; ctx.font = '12px'; ctx.lineCap = 'ROUND'; ctx.lineJoin = 'sharp';
+            ctx.textAlign = 'middle'; ctx.textBaseline = 'centre'; ctx.fillStyle = 'notacolor'; ctx.strokeStyle = '';
+            ctx.setTransform(NaN, 0, 0, 1, 0, 0); ctx.translate(Infinity, 1);",
+        );
+        p.expect(
+            "[ctx.lineWidth, ctx.globalAlpha, ctx.miterLimit, ctx.getLineDash().join(','), ctx.lineDashOffset, ctx.font, ctx.lineCap, ctx.lineJoin, ctx.textAlign, ctx.textBaseline, ctx.fillStyle, ctx.strokeStyle, ctx.getTransform().e].join('|')",
+            "3|0.25|5|1,2,3,1,2,3|1.5|italic bold 12px Arial|round|bevel|center|top|#000000|#000000|5",
+        );
+        // the path is not part of the state, and nothing drew yet
+        p.eval("ctx.rect(0, 0, 5, 5); ctx.save(); ctx.beginPath(); ctx.restore();");
+        assert!(
+            commands_of(&p, "c").borrow().path().is_empty(),
+            "beginPath is not undone by a restore: the path is not part of the state"
+        );
+        assert!(commands_of(&p, "c").borrow().is_empty());
+        // with nothing saved, a restore does nothing
+        p.eval("ctx.restore();");
+        p.expect("ctx.lineWidth", "3");
+        // a colour with alpha reads back as rgba(), at the eighth of a
+        // percent a colour's alpha is kept to
+        p.eval("ctx.fillStyle = 'rgba(10, 20, 30, 0.5)';");
+        p.expect("ctx.fillStyle", "rgba(10, 20, 30, 0.5019607843137255)");
+    }
+
+    fn the_context_transforms_and_builds_paths() {
+        let p = Page::new("<canvas id=\"c\" width=\"600\" height=\"600\"></canvas>");
+        p.eval(
+            "var ctx = document.getElementById('c').getContext('2d'); var err = '';
+            ctx.translate(10, 20); ctx.scale(2, 3);
+            var t = [ctx.getTransform().a, ctx.getTransform().b, ctx.getTransform().c, ctx.getTransform().d, ctx.getTransform().e, ctx.getTransform().f, ctx.getTransform().is2D].join(',');
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            var identity = ctx.getTransform().isIdentity;
+            ctx.transform(2, 0, 0, 2, 5, 5);
+            ctx.rotate(0); ctx.scale(1, 1); ctx.translate(0, 0);
+            var after = ctx.getTransform().a + ',' + ctx.getTransform().e;
+            ctx.setTransform({a: 1, b: 0, c: 0, d: 1, e: 7, f: 8});
+            var fromObject = ctx.getTransform().e + ',' + ctx.getTransform().f;
+            try { ctx.arc(0, 0, -1, 0, 1, false); } catch (e) { err += 'arc:' + ('' + e).indexOf('IndexSizeError') + ' '; }
+            try { ctx.ellipse(0, 0, -2, 1, 0, 0, 1, false); } catch (e) { err += 'ellipse:' + ('' + e).indexOf('IndexSizeError') + ' '; }
+            try { ctx.arcTo(0, 0, 1, 1, -1); } catch (e) { err += 'arcTo:' + ('' + e).indexOf('IndexSizeError') + ' '; }
+            try { ctx.arc(0, 0, 1, NaN, 1, false); err += 'no-throw '; } catch (e) { err += 'threw '; }
+            try { ctx.setLineDash(5); } catch (e) { err += 'dash:' + ('' + e).indexOf('TypeError') + ' '; }
+            try { document.getElementById('c').getContext('webgl'); } catch (e) { err += 'kind:' + ('' + e).indexOf('TypeError'); }",
+        );
+        p.expect("t", "2,0,0,3,10,20,true");
+        p.expect("identity", "true");
+        p.expect("after", "2,5");
+        p.expect("fromObject", "7,8");
+        p.expect("err", "arc:0 ellipse:0 arcTo:0 no-throw dash:0 kind:0");
+        p.eval(
+            "ctx.beginPath(); ctx.moveTo(0, 0);
+            ctx.bezierCurveTo(0, 100, 100, 100, 100, 0);
+            ctx.quadraticCurveTo(150, -50, 200, 0);
+            ctx.arcTo(250, 0, 250, 50, 10);
+            ctx.ellipse(300, 50, 10, 5, 0, 0, 6.2832, false);
+            ctx.rect(400, 400, 10, 10);
+            ctx.fill('evenodd');
+            ctx.moveTo(NaN, 1); ctx.lineTo(2, Infinity); ctx.rect(0, 0, NaN, 1);
+            ctx.stroke();",
+        );
+        let ops = commands_of(&p, "c").borrow().ops.clone();
+        assert_eq!(ops.len(), 2, "a fill and a stroke");
+        let CanvasOp::Fill {
+            path,
+            even_odd: true,
+            ..
+        } = &ops[0]
+        else {
+            panic!("the fill, by the even-odd rule");
+        };
+        let subpaths = &path.subpaths;
+        assert_eq!(subpaths.len(), 2, "the curve run, and the rect of its own");
+        let points = &subpaths[0].points;
+        assert_eq!(points[0], (0.0, 0.0));
+        // the cubic bows as far as the middle of its control polygon
+        let deepest = points.iter().map(|q| q.1).fold(f32::MIN, f32::max);
+        assert!(near(f64::from(deepest), 75.0), "deepest {deepest}");
+        // it ends with the ellipse's last piece, on its rim about (300, 50)
+        let last = *points.last().expect("pieces");
+        let close = |x: f64, y: f64| {
+            (f64::from(last.0) - x).abs() < 0.01 && (f64::from(last.1) - y).abs() < 0.01
+        };
+        assert!(close(310.0, 50.0) || close(300.0, 55.0), "last {last:?}");
+        assert!(subpaths[1].closed);
+        assert_eq!(
+            subpaths[1].points,
+            [
+                (400.0, 400.0),
+                (410.0, 400.0),
+                (410.0, 410.0),
+                (400.0, 410.0)
+            ]
+        );
+        // the stroke was asked for after pieces that were not numbers: they
+        // added nothing, so the path is the one that was filled
+        let CanvasOp::Stroke { path, .. } = &ops[1] else {
+            panic!("the stroke");
+        };
+        assert_eq!(path.subpaths.len(), 2);
+        assert_eq!(path.subpaths[0].points.len(), points.len());
+        // a draw with an argument that is not a number draws nothing
+        p.eval("ctx.fillRect(NaN, 0, 10, 10); ctx.strokeRect(0, 0, Infinity, 1); ctx.clearRect();");
+        assert_eq!(commands_of(&p, "c").borrow().ops.len(), 2);
+    }
+
+    fn the_context_measures_text_and_makes_gradients() {
+        let p = Page::new("<canvas id=\"c\" width=\"220\" height=\"90\"></canvas>");
+        p.eval(
+            "var ctx = document.getElementById('c').getContext('2d'); var err = '';
+            var w10 = ctx.measureText('Hello World').width;
+            var small = ctx.measureText('Hi').width;
+            ctx.font = 'bold 20px Arial';
+            var w20 = ctx.measureText('Hello World').width;
+            ctx.textAlign = 'right';
+            var r = ctx.measureText('Hello World');
+            var box = r.actualBoundingBoxLeft > r.actualBoundingBoxRight && r.actualBoundingBoxLeft > w20 / 2;
+            var ascent = r.fontBoundingBoxAscent >= r.actualBoundingBoxAscent && r.alphabeticBaseline === 0;
+            ctx.textAlign = 'start'; ctx.font = '10px sans-serif';
+            var g = ctx.createLinearGradient(0, 0, 100, 0);
+            g.addColorStop(1, 'rgba(0, 0, 255, 0.5)'); g.addColorStop(0, 'red');
+            try { g.addColorStop(1.5, 'red'); } catch (e) { err += 'offset:' + ('' + e).indexOf('IndexSizeError') + ' '; }
+            try { g.addColorStop(0.5, 'notacolor'); } catch (e) { err += 'colour:' + ('' + e).indexOf('SyntaxError') + ' '; }
+            ctx.fillStyle = g;
+            ctx.fillRect(0, 0, 10, 10);
+            var isGradient = ctx.fillStyle;
+            g.addColorStop(0.5, 'lime');
+            var other = ctx.createRadialGradient(0, 0, 0, 10, 10, 5);
+            ctx.strokeStyle = other;
+            ctx.fillText('Hi', 5, 6); ctx.strokeText('Ho', 1, 2, 50);
+            ctx.fillText(NaN, 0, 0); ctx.strokeText('x', 1, NaN); ctx.fillText('y', 1, 2, NaN);
+            try { ctx.createRadialGradient(0, 0, -1, 0, 0, 5); } catch (e) { err += 'radial:' + ('' + e).indexOf('IndexSizeError') + ' '; }
+            try { ctx.createLinearGradient(NaN, 0, 1, 1); } catch (e) { err += 'linear:' + ('' + e).indexOf('TypeError'); }
+            ctx.fillStyle = {a: 1}; ctx.fillStyle = 5;",
+        );
+        // the wider the font and the longer the text, the wider the measure
+        p.expect("w10 > small && w20 > w10", "true");
+        // right-aligned, the glyphs' box is measured back from the right edge
+        p.expect("box", "true");
+        p.expect("ascent", "true");
+        p.expect("isGradient", "[object CanvasGradient]");
+        p.expect("err", "offset:0 colour:0 radial:0 linear:0");
+
+        let commands = commands_of(&p, "c");
+        let ops = commands.borrow().ops.clone();
+        // a fill and three lines of text: the text argument is a string, so
+        // `NaN` draws as "NaN" — but a coordinate or a width that is not a
+        // number draws nothing
+        assert_eq!(ops.len(), 4, "{ops:#?}");
+        let CanvasOp::FillText { text, .. } = &ops[3] else {
+            panic!("the last draw is a fillText");
+        };
+        assert_eq!(&**text, "NaN");
+        let CanvasOp::Fill { state, .. } = &ops[0] else {
+            panic!("the fill");
+        };
+        let PaintStyle::Gradient(gradient) = &state.fill else {
+            panic!("filled with the gradient");
+        };
+        let gradient = gradient.borrow();
+        assert_eq!(
+            gradient.kind,
+            GradientKind::Linear {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 100.0,
+                y1: 0.0
+            }
+        );
+        assert_eq!(gradient.space, Matrix::IDENTITY);
+        // the stops by offset, whichever way round they came; the one added
+        // after the draw is in the same gradient the draw holds
+        assert_eq!(
+            gradient.stops.iter().map(|s| s.0).collect::<Vec<_>>(),
+            [0.0, 0.5, 1.0]
+        );
+        assert_eq!(gradient.stops[1].1, Color::rgb(0, 255, 0));
+        assert_eq!(gradient.stops[2].1, Color::rgba(0, 0, 255, 128));
+        drop(gradient);
+        let CanvasOp::FillText {
+            x,
+            y,
+            text,
+            max_width,
+            state,
+        } = &ops[1]
+        else {
+            panic!("fillText");
+        };
+        assert_eq!((*x, *y), (5.0, 6.0));
+        assert_eq!(&**text, "Hi");
+        assert!(max_width.is_none());
+        assert_eq!(state.font.css, "10px sans-serif");
+        assert_eq!(state.text_align, CanvasTextAlign::Start);
+        let CanvasOp::StrokeText {
+            text,
+            max_width,
+            state,
+            ..
+        } = &ops[2]
+        else {
+            panic!("strokeText");
+        };
+        assert_eq!(&**text, "Ho");
+        assert_eq!(*max_width, Some(50.0));
+        // stroked with the other gradient, a radial one
+        let PaintStyle::Gradient(radial) = &state.stroke else {
+            panic!("stroked with the gradient");
+        };
+        assert!(matches!(
+            radial.borrow().kind,
+            GradientKind::Radial {
+                x1: 10.0,
+                y1: 10.0,
+                r1: 5.0,
+                ..
+            }
+        ));
+        // a style handed something it cannot read keeps the one it had
+        let commands = commands.borrow();
+        let state = commands.state();
+        assert!(matches!(state.fill, PaintStyle::Gradient(_)));
+        assert!(matches!(state.stroke, PaintStyle::Gradient(_)));
+    }
+
+    fn a_resized_canvas_starts_over() {
+        let p = Page::new("<canvas id=\"c\" width=\"220\" height=\"90\"></canvas>");
+        p.eval(
+            "var c = document.getElementById('c'); var ctx = c.getContext('2d');
+            ctx.fillStyle = 'red'; ctx.fillRect(0, 0, 10, 10); ctx.translate(5, 5); ctx.lineWidth = 7;
+            c.width = 300;
+            var after = [c.getContext('2d') === ctx, ctx.lineWidth, ctx.fillStyle, ctx.getTransform().isIdentity, c.width].join('|');",
+        );
+        // the context is the same object, back in the state it began with
+        p.expect("after", "true|1|#000000|true|300");
+        assert!(
+            commands_of(&p, "c").borrow().is_empty(),
+            "the drawing was cleared with the bitmap"
+        );
+        // set to the size it already had, a canvas starts over all the same
+        p.eval("ctx.fillRect(1, 1, 2, 2); c.height = 90;");
+        assert!(commands_of(&p, "c").borrow().is_empty());
+        // another attribute leaves the drawing alone
+        p.eval("ctx.fillRect(1, 1, 2, 2); c.title = 'chart'; c.id = 'k';");
+        assert_eq!(commands_of(&p, "k").borrow().ops.len(), 1);
+        // and leaving the page forgets its contexts: the next one's are not
+        // mistaken for them
+        let Value::DomNode(before) = p.eval("c.getContext('2d')") else {
+            panic!("a context");
+        };
+        p.js.borrow().reset_for_navigation();
+        assert!(p.js.borrow().canvas.is_empty());
+        let Value::DomNode(after) = p.eval("c.getContext('2d')") else {
+            panic!("a context");
+        };
+        assert!(!Rc::ptr_eq(&after, &before));
     }
 }

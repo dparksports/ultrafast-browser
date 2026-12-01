@@ -4,6 +4,7 @@ canvas{display:block;margin-bottom:10px;border:1px solid #ddd}
 </style></head><body>
 <canvas id="a" width="220" height="90"></canvas>
 <canvas id="b" width="220" height="90"></canvas>
+<canvas id="c" width="360" height="150"></canvas>
 <script>
 var a = document.getElementById('a').getContext('2d');
 a.fillStyle = '#2a6fdb';
@@ -28,5 +29,72 @@ b.strokeRect(15, 15, 190, 60);
 b.beginPath();
 b.arc(110, 45, 35, 0, 6.2832, false);
 b.stroke();
+
+// a line chart, drawn by hand: a dashed grid, a gradient area under a
+// smooth line, axes with labels, a title with a halo, a legend, a turned label
+var c = document.getElementById('c').getContext('2d');
+var W = 360, H = 150, left = 34, top = 12, right = W - 12, bottom = H - 24;
+var plotW = right - left, plotH = bottom - top;
+var x = function (i) { return left + plotW * i / 6; };
+var y = function (v) { return top + plotH * (1 - v); };
+var data = [0.25, 0.45, 0.35, 0.7, 0.55, 0.85, 0.6];
+
+c.strokeStyle = '#d0d4d8'; c.lineWidth = 1; c.setLineDash([3, 3]);
+for (var i = 0; i <= 4; i++) {
+  var gy = Math.round(top + plotH * i / 4) + 0.5;
+  c.beginPath(); c.moveTo(left, gy); c.lineTo(right, gy); c.stroke();
+}
+c.setLineDash([]);
+
+var fill = c.createLinearGradient(0, top, 0, bottom);
+fill.addColorStop(0, 'rgba(42, 111, 219, 0.55)');
+fill.addColorStop(1, 'rgba(42, 111, 219, 0.05)');
+c.save();
+c.beginPath(); c.rect(left, top, plotW, plotH); c.clip();
+c.beginPath(); c.moveTo(x(0), bottom);
+for (var i = 0; i < 7; i++) c.lineTo(x(i), y(data[i]));
+c.lineTo(x(6), bottom); c.closePath();
+c.fillStyle = fill; c.fill();
+
+c.beginPath(); c.moveTo(x(0), y(data[0]));
+for (var i = 1; i < 7; i++) {
+  var mid = (x(i - 1) + x(i)) / 2;
+  c.bezierCurveTo(mid, y(data[i - 1]), mid, y(data[i]), x(i), y(data[i]));
+}
+c.strokeStyle = '#2a6fdb'; c.lineWidth = 2; c.lineJoin = 'round'; c.stroke();
+
+c.fillStyle = '#ffffff';
+for (var i = 0; i < 7; i++) {
+  c.beginPath(); c.arc(x(i), y(data[i]), 3, 0, 6.2832, false); c.fill();
+}
+c.restore();
+
+c.strokeStyle = '#555b60'; c.lineWidth = 1;
+c.beginPath();
+c.moveTo(left + 0.5, top); c.lineTo(left + 0.5, bottom + 0.5); c.lineTo(right, bottom + 0.5);
+c.stroke();
+
+c.font = '10px sans-serif'; c.fillStyle = '#33383d';
+c.textAlign = 'center'; c.textBaseline = 'top';
+var days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+for (var i = 0; i < 7; i++) c.fillText(days[i], x(i), bottom + 6);
+c.textAlign = 'right'; c.textBaseline = 'middle';
+for (var i = 0; i <= 4; i++) c.fillText(String(i * 25), left - 6, top + plotH * i / 4);
+
+c.textAlign = 'left'; c.textBaseline = 'alphabetic'; c.font = 'bold 12px sans-serif';
+c.lineWidth = 3; c.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+c.strokeText('Throughput', left + 8, top + 14);
+c.fillStyle = '#14417d'; c.fillText('Throughput', left + 8, top + 14);
+
+c.globalAlpha = 0.5; c.fillStyle = '#30a46c';
+c.fillRect(right - 86, top + 6, 74, 14);
+c.globalAlpha = 1;
+c.fillStyle = '#ffffff'; c.textAlign = 'center'; c.textBaseline = 'middle';
+c.font = '10px sans-serif'; c.fillText('this week', right - 49, top + 13.5);
+
+c.save();
+c.translate(9, (top + bottom) / 2); c.rotate(-Math.PI / 2);
+c.fillStyle = '#33383d'; c.fillText('Mbps', 0, 0);
+c.restore();
 </script>
 </body></html>

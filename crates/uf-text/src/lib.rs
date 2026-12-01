@@ -92,6 +92,11 @@ pub struct ShapedWord {
     /// Baseline distance from line top, per shaping metrics.
     pub baseline_y: f32,
     pub line_height: f32,
+    /// How far the fonts of the line reach above and below their baseline
+    /// (the fonts' own ascent and descent, at the font size): what another
+    /// baseline — the top or the middle of the text — is placed from.
+    pub ascent: f32,
+    pub descent: f32,
 }
 
 struct CacheSlot {
@@ -199,11 +204,28 @@ impl TextSystem {
                 }
             }
         }
+        // the ascent and the descent of the fonts on the line: each glyph's
+        // font, by the size that glyph is laid out at
+        let mut ascent = 0.0f32;
+        let mut descent = 0.0f32;
+        for run in buffer.layout_runs() {
+            for glyph in run.glyphs {
+                let Some(font) = fs.get_font(glyph.font_id) else {
+                    continue;
+                };
+                let face = font.rustybuzz();
+                let em = face.units_per_em() as f32;
+                ascent = ascent.max(glyph.font_size * face.ascender() as f32 / em);
+                descent = descent.max(-glyph.font_size * face.descender() as f32 / em);
+            }
+        }
         Some(ShapedWord {
             patches,
             width,
             baseline_y,
             line_height,
+            ascent,
+            descent,
         })
     }
 
@@ -250,6 +272,9 @@ impl TextSystem {
             width: 0.0,
             baseline_y: spec.size_px,
             line_height: spec.size_px * 1.35,
+            // no font answered: the usual proportions of one
+            ascent: spec.size_px * 0.8,
+            descent: spec.size_px * 0.2,
         });
         let rc = Rc::new(shaped);
         self.slot(spec).words.insert(key, rc.clone());
@@ -378,6 +403,60 @@ mod tests {
 
         // space advance positive
         assert!(ts.space_width(&spec) > 0.0);
+    }
+
+    #[test]
+    fn a_shaped_line_reports_its_fonts_ascent_and_descent() {
+        let mut ts = TextSystem::new();
+        if !has_fonts(&mut ts) {
+            eprintln!("no system fonts; skipping shaping assertions");
+            return;
+        }
+        let spec = FontSpec {
+            size_px: 32.0,
+            weight: 400,
+            italic: false,
+            family: FamilyKind::Sans,
+            web: None,
+        };
+        let w = ts.shape_word("Hello", &spec);
+        // the font's own: most of the em above the baseline, the rest below
+        assert!(
+            w.ascent > 0.5 * spec.size_px && w.ascent < 1.2 * spec.size_px,
+            "ascent {}",
+            w.ascent
+        );
+        assert!(
+            w.descent > 0.05 * spec.size_px && w.descent < 0.5 * spec.size_px,
+            "descent {}",
+            w.descent
+        );
+        // and the line's baseline was placed from them: centred in its height
+        let expected = (w.line_height - (w.ascent + w.descent)) / 2.0 + w.ascent;
+        assert!(
+            (w.baseline_y - expected).abs() < 0.01,
+            "{} vs {expected}",
+            w.baseline_y
+        );
+
+        // a string with spaces in it shapes as one line, and its width
+        // counts them (a canvas text, or any text measured whole)
+        let spaced = ts.shape_word("a b c", &spec);
+        let packed = ts.shape_word("abc", &spec);
+        let space = ts.space_width(&spec);
+        assert!(
+            spaced.width > packed.width,
+            "{} {}",
+            spaced.width,
+            packed.width
+        );
+        assert!(
+            (spaced.width - packed.width - 2.0 * space).abs() < 1.5,
+            "{} {} {}",
+            spaced.width,
+            packed.width,
+            space
+        );
     }
 
     #[test]

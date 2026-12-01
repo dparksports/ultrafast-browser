@@ -12,7 +12,11 @@ mod flex;
 mod grid;
 mod table;
 
-pub use canvas::{arc_points, CanvasCommands, CanvasOp};
+pub use canvas::{
+    arc_points, parse_font, CanvasCommands, CanvasFont, CanvasLineCap, CanvasLineJoin, CanvasOp,
+    CanvasState, CanvasTextAlign, CanvasTextBaseline, ClipRegion, Gradient, GradientKind, Matrix,
+    PaintStyle, Path, Subpath,
+};
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -3229,13 +3233,10 @@ mod tests {
     fn a_canvas_box_carries_its_drawing_commands() {
         let c = element("canvas", &[("width", "220"), ("height", "90")]);
         let id = c.borrow().id;
+        let mut commands = CanvasCommands::new();
+        commands.fill_rect(0.0, 0.0, 220.0, 90.0);
         let mut canvases = HashMap::new();
-        canvases.insert(
-            id,
-            Rc::new(RefCell::new(CanvasCommands {
-                ops: vec![CanvasOp::FillColor(Color::rgb(0x2a, 0x6f, 0xdb))],
-            })),
-        );
+        canvases.insert(id, Rc::new(RefCell::new(commands)));
         let doc = doc_with(&[c]);
         let mut text = make_text();
         let r = layout_with_canvases(

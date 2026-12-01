@@ -111,12 +111,16 @@ committed.
 | M15 | Web fonts: `@font-face` fetched and shaped through (data: URLs included), laid out again when they land | ✅ |
 | M16 | Performance: image decode off the UI thread, paint-benchmark ratchet, block-level `<img>` draws | ✅ |
 | M17 | `<canvas>` 2D: `getContext('2d')` with fills, rects, paths (`moveTo`/`lineTo`/`arc`), strokes and `clearRect` that reveals the page behind, replayed by the renderer at the box's attribute size | ✅ |
+| M18 | Canvas 2D for charts: antialiased fills and strokes (curves, ellipses, `arcTo`; caps, joins, dashes), transforms, `save()`/`restore()`, `clip()`, linear and radial gradients, `globalAlpha`, text (`fillText`, `strokeText`, `measureText`, alignment and baselines); draws are cut off at the canvas's edge, and a canvas made a different size starts over | ✅ |
 
 ## Known limits (by design)
 
-No video/canvas text-and-gradients (no `fillText`, gradients, transforms on
-the context yet)/WebGL/animations/workers/extensions. Single
-process. The JS engine parses the ES2020 grammar, but regex literals,
+No video/WebGL/animations/workers/extensions. Single
+process. Canvas has no `drawImage`, patterns, pixel access
+(`getImageData`/`putImageData`), shadows or compositing modes yet, a rotated
+line of text is resampled (slightly soft), and a dashed line that runs more
+than a million pixels off the canvas restarts its pattern where it is cut.
+The JS engine parses the ES2020 grammar, but regex literals,
 getters/setters, `class` with `extends` or fields, generators, modules and
 tagged templates are not evaluated yet, `async` functions run synchronously
 and there are no Promises, and an object does not turn into a primitive for
