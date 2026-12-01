@@ -19,6 +19,7 @@ pub mod builtins_error;
 pub mod builtins_json;
 pub mod builtins_number;
 pub mod builtins_object;
+pub mod builtins_regexp;
 pub mod builtins_string;
 pub mod builtins_symbol;
 pub mod interp;
@@ -33,6 +34,7 @@ pub mod number;
 pub mod object;
 pub mod parser;
 pub mod props;
+pub mod regexp;
 
 pub use interp::{
     strict_eq, Array, Class, Closure, DomMemberFn, DomSetMemberFn, Function, Interp, NativeFn,
@@ -1222,12 +1224,9 @@ mod harden_tests {
             run("with (o) { x; }"),
             Err("`with` statements are not supported yet".into())
         );
-        // a regex literal is reported when evaluated
+        // a regex literal is a regex now
         assert!(parse("var r = /ab+c/gi;").is_ok());
-        assert_eq!(
-            run("var r = /ab+c/gi;"),
-            Err("regular expressions are not supported yet".into())
-        );
+        assert!(matches!(run("/ab+c/gi;"), Ok(Value::RegExp(_))));
         // for-in parses and runs
         assert_eq!(
             str_of("var o = {a: 1, b: 2}; var s = ''; for (var k in o) { s += k; } s"),
@@ -2339,11 +2338,8 @@ mod es2020_tests {
         assert!(parse("async function f() { return /a/.test('a'); }").is_ok());
         // the `${` of a template opens an expression
         assert!(parse(r"var p = `${/a/.source}`;").is_ok());
-        // a regex evaluates to a precise runtime error, not a parse error
-        assert_eq!(
-            run("var r = /a/;"),
-            Err("regular expressions are not supported yet".into())
-        );
+        // a regex literal evaluates to a regex
+        assert!(matches!(run("/a/;"), Ok(Value::RegExp(_))));
     }
 
     #[test]
@@ -3051,5 +3047,384 @@ mod es2020_tests {
         // an arrow in a field initializer has its own `arguments`
         let ok = "class A { #x; m() { delete this.x; } x = () => arguments; }";
         assert!(parse(ok).is_ok(), "{:?}", parse(ok).err());
+    }
+}
+
+/// The regular-expression engine and the `RegExp` built-in: what each
+/// grammar feature matches, greedy and lazy quantifiers, capture order,
+/// the empty match, `lastIndex`, and where the step budget stops a
+/// pattern that would backtrack catastrophically.
+#[cfg(test)]
+mod regexp_tests {
+    use super::*;
+
+    /// What `/pattern/flags` gives for `exec(subject)`, as the strings of
+    /// the match and its captures (`None` for a capture that took no part;
+    /// an empty capture comes back as an empty string).
+    fn exec_with(pattern: &str, flags: &str, subject: &str) -> Option<Vec<Option<String>>> {
+        let src = format!(
+            "var m = /{pattern}/{flags}.exec('{}'); \
+             m === null ? 'null' : m.map(function (v) {{ return v === undefined ? '\\u0001' : v; }}).join('\\u0000')",
+            js(subject)
+        );
+        match run(&src) {
+            Ok(Value::Str(s)) if s == "null" => None,
+            Ok(Value::Str(s)) => Some(
+                s.split('\u{0}')
+                    .map(|p| {
+                        if p == "\u{1}" {
+                            None
+                        } else {
+                            Some(p.to_string())
+                        }
+                    })
+                    .collect(),
+            ),
+            other => panic!("exec(/{pattern}/{flags}, {subject:?}) gave {other:?}"),
+        }
+    }
+
+    /// The same, without flags.
+    fn exec(pattern: &str, subject: &str) -> Option<Vec<Option<String>>> {
+        exec_with(pattern, "", subject)
+    }
+
+    /// A subject string as a JS string literal: single quotes escaped.
+    fn js(subject: &str) -> String {
+        subject.replace('\'', "\\'")
+    }
+
+    /// Whether the pattern matches the subject at all.
+    fn hits(pattern: &str, subject: &str) -> bool {
+        matches!(
+            run(&format!("/{pattern}/.test('{}')", js(subject))),
+            Ok(Value::Bool(true))
+        )
+    }
+
+    /// The same, with flags.
+    fn hits_with(pattern: &str, flags: &str, subject: &str) -> bool {
+        matches!(
+            run(&format!("/{pattern}/{flags}.test('{}')", js(subject))),
+            Ok(Value::Bool(true))
+        )
+    }
+
+    /// A single group's capture, for brevity in the assertions.
+    fn group1(pattern: &str, subject: &str) -> Option<String> {
+        exec(pattern, subject).and_then(|v| v.get(1).cloned().flatten())
+    }
+
+    /// Whether the source throws a SyntaxError when it runs.
+    fn syntax_error_of(src: &str) -> bool {
+        matches!(
+            run(&format!(
+                "try {{ {src} 'no'; }} catch (e) {{ e instanceof SyntaxError ? 'yes' : 'no'; }}"
+            )),
+            Ok(Value::Str(s)) if s == "yes"
+        )
+    }
+
+    #[test]
+    fn literals_classes_and_anchors() {
+        assert_eq!(exec("abc", "xxabcxx"), Some(vec![Some("abc".into())]));
+        assert_eq!(exec("a.c", "abc"), Some(vec![Some("abc".into())]));
+        // `.` stops at a line terminator without the `s` flag
+        assert_eq!(exec("a.c", "a\\nc"), None);
+        // classes: ranges, negation, shorthands
+        assert_eq!(exec("[b-d]+", "abcd"), Some(vec![Some("bcd".into())]));
+        assert_eq!(exec("[^a-z]+", "abc123"), Some(vec![Some("123".into())]));
+        assert_eq!(exec("\\d+", "a42"), Some(vec![Some("42".into())]));
+        assert_eq!(exec("\\D+", "42ab"), Some(vec![Some("ab".into())]));
+        assert_eq!(exec("\\w+", "  ab_1"), Some(vec![Some("ab_1".into())]));
+        assert_eq!(exec("\\s+", "a  b"), Some(vec![Some("  ".into())]));
+        // anchors
+        assert_eq!(exec("^ab", "abab"), Some(vec![Some("ab".into())]));
+        assert_eq!(exec("ab$", "abab"), Some(vec![Some("ab".into())]));
+        assert_eq!(exec("ab$", "abax"), None);
+        // `\b` and `\B`
+        assert_eq!(
+            exec("\\bcat\\b", "a cat here"),
+            Some(vec![Some("cat".into())])
+        );
+        assert_eq!(exec("\\bcat\\b", "scatter"), None);
+        // `\B`: a non-boundary before and a boundary after
+        assert_eq!(exec("\\Boo\\b", "aboo!"), Some(vec![Some("oo".into())]));
+    }
+
+    #[test]
+    fn quantifiers_greedy_lazy_and_counted() {
+        // greedy takes the longest, lazy the shortest
+        assert_eq!(exec("a+", "aaab"), Some(vec![Some("aaa".into())]));
+        assert_eq!(exec("a+?", "aaab"), Some(vec![Some("a".into())]));
+        assert_eq!(exec("a*a", "aaa"), Some(vec![Some("aaa".into())]));
+        // lazy: the whole match is as short as it can be
+        assert_eq!(exec("a*?a", "aaa"), Some(vec![Some("a".into())]));
+        assert_eq!(exec("<.+>", "<a><b>"), Some(vec![Some("<a><b>".into())]));
+        assert_eq!(exec("<.+?>", "<a><b>"), Some(vec![Some("<a>".into())]));
+        assert_eq!(exec("a?", "baa"), Some(vec![Some("".into())]));
+        // counted: {n}, {n,}, {n,m}
+        assert_eq!(exec("a{3}", "aaaa"), Some(vec![Some("aaa".into())]));
+        assert_eq!(exec("a{2,}", "aaaa"), Some(vec![Some("aaaa".into())]));
+        assert_eq!(exec("a{2,3}", "aaaa"), Some(vec![Some("aaa".into())]));
+        assert_eq!(exec("a{2,3}?", "aaaa"), Some(vec![Some("aa".into())]));
+        assert_eq!(exec("a{4}", "aaa"), None);
+        // `{2,1}` is no valid quantifier, so it is literal characters
+        assert_eq!(exec("a{2,1}", "a{2,1}"), Some(vec![Some("a{2,1}".into())]));
+        // a `{` that opens no quantifier is a literal
+        assert_eq!(exec("a{", "xa{y"), Some(vec![Some("a{".into())]));
+        assert_eq!(exec("a{1x}", "a{1x}"), Some(vec![Some("a{1x}".into())]));
+        // the whole match backs out of a greedy run to let the rest match
+        assert_eq!(exec("a+b", "aaab"), Some(vec![Some("aaab".into())]));
+    }
+
+    #[test]
+    fn alternation_groups_and_captures() {
+        assert_eq!(exec("cat|dog", "hotdog"), Some(vec![Some("dog".into())]));
+        assert_eq!(
+            exec("^(a|b)+$", "abba"),
+            Some(vec![Some("abba".into()), Some("a".into())])
+        );
+        // captures, in order; a group that took no part is undefined
+        assert_eq!(
+            exec("(a)(b)?(c)", "ac"),
+            Some(vec![
+                Some("ac".into()),
+                Some("a".into()),
+                None,
+                Some("c".into())
+            ])
+        );
+        // a group under a quantifier keeps its last iteration
+        assert_eq!(
+            exec("(a|b)+", "ab"),
+            Some(vec![Some("ab".into()), Some("b".into())])
+        );
+        // non-capturing groups do not shift the numbers
+        assert_eq!(
+            exec("(?:x)(y)", "xy"),
+            Some(vec![Some("xy".into()), Some("y".into())])
+        );
+        // named groups and their `groups` object
+        let src = "var m = /(?<year>\\d{4})-(?<month>\\d{2})/.exec('2024-05'); \
+                   m.groups.year + ':' + m.groups.month + ':' + m[1]";
+        assert_eq!(str_of(src), "2024:05:2024");
+        // a named backreference: two of the same character in a row
+        assert!(hits("(?<q>o)\\k<q>", "boom"));
+        assert!(!hits("(?<q>o)\\k<q>", "bom"));
+        assert_eq!(group1("(a)(a)", "aa"), Some("a".into()));
+    }
+
+    #[test]
+    fn backreferences_and_lookahead() {
+        // the greedy run shortens until the backreference fits
+        assert_eq!(
+            exec("(a+)\\1", "xaaaa"),
+            Some(vec![Some("aaaa".into()), Some("aa".into())])
+        );
+        assert_eq!(
+            exec("(ab|cd)\\1", "cdcd"),
+            Some(vec![Some("cdcd".into()), Some("cd".into())])
+        );
+        assert!(hits("(ab)\\1", "abab"));
+        // a match anywhere counts: the tail is unanchored
+        assert!(hits("(ab)\\1", "ababx"));
+        assert!(!hits("^(ab)\\1$", "ababx"));
+        // lookaround: zero width, and a lookahead's captures persist
+        assert_eq!(
+            exec("\\d+(?= dollars)", "100 dollars"),
+            Some(vec![Some("100".into())])
+        );
+        assert_eq!(exec("\\d+(?= dollars)", "100 euros"), None);
+        // a negative lookahead and a literal `x` cannot both hold: no match
+        assert_eq!(exec("(?!x)x", "yx"), None);
+        assert_eq!(
+            exec("(?=(a+))a", "aaa"),
+            Some(vec![Some("a".into()), Some("aaa".into())])
+        );
+        // negative lookahead captures do not persist
+        assert_eq!(exec("(?!(b))a", "a"), Some(vec![Some("a".into()), None]));
+        // lookbehind is refused, with a SyntaxError a script can catch
+        assert!(syntax_error_of("var r = /(?<=a)b/;"));
+        assert!(syntax_error_of("var r = /(?<!a)b/;"));
+    }
+
+    #[test]
+    fn flags_i_m_s_y_u() {
+        // i: a class folds too, and a negated class keeps excluding
+        assert_eq!(
+            exec_with("[a-c]+", "i", "ABC"),
+            Some(vec![Some("ABC".into())])
+        );
+        assert!(!hits_with("[^a]", "i", "A"));
+        assert!(hits_with("[^a]", "i", "b"));
+        // m: ^ and $ per line; without the flag they are whole-string only
+        assert_eq!(exec("^b", "a\\nb"), None);
+        assert_eq!(exec("^b", "a\\nb"), None);
+        assert_eq!(exec_with("^b", "m", "a\\nb"), Some(vec![Some("b".into())]));
+        assert_eq!(exec_with("a$", "m", "a\\nb"), Some(vec![Some("a".into())]));
+        // s: `.` crosses lines, but only with the flag
+        assert_eq!(exec("a.c", "a\\nc"), None);
+        let src = "var m = /a.b/s.exec('a\\nb'); m === null ? 'no' : m[0]";
+        assert_eq!(str_of(src), "a\nb");
+        // y: sticky, driven by lastIndex
+        assert_eq!(
+            str_of("var r = /a/y; r.lastIndex = 1; r.test('xay') + ' ' + r.lastIndex"),
+            "true 2"
+        );
+        assert_eq!(
+            str_of("var r = /a/y; r.lastIndex = 0; r.test('xay') + '' + r.lastIndex"),
+            "false0"
+        );
+        // g: lastIndex walks the whole subject
+        assert_eq!(
+            str_of(
+                "var r = /a/g; var out = ''; \
+                 while (r.exec('ababa')) { out += r.lastIndex; } out"
+            ),
+            "135"
+        );
+        // the flags read back, in their canonical order
+        assert_eq!(str_of("/a/gim.flags"), "gim");
+        assert_eq!(
+            str_of("/a/gi.global + '' + /a/i.ignoreCase + '' + /a/m.multiline"),
+            "truetruetrue"
+        );
+        assert_eq!(
+            str_of("/a/.global + '' + /a/.sticky + '' + /a/.unicode + '' + /a/s.dotAll"),
+            "falsefalsefalsetrue"
+        );
+        assert_eq!(str_of("String(/ab+c/g)"), "/ab+c/g");
+        assert_eq!(str_of("/a/.source"), "a");
+    }
+
+    #[test]
+    fn exec_result_shape() {
+        let src = "var m = /b(c)/.exec('abc'); \
+                   m.length + ':' + m[0] + ':' + m[1] + ':' + m.index + ':' + m.input";
+        assert_eq!(str_of(src), "2:bc:c:1:abc");
+        // an unmatched capture is undefined, not absent
+        assert_eq!(
+            str_of("var m = /(x)?b/.exec('b'); m.length + ':' + m[1]"),
+            "2:undefined"
+        );
+        // `exec` on no match is null, `test` is its shadow
+        assert_eq!(str_of("/z/.exec('abc') === null ? 'y' : 'n'"), "y");
+        assert_eq!(
+            str_of("/b/.test('abc') + '' + /z/.test('abc')"),
+            "truefalse"
+        );
+        // lastIndex only moves for g and y
+        assert_eq!(num("var r = /a/; r.exec('aaa'); r.lastIndex"), 0.0);
+        // `RegExp(pattern, flags)` and a copy of a regex
+        assert_eq!(str_of("new RegExp('a+').test('caaat') + ''"), "true");
+        assert_eq!(str_of("new RegExp('a', 'i').test('A') + ''"), "true");
+        assert_eq!(
+            num("var r = /b/g; r.exec('ab'); var c = new RegExp(r); c.lastIndex"),
+            2.0
+        );
+    }
+
+    #[test]
+    fn string_methods_through_regexp() {
+        // match: one result without g, all matches with
+        assert_eq!(str_of("'a b c'.match(/\\w/)[0]"), "a");
+        assert_eq!(str_of("'a b c'.match(/\\w/g).join('|')"), "a|b|c");
+        assert_eq!(str_of("'abc'.match(/x/) === null ? 'y' : 'n'"), "y");
+        // search
+        assert_eq!(num("'abcabc'.search(/cab/)"), 2.0);
+        assert_eq!(num("'abc'.search(/x/)"), -1.0);
+        // replace: the `$` patterns
+        assert_eq!(str_of("'abc'.replace(/(a)(b)/, '$2$1')"), "bac");
+        assert_eq!(str_of("'aaa'.replace(/a/, '[$&]')"), "[a]aa");
+        assert_eq!(str_of("'abc'.replace(/b/, '$`')"), "aac");
+        assert_eq!(str_of("'abc'.replace(/b/, \"$'\")"), "acc");
+        assert_eq!(str_of("'ab'.replace(/a(b)/, '$1$1')"), "bb");
+        assert_eq!(str_of("'xy'.replace(/x/, '$$')"), "$y");
+        // a named group in the replacement
+        assert_eq!(
+            str_of("'2024-05'.replace(/(?<y>\\d{4})/, '$<y>!')"),
+            "2024!-05"
+        );
+        // replace with a function: match, captures, offset, whole string
+        assert_eq!(
+            str_of("'abc'.replace(/(b)/, function (m, g1, off, s) { return off + ':' + g1; })"),
+            "a1:bc"
+        );
+        // g replaces all, without g only the first
+        assert_eq!(str_of("'aaa'.replace(/a/g, 'b')"), "bbb");
+        assert_eq!(str_of("'aaa'.replace(/a/, 'b')"), "baa");
+        // an empty match replaces between characters, once per position
+        assert_eq!(str_of("'ab'.replace(/x*/g, '-')"), "-a-b-");
+        // split: pieces, captures in between, and the limit
+        assert_eq!(str_of("'a,b,c'.split(/,/).join('|')"), "a|b|c");
+        assert_eq!(str_of("'a1b2c'.split(/\\d/).join('|')"), "a|b|c");
+        assert_eq!(str_of("'a1b2c'.split(/(\\d)/).join('|')"), "a|1|b|2|c");
+        assert_eq!(str_of("'a,b,c'.split(/,/, 2).join('|')"), "a|b");
+        assert_eq!(num("'test'.split(/x*/).length"), 4.0);
+        // matchAll needs g, and walks exec results
+        assert_eq!(
+            str_of(
+                "var out = []; \
+                 for (var m of 'a1b2'.matchAll(/\\d/g)) { out.push(m[0] + '@' + m.index); } \
+                 out.join('|')"
+            ),
+            "1@1|2@3"
+        );
+        assert_eq!(
+            str_of(
+                "try { 'a'.matchAll(/\\d/); 'no'; } \
+                 catch (e) { e instanceof TypeError ? 'yes' : 'no'; }"
+            ),
+            "yes"
+        );
+    }
+
+    // hardening: a pattern that would backtrack catastrophically stops at
+    // the step budget, as a failed match, and the engine is none the worse
+    #[test]
+    fn catastrophic_backtracking_stops_at_the_budget() {
+        let started = std::time::Instant::now();
+        let a28 = "a".repeat(28);
+        let a50k = "a".repeat(50_000);
+        // `(a+)+$` on a subject of `a`s and a final `b`: no match, but a
+        // naive engine tries every decomposition
+        let r1 = format!("var r = /(a+)+$/; r.test('{a28}b') === false ? 1 : 0");
+        assert_eq!(num(&r1), 1.0);
+        // `(a|a)*$`: the same shape, one loop deeper
+        let r2 = format!("var r = /(a|a)*$/; r.test('{a28}b') === false ? 1 : 0");
+        assert_eq!(num(&r2), 1.0);
+        // a plain long subject still matches, in time
+        let r3 = format!("var r = /a+$/; r.test('{a50k}') === true ? 1 : 0");
+        assert_eq!(num(&r3), 1.0);
+        // and the engine carries on
+        assert_eq!(num("'aaa'.match(/a+/)[0].length"), 3.0);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the budget took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn pattern_errors_are_syntax_errors() {
+        // unbalanced groups and classes, an out-of-order range
+        assert!(syntax_error_of("var r = new RegExp('(');"));
+        assert!(syntax_error_of("var r = new RegExp(')');"));
+        assert!(syntax_error_of("var r = new RegExp('[a');"));
+        assert!(syntax_error_of("var r = new RegExp('[z-a]');"));
+        // `{2,1}` is no quantifier per Annex B, so it is literal text here
+        assert!(hits("a{2,1}", "a{2,1}"));
+        assert!(syntax_error_of("var r = /(?<n>a)\\k<n>(?<n>b)/;"));
+        // a quantified anchor is the anchor (Annex B), a dangling one is not
+        assert!(hits("^*", ""));
+        assert!(syntax_error_of("var r = /(*a)/;"));
+        // a huge count is refused as too large, not built
+        assert!(syntax_error_of("var r = /a{1000000000}/;"));
+        // lookbehind says what it is
+        assert!(syntax_error_of("var r = /(?<=x)y/;"));
+        // an unknown or repeated flag is a lex-time error
+        assert!(parse("var r = /a/q;").is_err());
+        assert!(parse("var r = /a/gg;").is_err());
     }
 }
