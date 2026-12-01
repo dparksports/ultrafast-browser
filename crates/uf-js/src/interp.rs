@@ -55,6 +55,9 @@ pub enum Value {
     DomNode(NodeRef),
     /// `.style` accessor over a DOM node's inline style attribute.
     StyleProxy(NodeRef),
+    /// A regular expression: the pattern as written, the flags, its own
+    /// properties, and the compiled program.
+    RegExp(RegExp),
     /// A symbol: `typeof` gives "symbol".
     Symbol(Symbol),
 }
@@ -132,6 +135,18 @@ shared_cell! {
     Class(ClassVal)
 }
 
+shared_cell! {
+    /// A regular expression: shared, with its own properties (`lastIndex`
+    /// among them) and its compiled program.
+    RegExp(RefCell<crate::regexp::RegExpData>)
+}
+
+impl RegExp {
+    pub(crate) fn new(data: crate::regexp::RegExpData) -> Self {
+        Rc::new(RefCell::new(data)).into()
+    }
+}
+
 impl Array {
     pub fn new(items: Vec<Value>) -> Self {
         Rc::new(RefCell::new(Arr::new(items))).into()
@@ -177,6 +192,7 @@ impl Class {
 /// entry then loses one level of contents, whose own drops append again.
 mod teardown {
     use super::{Arr, ClassVal, Env, FuncObj, Obj};
+    use crate::regexp::RegExpData;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -186,6 +202,7 @@ mod teardown {
         Object(Rc<RefCell<Obj>>),
         Function(Rc<RefCell<FuncObj>>),
         Class(Rc<ClassVal>),
+        RegExp(Rc<RefCell<RegExpData>>),
         Env(Rc<Env>),
     }
 
@@ -259,6 +276,9 @@ mod teardown {
                     submit(Job::Env(env));
                 }
             }
+            // a regex's properties are values, whose wrappers hand their
+            // own contents over; the compiled program holds no values
+            Job::RegExp(rc) => drop(Rc::try_unwrap(rc).ok().map(RefCell::into_inner)),
             // `Env::drop` hands over the parent scope the same way
             Job::Env(rc) => drop(Rc::try_unwrap(rc).ok()),
         }
@@ -778,6 +798,10 @@ impl Value {
             Value::DomNode(_) => push_str_limited(out, "[object Node]", max_len),
             Value::StyleProxy(_) => push_str_limited(out, "[object CSSStyleDeclaration]", max_len),
             Value::Class(_) => push_str_limited(out, "[class]", max_len),
+            Value::RegExp(re) => {
+                let data = re.borrow();
+                push_str_limited(out, &format!("/{}/{}", data.source, data.flags), max_len)
+            }
             Value::Symbol(s) => push_str_limited(out, &s.to_symbol_string(), max_len),
         }
     }
@@ -792,6 +816,7 @@ impl Value {
             Value::Null
             | Value::Object(_)
             | Value::Array(_)
+            | Value::RegExp(_)
             | Value::DomNode(_)
             | Value::StyleProxy(_) => "object",
             Value::Function(_) | Value::Native(_) | Value::Class(_) => "function",
@@ -1579,7 +1604,7 @@ impl Interp {
             Expr::Super => Err(self.type_error("'super' keyword unexpected here")),
             Expr::Import(_) | Expr::ImportMeta => Err("ES modules are not supported yet".into()),
             Expr::TaggedTemplate(_) => Err("tagged templates are not supported yet".into()),
-            Expr::Regex(_) => Err("regular expressions are not supported yet".into()),
+            Expr::Regex(r) => crate::builtins_regexp::make_regex(self, &r.pattern, &r.flags),
         }
     }
 
@@ -3341,6 +3366,7 @@ pub fn strict_eq(a: &Value, b: &Value) -> bool {
         (Value::Function(x), Value::Function(y)) => x.ptr_eq(y),
         (Value::Native(x), Value::Native(y)) => Rc::ptr_eq(&x.f, &y.f),
         (Value::Class(x), Value::Class(y)) => x.ptr_eq(y),
+        (Value::RegExp(x), Value::RegExp(y)) => x.ptr_eq(y),
         (Value::Symbol(x), Value::Symbol(y)) => Rc::ptr_eq(x, y),
         _ => false,
     }

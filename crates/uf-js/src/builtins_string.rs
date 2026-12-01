@@ -10,7 +10,10 @@ use std::rc::Rc;
 use crate::interp::{Interp, Obj, Value};
 use crate::intrinsics::{arg, js_fn, js_method, native_fn, new_iterator, sym_method, Intrinsics};
 use crate::number::fmt_num;
-use crate::object::{is_callable, relative_index, Attrs, Internal, IterKind, Key, WK_ITERATOR};
+use crate::object::{
+    is_callable, relative_index, Attrs, Internal, IterKind, Key, WK_ITERATOR, WK_MATCH,
+    WK_MATCH_ALL, WK_REPLACE, WK_SEARCH, WK_SPLIT,
+};
 
 /// Like `js_method!`, for a name computed at run time (one of a family).
 macro_rules! proto_method {
@@ -417,6 +420,20 @@ fn replacement_text(
     Ok(expand_replacement(&template, s, from, to))
 }
 
+/// Whether `pattern` carries the well-known method: a regular expression
+/// does, and the string method is then its business.
+fn via_regexp(
+    it: &mut Interp,
+    pattern: &Value,
+    wk: u8,
+    args: Vec<Value>,
+) -> Result<Option<Value>, String> {
+    let Some(m) = it.sym_method(pattern, wk)? else {
+        return Ok(None);
+    };
+    it.call_value(&m, args, Some(pattern.clone())).map(Some)
+}
+
 /// `String.prototype.replace` and `replaceAll`: the first match of
 /// `search`, or every one, replaced.
 fn replace_matches(
@@ -427,6 +444,16 @@ fn replace_matches(
 ) -> Result<Value, String> {
     let method = if all { "replaceAll" } else { "replace" };
     let s = this_string(it, this, method)?;
+    let replacement = arg(args, 1);
+    // a regular expression replaces on its own terms
+    if let Some(v) = via_regexp(
+        it,
+        &arg(args, 0),
+        WK_REPLACE,
+        vec![Value::Str(s.clone()), replacement],
+    )? {
+        return Ok(v);
+    }
     let search = it.to_string(&arg(args, 0))?;
     let replacement = arg(args, 1);
     let mut out = String::new();
@@ -467,6 +494,10 @@ fn replace_matches(
 /// for one match — the match, with its `index` and `input` — or `null`.
 fn match_string(it: &mut Interp, this: &Value, args: &[Value]) -> Result<Value, String> {
     let s = this_string(it, this, "match")?;
+    // a regular expression matches on its own terms
+    if let Some(v) = via_regexp(it, &arg(args, 0), WK_MATCH, vec![Value::Str(s.clone())])? {
+        return Ok(v);
+    }
     let search = it.to_string(&arg(args, 0))?;
     let Some(at) = s.find(&search) else {
         return Ok(Value::Null);
@@ -736,14 +767,26 @@ fn prototype(intr: &mut Intrinsics) {
     });
     js_method!(intr, &target, "search", 1, |it, this, args| {
         let s = this_string(it, &this, "search")?;
+        if let Some(v) = via_regexp(it, &arg(&args, 0), WK_SEARCH, vec![Value::Str(s.clone())])? {
+            return Ok(v);
+        }
         let search = it.to_string(&arg(&args, 0))?;
         Ok(Value::Num(match s.find(&search) {
             Some(byte) => cp_count(&s, byte) as f64,
             None => -1.0,
         }))
     });
-    js_method!(intr, &target, "matchAll", 1, |it, _this, args| {
-        // only a regular expression can be given here, and there are none yet
+    js_method!(intr, &target, "matchAll", 1, |it, this, args| {
+        let s = this_string(it, &this, "matchAll")?;
+        if let Some(v) = via_regexp(
+            it,
+            &arg(&args, 0),
+            WK_MATCH_ALL,
+            vec![Value::Str(s.clone())],
+        )? {
+            return Ok(v);
+        }
+        // only a regular expression can be given here
         let pattern = arg(&args, 0);
         let what = it.describe(&pattern);
         Err(it.type_error(format!(
@@ -756,6 +799,15 @@ fn prototype(intr: &mut Intrinsics) {
             None | Some(Value::Undefined) => u32::MAX,
             Some(v) => it.to_uint32(v)?,
         };
+        // a regular expression separates on its own terms, captures in
+        if let Some(v) = via_regexp(
+            it,
+            &arg(&args, 0),
+            WK_SPLIT,
+            vec![Value::Str(s.clone()), Value::Num(f64::from(limit))],
+        )? {
+            return Ok(v);
+        }
         let separator = match args.first() {
             None | Some(Value::Undefined) => {
                 return Ok(Value::Array(crate::interp::Array::new(vec![Value::Str(s)])))

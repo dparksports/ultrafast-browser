@@ -55,6 +55,7 @@ pub(crate) struct Intrinsics {
     pub number_proto: Object,
     pub boolean_proto: Object,
     pub symbol_proto: Object,
+    pub regexp_proto: Object,
     pub date_proto: Object,
     pub map_proto: Object,
     pub set_proto: Object,
@@ -176,6 +177,7 @@ impl Intrinsics {
             number_proto: Obj::new_object(object()),
             boolean_proto: Obj::new_object(object()),
             symbol_proto: Obj::new_object(object()),
+            regexp_proto: Obj::new_object(object()),
             date_proto: Obj::new_object(object()),
             map_proto: Obj::new_object(object()),
             set_proto: Obj::new_object(object()),
@@ -207,6 +209,7 @@ impl Intrinsics {
             Value::Object(intr.number_proto.clone()),
             Value::Object(intr.boolean_proto.clone()),
             Value::Object(intr.symbol_proto.clone()),
+            Value::Object(intr.regexp_proto.clone()),
             Value::Object(intr.date_proto.clone()),
             Value::Object(intr.map_proto.clone()),
             Value::Object(intr.set_proto.clone()),
@@ -229,6 +232,7 @@ impl Intrinsics {
         crate::builtins_error::install(&mut intr);
         crate::builtins_number::install(&mut intr);
         crate::builtins_string::install(&mut intr);
+        crate::builtins_regexp::install(&mut intr);
         crate::builtins_collection::install(&mut intr);
         crate::builtins_date::install(&mut intr);
         crate::builtins_json::install(&mut intr);

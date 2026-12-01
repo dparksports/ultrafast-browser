@@ -57,6 +57,11 @@ pub(crate) const WK_HAS_INSTANCE: u8 = 3;
 pub(crate) const WK_TO_STRING_TAG: u8 = 4;
 pub(crate) const WK_TO_PRIMITIVE: u8 = 5;
 pub(crate) const WK_IS_CONCAT_SPREADABLE: u8 = 7;
+pub(crate) const WK_MATCH: u8 = 9;
+pub(crate) const WK_REPLACE: u8 = 10;
+pub(crate) const WK_SEARCH: u8 = 11;
+pub(crate) const WK_SPLIT: u8 = 12;
+pub(crate) const WK_MATCH_ALL: u8 = 13;
 
 /// The descriptions of the well-known symbols, by their `WK_*` number.
 pub(crate) const WELL_KNOWN: [&str; 14] = [
@@ -632,6 +637,7 @@ pub(crate) fn with_named<T>(v: &Value, with: impl FnOnce(&Obj) -> T) -> Option<T
         Value::Object(o) => Some(with(&o.borrow())),
         Value::Array(a) => Some(with(&a.borrow().obj)),
         Value::Function(f) => Some(with(&f.borrow().obj)),
+        Value::RegExp(re) => Some(with(&re.borrow().obj)),
         _ => None,
     }
 }
@@ -642,6 +648,7 @@ pub(crate) fn with_named_mut<T>(v: &Value, with: impl FnOnce(&mut Obj) -> T) -> 
         Value::Object(o) => Some(with(&mut o.borrow_mut())),
         Value::Array(a) => Some(with(&mut a.borrow_mut().obj)),
         Value::Function(f) => Some(with(&mut f.borrow_mut().obj)),
+        Value::RegExp(re) => Some(with(&mut re.borrow_mut().obj)),
         _ => None,
     }
 }

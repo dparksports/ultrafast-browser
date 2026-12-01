@@ -17,9 +17,9 @@ use uf_js::{install_builtins, parse, parse_module, Interp, Stmt};
 
 /// Pass-count floor for the execution run: the suite may only improve.
 /// Measured on the rebuilt engine (property layer, prototypes, Array /
-/// String / Object / Error / Symbol built-ins: 32791 of 102529 variants),
-/// rounded down to a multiple of 100.
-const BASELINE: usize = 32700;
+/// String / Object / Error / Symbol built-ins, and the RegExp engine:
+/// 34684 of 102529 variants), rounded down to a multiple of 100.
+const BASELINE: usize = 34600;
 
 /// Parse-count floor for `TEST262_MODE=parse`: the number of sources that
 /// parse may only improve. Measured at 48839 of 49132, minus 1%, rounded

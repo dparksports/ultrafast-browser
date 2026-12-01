@@ -126,6 +126,7 @@ impl Interp {
                 }
                 Ok(None)
             }
+            Value::RegExp(re) => Ok(find_own(&re.borrow().obj, key)),
             Value::Array(a) => {
                 let a = a.borrow();
                 if let Key::Str(k) = key {
@@ -237,6 +238,7 @@ impl Interp {
             Value::Num(_) => Some(Value::Object(self.intr.number_proto.clone())),
             Value::Bool(_) => Some(Value::Object(self.intr.boolean_proto.clone())),
             Value::Symbol(_) => Some(Value::Object(self.intr.symbol_proto.clone())),
+            Value::RegExp(_) => Some(Value::Object(self.intr.regexp_proto.clone())),
             _ => None,
         }
     }
@@ -385,6 +387,7 @@ impl Interp {
             | Value::Array(_)
             | Value::Function(_)
             | Value::Native(_)
+            | Value::RegExp(_)
             | Value::Class(_) => {}
             // a primitive: silently ignored, as sloppy mode does
             other => {
@@ -697,7 +700,10 @@ impl Interp {
         desc: &Desc,
         throw: bool,
     ) -> Result<bool, String> {
-        if matches!(obj, Value::Object(_) | Value::Array(_) | Value::Function(_)) {
+        if matches!(
+            obj,
+            Value::Object(_) | Value::Array(_) | Value::Function(_) | Value::RegExp(_)
+        ) {
             // an array's elements and `length` are stored apart from its
             // named properties
             if let Value::Array(a) = obj {
