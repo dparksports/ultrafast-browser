@@ -1,0 +1,43 @@
+<!doctype html><html><head><title>built-ins</title><style>
+body{margin:0;padding:16px;font:13px monospace;background:#fafafa;color:#1b1e23}
+h4{font:12px sans-serif;margin:12px 0 4px;color:#555b60}
+div{white-space:pre-wrap}
+</style></head><body>
+<div id="out"></div>
+<script>
+var out = document.getElementById('out');
+function line(text) {
+  var d = document.createElement('div');
+  d.textContent = text;
+  out.appendChild(d);
+}
+
+// arrays really are arrays now: inherited methods, JSON, joins
+var xs = [1, 2, 3, 4].map(function (n) { return n * n; }).filter(function (n) { return n % 2 === 0; });
+line('map+filter: ' + xs.join(', '));
+line('nested join: ' + [1, [2, [3]], 4].join(' | '));
+line('typeof Array: ' + typeof Array + ', typeof Object: ' + typeof Object + ', typeof Symbol: ' + typeof Symbol);
+line('[1,[2]] + "": ' + [1, [2]] + '');
+
+// Object built-ins
+var point = { x: 3, y: 4, kind: 'point' };
+line('Object.keys: ' + Object.keys(point).join(', '));
+Object.freeze(point);
+point.x = 99;
+line('after freeze, x is still: ' + point.x);
+line('isFrozen: ' + Object.isFrozen(point));
+line('assign: ' + JSON.stringify(Object.assign({}, { a: 1 }, { b: 2 })));
+
+// symbols: unique keys, registered lookup, well-known constants
+var s1 = Symbol('id');
+var s2 = Symbol('id');
+line('symbols unique: ' + (s1 !== s2) + ', same registry: ' + (Symbol.for('k') === Symbol.for('k')));
+line('symbol description: ' + s1.description + ', typeof: ' + typeof s1);
+
+// strings: pads, includes, startsWith
+line('padStart: ' + '7'.padStart(3, '0') + ' padEnd: ' + '7'.padEnd(3, '.'));
+line('includes/startsWith: ' + 'ultrafast'.includes('tra') + ' ' + 'ultrafast'.startsWith('ulta'));
+line('fromEntries: ' + JSON.stringify(Object.fromEntries([['a', 1], ['b', 2]])));
+line('in operator (inherited toString): ' + ('toString' in {}));
+</script>
+</body></html>
