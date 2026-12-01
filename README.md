@@ -112,6 +112,7 @@ committed.
 | M16 | Performance: image decode off the UI thread, paint-benchmark ratchet, block-level `<img>` draws | ✅ |
 | M17 | `<canvas>` 2D: `getContext('2d')` with fills, rects, paths (`moveTo`/`lineTo`/`arc`), strokes and `clearRect` that reveals the page behind, replayed by the renderer at the box's attribute size | ✅ |
 | M18 | Canvas 2D for charts: antialiased fills and strokes (curves, ellipses, `arcTo`; caps, joins, dashes), transforms, `save()`/`restore()`, `clip()`, linear and radial gradients, `globalAlpha`, text (`fillText`, `strokeText`, `measureText`, alignment and baselines); draws are cut off at the canvas's edge, and a canvas made a different size starts over | ✅ |
+| M19 | Scripted images: `new Image(width?, height?)`, a source set by script fetched like any other, and the element told with `load` or `error` once the script's turn is over; `complete`, `naturalWidth`, `naturalHeight` | ✅ |
 
 ## Known limits (by design)
 
@@ -120,6 +121,8 @@ process. Canvas has no `drawImage`, patterns, pixel access
 (`getImageData`/`putImageData`), shadows or compositing modes yet, a rotated
 line of text is resampled (slightly soft), and a dashed line that runs more
 than a million pixels off the canvas restarts its pattern where it is cut.
+Event listeners added with `addEventListener` run before an `on*` property
+handler, where the spec interleaves them by registration order.
 The JS engine parses the ES2020 grammar, but regex literals,
 getters/setters, `class` with `extends` or fields, generators, modules and
 tagged templates are not evaluated yet, `async` functions run synchronously

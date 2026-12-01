@@ -1,0 +1,32 @@
+<!doctype html><html><head><title>scripted images</title><style>
+body{margin:0;padding:16px;font:14px sans-serif;background:#fafafa}
+img{display:block;margin:8px 0;border:1px solid #ddd}
+</style></head><body>
+<div id="log" style="font:12px monospace;color:#33383d;margin-bottom:8px"></div>
+<script>
+var log = document.getElementById('log');
+function note(text) {
+  var line = document.createElement('div');
+  line.textContent = text;
+  log.appendChild(line);
+}
+
+// preloaded in script: the element only joins the document once its load
+// event has fired
+var photo = new Image(120, 80);
+photo.onload = function () {
+  note('preloaded: complete=' + photo.complete + ' natural=' + photo.naturalWidth + 'x' + photo.naturalHeight);
+  photo.style.width = '120px';
+  photo.style.height = '80px';
+  document.body.appendChild(photo);
+};
+photo.src = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAHgAAABQCAYAAADSm7GJAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAFVSURBVHhe7dExDcAwFMTQ4Cm5Ag6Ydv8xgVg+ycutbz3v/srbmke5ClhewPIO4Hb3picCz6/uiOwCFkV2AYsiu4BFkV3AosguYFFkF7AosgtYFNkFLIrsAhZFdgGLIruARZFdwKLILmBRZBewKLILWBTZBSyK7AIWRXYBiyK7gEWRXcCiyC5gUWQXsCiyC1gU2QUsiuwCFkV2AYsiu4BFkV3AosguYFFkF7AosgtYFNkFLIrsAhZFdgGLIruARZFdwKLILmBRZBewKLILWBTZBSyK7AIWRXYBiyK7gEWRXcCiyC5gUWQXsCiyC1gU2QUsiuwCFkV2AYsiu4BFkV3AosguYFFkF7AosgtYFNkFLIrsAhZFdgGLIruARZFdwKLILmBRZBewKLILWBTZBSyK7AIWRXYBiyK7gEWRXcCiyC5gUWSHwO3eTc8DuFwFLC9geQHL+wGCpAzPGZhhXgAAAABJRU5ErkJggg==';
+
+// one that cannot be decoded: the error event says so
+var bad = new Image();
+bad.onerror = function () {
+  note('broken: complete=' + bad.complete + ' natural=' + bad.naturalWidth + 'x' + bad.naturalHeight);
+};
+bad.src = 'data:image/png;base64,not_a_png';
+</script>
+</body></html>
