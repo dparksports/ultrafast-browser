@@ -16,6 +16,7 @@
 
 use crate::fmt_num;
 use crate::lexer::{Kw, Tok, Token};
+use std::cell::Cell;
 use std::fmt::Display;
 use std::rc::Rc;
 
@@ -264,6 +265,11 @@ pub struct FuncDef {
     pub is_async: bool,
     pub is_generator: bool,
     pub kind: FnKind,
+    /// The function's code is strict mode code: its body says so, or the
+    /// code around it does.
+    pub strict: bool,
+    /// Whether the code reads `arguments`: 0 until the evaluator looked.
+    pub uses_args: Cell<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2084,6 +2090,8 @@ impl Parser {
             is_async: head.is_async,
             is_generator: head.is_generator,
             kind: head.kind,
+            strict,
+            uses_args: Cell::new(0),
         }))
     }
 

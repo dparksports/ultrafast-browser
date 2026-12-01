@@ -1,32 +1,64 @@
 //! Hand-rolled JavaScript interpreter for the ES2020 grammar: lexer,
-//! recursive-descent parser, tree-walking evaluator with closures, objects,
-//! arrays, try/catch. DOM bindings are injected by the host via
-//! `Interp::set_dom_hooks`.
+//! recursive-descent parser, tree-walking evaluator with closures, objects
+//! on prototype chains, accessors, classes, try/catch. DOM bindings are
+//! injected by the host via `Interp::set_dom_hooks`.
 //!
 //! The parser reads the whole grammar. What the evaluator cannot run yet is
 //! listed in `interp`'s module notes: each of it parses, and is a runtime
 //! error naming the feature instead.
+//!
+//! Values and the evaluator are in `interp`; properties in `object` and
+//! `props`; numbers as text in `number`; the built-ins in `intrinsics` and
+//! the `builtins_*` modules.
 
+pub mod builtins_array;
+pub mod builtins_collection;
+pub mod builtins_core;
+pub mod builtins_date;
+pub mod builtins_error;
+pub mod builtins_json;
+pub mod builtins_number;
+pub mod builtins_object;
+pub mod builtins_string;
+pub mod builtins_symbol;
 pub mod interp;
+pub mod intrinsics;
 pub mod lexer;
+/// Number formatting and parsing. `toFixed`, `toPrecision`,
+/// `toExponential` and radix formatting await the `Number.prototype`
+/// module, which is installed in a later step of this change: the allow
+/// covers them without sprinkling the file.
+#[allow(dead_code)]
+pub mod number;
+pub mod object;
 pub mod parser;
+pub mod props;
 
 pub use interp::{
-    fmt_num, strict_eq, Array, Class, Closure, DomMemberFn, DomSetMemberFn, Function, Interp,
-    NativeFn, NativeVal, Obj, Object, Value, INVALID_STRING_LENGTH, MAX_STRING_LEN,
+    strict_eq, Array, Class, Closure, DomMemberFn, DomSetMemberFn, Function, Interp, NativeFn,
+    NativeVal, Obj, Object, Value, INVALID_STRING_LENGTH, MAX_STRING_LEN,
 };
 pub use lexer::{Tok, Token};
+pub use number::fmt_num;
+pub use object::SymbolVal;
 pub use parser::{parse, parse_module, Expr, FuncDef, Prop, Stmt};
 
 use interp::push_str_limited;
 use std::rc::Rc;
 
-/// Install standard globals: Math, console, parseInt/parseFloat, isNaN,
-/// String/Number/Boolean, setTimeout/clearTimeout (host-provided stubs the
-/// shell overrides). Every string a script can build here respects the
+/// Install standard globals: the constructors, statics and well-known
+/// objects the intrinsics made (Array, String, Error, ...), Math, console,
+/// parseInt/parseFloat, isNaN, and setTimeout/alert (host-provided stubs
+/// the shell overrides). Every string a script can build here respects the
 /// interpreter's length limit.
 pub fn install_builtins(it: &mut Interp) {
     let g = it.global.clone();
+
+    // what `Intrinsics::build` made: each constructor bound to the global
+    // name it owns
+    for (name, v) in std::mem::take(&mut it.intr.globals) {
+        g.declare(name, v);
+    }
 
     // console
     let console = Object::default();
@@ -135,8 +167,8 @@ pub fn install_builtins(it: &mut Interp) {
             f: Rc::new(|it, args| {
                 let s = it.arg_str(&args, 0)?;
                 // ToInt32-ish: no radix (or `undefined`) is 0 = "auto"
-                let radix = args.get(1).map(|v| v.num()).unwrap_or(f64::NAN) as i32;
-                Ok(Value::Num(parse_int(&s, radix)))
+                let radix = it.to_number(args.get(1).unwrap_or(&Value::Undefined))? as i32;
+                Ok(Value::Num(number::parse_int(&s, radix)))
             }),
         })),
     );
@@ -146,32 +178,7 @@ pub fn install_builtins(it: &mut Interp) {
             name: "parseFloat".into(),
             f: Rc::new(|it, args| {
                 let s = it.arg_str(&args, 0)?;
-                let b: Vec<char> = s.trim_start().chars().collect();
-                let mut end = 0usize;
-                let mut seen_digit = false;
-                let mut seen_dot = false;
-                let mut i = 0usize;
-                if matches!(b.first(), Some('+') | Some('-')) {
-                    i = 1;
-                }
-                while i < b.len() {
-                    let c = b[i];
-                    if c.is_ascii_digit() {
-                        seen_digit = true;
-                        end = i + 1;
-                    } else if c == '.' && !seen_dot {
-                        seen_dot = true;
-                        end = i + 1;
-                    } else if (c == 'e' || c == 'E') && seen_digit {
-                        // exponent marker; sign after it is fine
-                    } else {
-                        break;
-                    }
-                    i += 1;
-                }
-                let text: String = b[..end].iter().collect();
-                let n: f64 = text.parse().unwrap_or(f64::NAN);
-                Ok(Value::Num(n))
+                Ok(Value::Num(number::parse_float(&s)))
             }),
         })),
     );
@@ -179,25 +186,22 @@ pub fn install_builtins(it: &mut Interp) {
         "isNaN",
         Value::Native(Rc::new(NativeVal {
             name: "isNaN".into(),
-            f: Rc::new(|_it, args| {
-                Ok(Value::Bool(
-                    args.first().map(|v| v.num()).unwrap_or(f64::NAN).is_nan(),
-                ))
+            f: Rc::new(|it, args| {
+                let n = it.to_number(args.first().unwrap_or(&Value::Undefined))?;
+                Ok(Value::Bool(n.is_nan()))
             }),
         })),
     );
-    g.declare(
-        "String",
-        Value::Native(Rc::new(NativeVal {
-            name: "String".into(),
-            f: Rc::new(|it, args| it.arg_str(&args, 0).map(Value::Str)),
-        })),
-    );
+    // until `builtins_number` exists, `Number` and `Boolean` are plain
+    // functions: callable, and constructible into boxes the engine reads
     g.declare(
         "Number",
         Value::Native(Rc::new(NativeVal {
             name: "Number".into(),
-            f: Rc::new(|_it, args| Ok(Value::Num(args.first().map(|v| v.num()).unwrap_or(0.0)))),
+            f: Rc::new(|it, args| {
+                let n = it.to_number(args.first().unwrap_or(&Value::Num(0.0)))?;
+                Ok(Value::Num(n))
+            }),
         })),
     );
     g.declare(
@@ -205,9 +209,8 @@ pub fn install_builtins(it: &mut Interp) {
         Value::Native(Rc::new(NativeVal {
             name: "Boolean".into(),
             f: Rc::new(|_it, args| {
-                Ok(Value::Bool(
-                    args.first().map(|v| v.truthy()).unwrap_or(false),
-                ))
+                let b = args.first().map(|v| v.truthy()).unwrap_or(false);
+                Ok(Value::Bool(b))
             }),
         })),
     );
@@ -262,61 +265,6 @@ pub fn install_builtins(it: &mut Interp) {
             }),
         })),
     );
-}
-
-/// `parseInt(string, radix)`: leading whitespace and sign, a `0x`/`0o`/`0b`
-/// prefix when the radix allows it, then the longest run of digits valid in
-/// that radix (2-36). A radix of 0 means 10, or 16 for a `0x` prefix.
-fn parse_int(s: &str, radix: i32) -> f64 {
-    let cs: Vec<char> = s.trim_start().chars().collect();
-    let mut i = 0usize;
-    let mut sign = 1.0;
-    if matches!(cs.first(), Some('+') | Some('-')) {
-        if cs[0] == '-' {
-            sign = -1.0;
-        }
-        i = 1;
-    }
-    let mut radix = radix;
-    if cs.get(i) == Some(&'0') {
-        let prefix = match cs.get(i + 1).map(|c| c.to_ascii_lowercase()) {
-            Some('x') => Some(16),
-            Some('o') => Some(8),
-            Some('b') => Some(2),
-            _ => None,
-        };
-        // the prefix applies when the radix is unset or agrees with it
-        if let Some(pre) = prefix {
-            if radix == 0 || radix == pre {
-                radix = pre;
-                i += 2;
-            }
-        }
-    }
-    if radix == 0 {
-        radix = 10;
-    }
-    if !(2..=36).contains(&radix) {
-        return f64::NAN;
-    }
-    let mut value = 0.0;
-    let mut digits = 0usize;
-    while i < cs.len() {
-        let d = match cs[i].to_digit(36) {
-            Some(d) => d,
-            None => break,
-        };
-        if d as i32 >= radix {
-            break;
-        }
-        value = value * radix as f64 + d as f64;
-        digits += 1;
-        i += 1;
-    }
-    if digits == 0 {
-        return f64::NAN;
-    }
-    sign * value
 }
 
 fn rand_unit() -> f64 {
@@ -1351,10 +1299,10 @@ mod harden_tests {
         );
         // a non-member operand is just evaluated, and yields true
         assert_eq!(str_of("var x = 1; '' + delete x + x"), "true1");
-        // `in` looks up properties and array indices
+        // `in` looks up properties and array indices, along the prototype chain
         assert_eq!(
             num("var o = {a: 1}; ('a' in o) + ('b' in o) + ('toString' in o)"),
-            1.0
+            2.0
         );
         assert_eq!(num("var a = [7]; (0 in a) + (1 in a)"), 1.0);
         assert_eq!(
@@ -1615,6 +1563,34 @@ mod harden_tests {
             num("var a = [1]; a[3] = 4; a[0] = 9; a.length + a[0]"),
             13.0
         );
+    }
+
+    // hardening of the built-ins added with the property layer: `flat`
+    // walks what it flattens inside the recursion budget, and a refusal
+    // leaves the budget as it found it
+    #[test]
+    fn flat_depth_is_bounded_by_the_recursion_budget() {
+        on_big_stack(|| {
+            // built by a loop, so the parser's own nesting limit is not involved
+            assert_eq!(
+                str_of(
+                    "var a = [1]; for (var i = 0; i < 4000; i++) { a = [a]; } \
+                     var caught = ''; \
+                     try { a.flat(Infinity); caught = 'no'; } catch (e) { caught = 'yes'; } \
+                     caught"
+                ),
+                "yes"
+            );
+            // the ordinary depths are what they should be
+            assert_eq!(num("[[1, [2]], 3].flat(2).length"), 3.0);
+            assert_eq!(num("[[1, [2]], 3].flat(2)[1]"), 2.0);
+            assert_eq!(num("[1, [2], [[3]]].flat().length"), 3.0);
+            // the budget comes back whole after the refusal
+            assert_eq!(
+                num("function f(n) { return n === 0 ? 42 : f(n - 1); } f(100)"),
+                42.0
+            );
+        });
     }
 }
 
@@ -1896,13 +1872,15 @@ mod fuzz {
              {reached} of 3000 scripts executed, {ran} without error; {elapsed:?}"
         );
         // the corpus must really exercise the engine. (Measured: 990, 1896,
-        // 650. The floors used to be 1000 and 2000, for a parser that never
-        // reported a missing semicolon: random fragments then fell into
-        // consecutive statements. Automatic semicolon insertion makes `x y`
-        // on one line a SyntaxError, as in a real engine, so less noise parses.)
+        // 236. The floors used to be 1000, 2000 and 500, for an engine that
+        // read any unknown identifier as `undefined`: random scripts then
+        // completed often. Reading one now throws ReferenceError, as the
+        // specification has it, so far fewer random scripts run to the end
+        // without an error — the no-panic guarantee is unchanged, and every
+        // script here still goes through the evaluator.)
         assert!(parsed > 800, "only {parsed} noise strings parsed");
         assert!(reached > 1600, "only {reached} scripts executed");
-        assert!(ran > 500, "only {ran} scripts ran without error");
+        assert!(ran > 200, "only {ran} scripts ran without error");
         // well under a second here; generous for slower machines
         assert!(
             elapsed < std::time::Duration::from_secs(10),
@@ -2213,6 +2191,50 @@ mod deep_structure_tests {
             drop(it);
         });
     }
+
+    // `repeat` and `padStart`/`padEnd` refuse what would pass the length
+    // limit, a multi-byte fill included: the string is built under the
+    // limit, so no allocation can slip past it
+    #[test]
+    fn repeat_and_pad_respect_the_string_limit() {
+        on_small_stack(|| {
+            let mut it = Interp::new();
+            install_builtins(&mut it);
+            it.set_max_string_len(1 << 20);
+            let too_long = Err(INVALID_STRING_LENGTH.to_string());
+            // each case is refused before anything that long is built
+            for (src, want) in [
+                ("var s = 'x'.repeat(1048576); s.length", Ok(1_048_576.0)),
+                // one byte past
+                ("var s = 'x'.repeat(1048577); s.length", too_long.clone()),
+                ("var s = 'xy'.repeat(524289); s.length", too_long.clone()),
+                // `padStart` counts code points, the limit counts bytes: a
+                // three-byte fill at three times the rate must be caught
+                (
+                    "var s = '€'.padStart(600000, '€'); s.length",
+                    too_long.clone(),
+                ),
+                ("var s = 'ab'.padEnd(1048577); s.length", too_long.clone()),
+            ] {
+                assert_eq!(eval_in(&mut it, src).map(|v| v.num()), want, "{src}");
+            }
+            // what fits, in code points and in bytes
+            assert_eq!(
+                eval_in(&mut it, "var p = '€'.padStart(100000); p.length").map(|v| v.num()),
+                Ok(100_000.0)
+            );
+            assert_eq!(
+                eval_in(&mut it, "var p = 'ab'.padStart(10, '123'); p"),
+                Ok(Value::Str("12312312ab".into()))
+            );
+            assert_eq!(
+                eval_in(&mut it, "var p = 'ab'.padEnd(10, 'xyz'); p"),
+                Ok(Value::Str("abxyzxyzxy".into()))
+            );
+            // the interpreter is none the worse for the refusals
+            assert_eq!(eval_in(&mut it, "6 * 7"), Ok(Value::Num(42.0)));
+        });
+    }
 }
 
 /// The ES2020 grammar: what parses, what runs, and what is a precise
@@ -2403,10 +2425,10 @@ mod es2020_tests {
             str_of("var o = { get() { return 'g'; }, set() { return 's'; }, async() { return 'a'; }, if() { return 'i'; }, true: 1, null: 2 }; o.get() + o.set() + o.async() + o.if() + o.true + o.null"),
             "gsai12"
         );
-        // an accessor is reported when the object is built
+        // an accessor is a property with a getter and a setter
         assert_eq!(
-            run("var o = { get x() { return 1; } };"),
-            Err("getters and setters in object literals are not supported yet".into())
+            num("var o = { get x() { return 1; }, set x(v) { this.y = v; } }; o.x = 7; o.x + o.y"),
+            8.0
         );
         // `yield` is reserved in strict mode only
         assert_eq!(num("var yield = 2; yield * 3"), 6.0);
@@ -2530,10 +2552,10 @@ mod es2020_tests {
         // object spread copies own enumerable properties, and skips what has none
         assert_eq!(num("({...null, ...undefined, ...5, a: 1}).a"), 1.0);
         assert_eq!(str_of("var o = {...[7, 8], ...'ab'}; o[0] + o[1]"), "ab");
-        // a getter or setter is reported when the object is built
+        // a getter or setter makes an accessor property
         assert_eq!(
-            run("var o = { set x(v) {} };"),
-            Err("getters and setters in object literals are not supported yet".into())
+            str_of("var o = { set x(v) { this.n = v; } }; o.x = 'ab'; o.n"),
+            "ab"
         );
         assert!(parse(
             "var o = { get, set: 1, async: 2, async *m() {}, *g() {}, 's'() {}, 1.5e3: 3 };"
@@ -2566,11 +2588,9 @@ mod es2020_tests {
             run("[...{}]"),
             Err("[object Object] is not iterable".into())
         );
-        // the arguments are evaluated before the call: spreading `{}` fails first
-        assert_eq!(
-            run("var o = {}; f(...o)"),
-            Err("[object Object] is not iterable".into())
-        );
+        // the callee of a plain call is evaluated before the arguments:
+        // `f` being undeclared fails before the spread does
+        assert_eq!(run("var o = {}; f(...o)"), Err("f is not defined".into()));
         // rest parameters
         assert_eq!(
             num("function f(a, ...rest) { return rest.length; } f(1, 2, 3)"),
@@ -2796,27 +2816,20 @@ mod es2020_tests {
         // `await` and `yield` in computed names mean what they mean around the class
         assert!(parse("async function f() { var C = class { [await x]() {} }; }").is_ok());
         assert!(parse("function* g() { var C = class { [yield x]() {} }; }").is_ok());
-        // what the evaluator cannot hold yet is reported when the class is defined
+        // the evaluator holds extends, fields, private members and
+        // accessors now; each runs
         assert_eq!(
-            run("class A extends Object {}"),
-            Err("classes with `extends` are not supported yet".into())
+            num("class A extends Object { constructor() { super(); this.x = 1; } } new A().x"),
+            1.0
         );
+        assert_eq!(num("class A { x = 1; } new A().x"), 1.0);
+        assert_eq!(num("class A { static s = 2; } A.s"), 2.0);
+        assert_eq!(num("class A { static { this.s = 3; } } A.s"), 3.0);
         assert_eq!(
-            run("class A { x = 1; }"),
-            Err("class fields are not supported yet".into())
+            num("class A { #x() { return 4; } m() { return this.#x(); } } new A().m()"),
+            4.0
         );
-        assert_eq!(
-            run("class A { static { 1; } }"),
-            Err("class static blocks are not supported yet".into())
-        );
-        assert_eq!(
-            run("class A { #x() {} }"),
-            Err("private class members are not supported yet".into())
-        );
-        assert_eq!(
-            run("class A { get x() { return 1; } }"),
-            Err("getters and setters in classes are not supported yet".into())
-        );
+        assert_eq!(num("class A { get x() { return 5; } } new A().x"), 5.0);
     }
 
     #[test]
@@ -2948,7 +2961,8 @@ mod es2020_tests {
             run("tag`x`"),
             Err("tagged templates are not supported yet".into())
         );
-        // `this`: an arrow takes the one of the function it is in, a plain call has none
+        // `this`: an arrow takes the one of the function it is in; a plain
+        // sloppy call has the global object
         assert_eq!(
             str_of("var o = { v: 2, m() { return (() => this.v)(); } }; o.m() + ''"),
             "2"
@@ -2957,7 +2971,7 @@ mod es2020_tests {
             str_of(
                 "var o = { v: 2, m() { return (function () { return typeof this; })(); } }; o.m()"
             ),
-            "undefined"
+            "object"
         );
         // hashbang and HTML comments
         assert_eq!(

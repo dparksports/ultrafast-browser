@@ -16,9 +16,10 @@ use std::time::Instant;
 use uf_js::{install_builtins, parse, parse_module, Interp, Stmt};
 
 /// Pass-count floor for the execution run: the suite may only improve.
-/// Measured on the fixed engine (9103 of 102529 variants), rounded down to a
-/// multiple of 500.
-const BASELINE: usize = 9000;
+/// Measured on the rebuilt engine (property layer, prototypes, Array /
+/// String / Object / Error / Symbol built-ins: 32791 of 102529 variants),
+/// rounded down to a multiple of 100.
+const BASELINE: usize = 32700;
 
 /// Parse-count floor for `TEST262_MODE=parse`: the number of sources that
 /// parse may only improve. Measured at 48839 of 49132, minus 1%, rounded
