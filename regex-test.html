@@ -1,0 +1,53 @@
+<!doctype html><html><head><title>regex</title><style>
+body{margin:0;padding:16px;font:13px monospace;background:#fafafa;color:#1b1e23}
+h4{font:12px sans-serif;margin:12px 0 4px;color:#555b60}
+div{white-space:pre-wrap}
+</style></head><body>
+<div id="out"></div>
+<script>
+var out = document.getElementById('out');
+function line(text) {
+  var d = document.createElement('div');
+  d.textContent = text;
+  out.appendChild(d);
+}
+
+// literals, exec, captures, lastIndex with /g
+var re = /(\w+)@(\w+)\.com/g;
+var text = 'write amy@work.com or sam@home.com, not both@neither.com';
+var hit, addresses = [], hosts = [];
+while ((hit = re.exec(text)) !== null) {
+  addresses.push(hit[0]);
+  hosts.push(hit[2]);
+}
+line('addresses: ' + addresses.join(', '));
+line('hosts: ' + hosts.join(', '));
+
+// string integration: match, search, split with captures
+line('match: ' + '2026-12-01 and 2027-01-15'.match(/\d{4}-(\d{2})-(\d{2})/g).join(' '));
+line('search: ' + 'needle in the haystack'.search(/haystack/) + ' of ' + 'needle in the haystack'.length);
+line('split: ' + 'a, b;c'.split(/[,;]\s*/).join(' | '));
+
+// replace with $-patterns and a function
+line('swap: ' + 'first, second'.replace(/(\w+), (\w+)/, '$2, $1'));
+line('upper: ' + 'make me loud'.replace(/\b\w/g, function (m) { return m.toUpperCase(); }));
+
+// quantifiers: greedy vs lazy, backreferences, lookahead, anchors
+line('greedy: ' + '"a" and "b"'.match(/".*"/)[0]);
+line('lazy:   ' + '"a" and "b"'.match(/".*?"/)[0]);
+line('dup words: ' + 'the the thing'.replace(/\b(\w+) \1\b/, '$1'));
+line('lookahead: ' + '32 apples, 5 pears'.match(/\d+(?= apples)/)[0]);
+var st = /o+/y; st.lastIndex = 1;
+line('sticky: ' + (st.exec('fooo')[0]) + ' at ' + (st.lastIndex) + ' then ' + (st.exec('fooo') === null));
+
+// flags: i, m
+line('caseless: ' + 'UltraFast'.match(/ultra/i)[0]);
+line('multiline: ' + 'one\ntwo\nthree'.match(/^two$/m)[0]);
+
+// validation: a bad pattern is a catchable SyntaxError
+var bad = '';
+try { new RegExp('a('); } catch (e) { bad = ('' + e).indexOf('Syntax') >= 0 ? 'SyntaxError' : 'other'; }
+line('bad pattern: ' + bad);
+line('toString: ' + /ab+c/gi.toString());
+</script>
+</body></html>

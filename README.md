@@ -115,6 +115,7 @@ committed.
 | M19 | Scripted images: `new Image(width?, height?)`, a source set by script fetched like any other, and the element told with `load` or `error` once the script's turn is over; `complete`, `naturalWidth`, `naturalHeight` | ✅ |
 | M20 | `drawImage`: an image (an `<img>` the script loaded) painted onto a canvas — at its own size, scaled, or cropped from a source rectangle — under the transform, the clip and the global alpha, bilinearly sampled with its edges fading rather than smearing | ✅ |
 | M21 | JS object model: the built-ins reach the page (`Array`/`Object`/`Function`/`Symbol`/`Error` and their prototypes), arrays inherit `Array.prototype`, `Object.keys/values/entries/assign/create/defineProperty/freeze/…`, Symbol with its registry and well-known constants, spec number layout and completion values; test262 execution 9,402 → 32,791 of 102,529 | ✅ |
+| M22 | Regular expressions: a backtracking engine (classes, greedy/lazy/counted quantifiers with an empty-loop guard, alternation, capturing and named groups, anchors, backreferences, lookahead, `i m s u y` flags) with a step budget that turns catastrophic backtracking into a plain non-match; the `RegExp` built-in (`exec`/`test` with `lastIndex`, `toString`); regex literals; `String.match/matchAll/search/replace/split` through it; test262 execution 32,791 → 34,684 of 102,529 | ✅ |
 
 ## Known limits (by design)
 
@@ -126,10 +127,13 @@ soft), and a dashed line that runs more than a million pixels off the canvas
 restarts its pattern where it is cut.
 Event listeners added with `addEventListener` run before an `on*` property
 handler, where the spec interleaves them by registration order.
-The JS engine parses the ES2020 grammar, but regex literals,
+The JS engine parses the ES2020 grammar, but
 getters/setters, `class` with `extends` or fields, generators, modules and
 tagged templates are not evaluated yet, `async` functions run synchronously
-and there are no Promises. `Number`/`Boolean` are plain functions (no
+and there are no Promises. Regexes have no lookbehind `(?<=)` `(?<!)` or
+`\p{…}` (both refuse with a catchable SyntaxError), and indices are code
+points, not UTF-16 units.
+`Number`/`Boolean` are plain functions (no
 wrapper boxes), `Map`/`Set`/`WeakMap`/`Date`/`JSON.parse`'s reviver and
 `new Function(body)`'s compilation are still placeholders, and `fetch` is
 not wired into the page
