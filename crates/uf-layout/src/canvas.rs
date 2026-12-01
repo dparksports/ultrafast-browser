@@ -17,6 +17,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use crate::Rect;
 use uf_css::Color;
 use uf_text::FontSpec;
 
@@ -1048,6 +1049,85 @@ pub enum CanvasOp {
         max_width: Option<f32>,
         state: Rc<CanvasState>,
     },
+    /// `drawImage()`: an image painted at (`dx`, `dy`) in the context's own
+    /// units, scaled to (`dw`, `dh`) — its whole width and height when no
+    /// source rectangle is named (`source`), that part of it otherwise.
+    /// An image with nothing to show (not loaded, or 0 by 0) never gets here:
+    /// the context draws nothing for it, as the spec has it.
+    DrawImage {
+        bitmap: Rc<CanvasBitmap>,
+        source: Option<Rect>,
+        dx: f32,
+        dy: f32,
+        dw: Option<f32>,
+        dh: Option<f32>,
+        state: Rc<CanvasState>,
+    },
+}
+
+/// A decoded image, as a draw paints it: straight-alpha RGBA.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanvasBitmap {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Rc<Vec<u8>>,
+}
+
+impl CanvasBitmap {
+    /// Whether any of it would show: it has pixels and a size to speak of.
+    pub fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0 || self.rgba.is_empty()
+    }
+
+    /// The straight-alpha colour at the image's own pixel (`x`, `y`),
+    /// blending the four pixels around a fractional point by how close each
+    /// is; transparent outside.
+    pub fn sample(&self, x: f32, y: f32) -> Color {
+        if self.is_empty() || !x.is_finite() || !y.is_finite() {
+            return Color::TRANSPARENT;
+        }
+        let (x0, y0) = (x.floor() as i64, y.floor() as i64);
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        // the buffer may hold fewer pixels than the size claims (it cannot in
+        // the images the decoder makes, but the type allows it): anything past
+        // its end reads as transparent rather than panicking
+        let pixels = self.rgba.len() / 4;
+        let at = |px: i64, py: i64| -> Color {
+            if px < 0 || py < 0 || px >= self.width as i64 || py >= self.height as i64 {
+                return Color::TRANSPARENT;
+            }
+            let n = py as usize * self.width as usize + px as usize;
+            if n >= pixels {
+                return Color::TRANSPARENT;
+            }
+            let i = n * 4;
+            Color::rgba(
+                self.rgba[i],
+                self.rgba[i + 1],
+                self.rgba[i + 2],
+                self.rgba[i + 3],
+            )
+        };
+        let mix = |a: u8, b: u8, t: f32| (f32::from(a) + (f32::from(b) - f32::from(a)) * t) as u8;
+        // the rows around the point, each blended across, then blended down
+        let row = |py: i64| -> Color {
+            let a = at(x0, py);
+            let b = at(x0 + 1, py);
+            Color::rgba(
+                mix(a.r, b.r, fx),
+                mix(a.g, b.g, fx),
+                mix(a.b, b.b, fx),
+                mix(a.a, b.a, fx),
+            )
+        };
+        let (top, bottom) = (row(y0), row(y0 + 1));
+        Color::rgba(
+            mix(top.r, bottom.r, fy),
+            mix(top.g, bottom.g, fy),
+            mix(top.b, bottom.b, fy),
+            mix(top.a, bottom.a, fy),
+        )
+    }
 }
 
 /// What a canvas's 2D context has been told to draw, and the state it is in.
@@ -1423,6 +1503,86 @@ impl CanvasCommands {
     /// `strokeText()`: the same, outlined.
     pub fn stroke_text(&mut self, x: f32, y: f32, text: &str, max_width: Option<f32>) {
         self.text(true, x, y, text, max_width);
+    }
+
+    /// `drawImage(image, dx, dy)`: the whole image, its own size in the
+    /// context's units.
+    pub fn draw_image(
+        &mut self,
+        bitmap: &Rc<CanvasBitmap>,
+        dx: f32,
+        dy: f32,
+    ) -> Result<(), String> {
+        self.draw_image_scaled(bitmap, dx, dy, None, None)
+    }
+
+    /// `drawImage(image, dx, dy, dw, dh)`: the whole image, scaled.
+    pub fn draw_image_scaled(
+        &mut self,
+        bitmap: &Rc<CanvasBitmap>,
+        dx: f32,
+        dy: f32,
+        dw: Option<f32>,
+        dh: Option<f32>,
+    ) -> Result<(), String> {
+        self.draw_image_part(bitmap, None, dx, dy, dw, dh)
+    }
+
+    /// `drawImage(image, sx, sy, sw, sh, dx, dy, dw, dh)`: the part of the
+    /// image in the source rectangle, painted into the destination rectangle.
+    /// A `sw` or `sh` of nothing (or a negative one) is the spec's
+    /// IndexSizeError; an empty image draws nothing, as the spec returns.
+    pub fn draw_image_part(
+        &mut self,
+        bitmap: &Rc<CanvasBitmap>,
+        source: Option<Rect>,
+        dx: f32,
+        dy: f32,
+        dw: Option<f32>,
+        dh: Option<f32>,
+    ) -> Result<(), String> {
+        if bitmap.is_empty() {
+            return Ok(());
+        }
+        let numbers = [dx, dy]
+            .into_iter()
+            .chain(dw)
+            .chain(dh)
+            .chain(source.iter().flat_map(|r| [r.x, r.y, r.w, r.h]));
+        if numbers.clone().any(|n| !n.is_finite()) {
+            return Ok(());
+        }
+        if let Some(rect) = &source {
+            if rect.w < 0.0 || rect.h < 0.0 {
+                let smallest = rect.w.min(rect.h);
+                return Err(format!(
+                    "IndexSizeError: The source rectangle width or height provided ({smallest}) is negative."
+                ));
+            }
+            if rect.w == 0.0 || rect.h == 0.0 {
+                return Err(
+                    "IndexSizeError: The source rectangle cannot have a width or height of 0."
+                        .into(),
+                );
+            }
+        }
+        if dw.is_some_and(|w| w <= 0.0) || dh.is_some_and(|h| h <= 0.0) {
+            // a destination of no size draws nothing (a negative one is read
+            // by the spec as a flip, which is not carried out here: it draws
+            // nothing too)
+            return Ok(());
+        }
+        let state = Rc::clone(&self.state);
+        self.ops.push(CanvasOp::DrawImage {
+            bitmap: Rc::clone(bitmap),
+            source,
+            dx,
+            dy,
+            dw,
+            dh,
+            state,
+        });
+        Ok(())
     }
 
     /// `fill()` of a path that is not the current one (`fillRect`).

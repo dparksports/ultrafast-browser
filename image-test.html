@@ -1,8 +1,10 @@
 <!doctype html><html><head><title>scripted images</title><style>
 body{margin:0;padding:16px;font:14px sans-serif;background:#fafafa}
 img{display:block;margin:8px 0;border:1px solid #ddd}
+canvas{display:block;border:1px solid #ddd}
 </style></head><body>
 <div id="log" style="font:12px monospace;color:#33383d;margin-bottom:8px"></div>
+<canvas id="board" width="360" height="180"></canvas>
 <script>
 var log = document.getElementById('log');
 function note(text) {
@@ -11,16 +13,44 @@ function note(text) {
   log.appendChild(line);
 }
 
-// preloaded in script: the element only joins the document once its load
-// event has fired
-var photo = new Image(120, 80);
+// preloaded in script: drawn onto the canvas (and only then added to the
+// document) once its load event has fired
+var photo = new Image(40, 30);
 photo.onload = function () {
-  note('preloaded: complete=' + photo.complete + ' natural=' + photo.naturalWidth + 'x' + photo.naturalHeight);
-  photo.style.width = '120px';
-  photo.style.height = '80px';
-  document.body.appendChild(photo);
+  note('loaded: complete=' + photo.complete + ' natural=' + photo.naturalWidth + 'x' + photo.naturalHeight);
+
+  var c = document.getElementById('board').getContext('2d');
+  c.fillStyle = '#ffffff'; c.fillRect(0, 0, 360, 180);
+  c.strokeStyle = '#d0d4d8'; c.setLineDash([4, 4]);
+  for (var gy = 0.5; gy < 180; gy += 24) { c.beginPath(); c.moveTo(0, gy); c.lineTo(360, gy); c.stroke(); }
+  c.strokeRect(0.5, 0.5, 359, 179);
+  c.setLineDash([]);
+
+  // at its own size
+  c.drawImage(photo, 12, 14);
+  c.font = '10px sans-serif'; c.fillStyle = '#33383d';
+  c.fillText('40x30', 12, 56);
+  // scaled up
+  c.drawImage(photo, 60, 14, 120, 90);
+  c.fillText('scaled 3x', 60, 112);
+  // a crop of its middle
+  c.drawImage(photo, 10, 7, 20, 15, 200, 14, 120, 90);
+  c.fillText('crop 20x15 of 40x30', 200, 112);
+  // turned a quarter way about its corner
+  c.save();
+  c.translate(350, 10); c.rotate(Math.PI / 2);
+  c.drawImage(photo, 0, 0);
+  c.restore();
+  c.fillText('turned', 330, 130);
+
+  var shown = document.createElement('img');
+  shown.src = photo.src;
+  shown.width = 60; shown.height = 45;
+  shown.style.marginBottom = '0';
+  document.body.appendChild(shown);
+  note('in the document: ' + shown.naturalWidth + 'x' + shown.naturalHeight);
 };
-photo.src = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAHgAAABQCAYAAADSm7GJAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAFVSURBVHhe7dExDcAwFMTQ4Cm5Ag6Ydv8xgVg+ycutbz3v/srbmke5ClhewPIO4Hb3picCz6/uiOwCFkV2AYsiu4BFkV3AosguYFFkF7AosgtYFNkFLIrsAhZFdgGLIruARZFdwKLILmBRZBewKLILWBTZBSyK7AIWRXYBiyK7gEWRXcCiyC5gUWQXsCiyC1gU2QUsiuwCFkV2AYsiu4BFkV3AosguYFFkF7AosgtYFNkFLIrsAhZFdgGLIruARZFdwKLILmBRZBewKLILWBTZBSyK7AIWRXYBiyK7gEWRXcCiyC5gUWQXsCiyC1gU2QUsiuwCFkV2AYsiu4BFkV3AosguYFFkF7AosgtYFNkFLIrsAhZFdgGLIruARZFdwKLILmBRZBewKLILWBTZBSyK7AIWRXYBiyK7gEWRXcCiyC5gUWSHwO3eTc8DuFwFLC9geQHL+wGCpAzPGZhhXgAAAABJRU5ErkJggg==';
+photo.src = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAeCAYAAABe3VzdAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAC/SURBVFhH7dMxDsIwEETR3IWOioMhcSnEpTgHNcjFSs7P2BtsbEViLb0mcZjfsJxvz/eRLXxwNBHYKwJ7RWAvN/D1OA3FPYpAD/coAj3cowjMqcM9mhJoh8/zd9ydFlgKM7ZTipSBl/u1iAM1XlyS76rITSCDFI4oe+IS7jNyFciQGg7R/wUywMMh+nngt5H8YeLQXvxuWKAa86j7Tf9iflOjRpXSvU1gwqDWOGOHz713iQwcRR3eoamBLSKw1wepJPaqiQu2ZwAAAABJRU5ErkJggg==';
 
 // one that cannot be decoded: the error event says so
 var bad = new Image();

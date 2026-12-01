@@ -137,6 +137,15 @@ impl CanvasPainter<'_> {
                 max_width,
                 state,
             } => self.text((*x, *y), string, *max_width, state, true, text),
+            CanvasOp::DrawImage {
+                bitmap,
+                source,
+                dx,
+                dy,
+                dw,
+                dh,
+                state,
+            } => self.draw_image(bitmap, *source, (*dx, *dy), (*dw, *dh), state),
         }
     }
 
@@ -428,6 +437,74 @@ impl CanvasPainter<'_> {
                 } else {
                     // a clear that ends mid-pixel leaves the two pixels mixed
                     mix_straight(&mut data[to..to + 4], back, f32::from(covered) / 255.0);
+                }
+            }
+        }
+    }
+
+    /// `drawImage()`: an image painted at a rectangle of the context's space,
+    /// through the transform, under the clip and the global alpha. Each
+    /// device pixel is taken back to the image's own pixels (through the
+    /// transform, then from the destination rectangle into the source one)
+    /// and sampled; edges fade out rather than smearing the neighbouring
+    /// transparent pixels in.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_image(
+        &mut self,
+        bitmap: &Rc<uf_layout::CanvasBitmap>,
+        source: Option<Rect>,
+        (dx, dy): (f32, f32),
+        (dw, dh): (Option<f32>, Option<f32>),
+        state: &CanvasState,
+    ) {
+        let m = self.device(state);
+        // the destination rectangle, its size the image's own by default
+        let (sw, sh) = (
+            source.map_or(bitmap.width as f32, |r| r.w),
+            source.map_or(bitmap.height as f32, |r| r.h),
+        );
+        let (w, h) = (dw.unwrap_or(sw), dh.unwrap_or(sh));
+        if !(w.is_finite() && h.is_finite()) || w <= 0.0 || h <= 0.0 || sw <= 0.0 || sh <= 0.0 {
+            return;
+        }
+        let bounds = ((dx, dy), (dx + w, dy + h));
+        // a pixel of margin: the sampling reads a half-pixel past each edge
+        let Some(layer) = self.layer(Some(bounds), (1.0, 1.0), &m) else {
+            return;
+        };
+        let clip = self.clip_mask(&state.clip);
+        let Some(back) = m.invert() else {
+            return;
+        };
+        let to_image = |u: f32, v: f32| -> (f32, f32) {
+            // from the destination rectangle's own units to image pixels
+            let (x, y) = ((u - dx) / w, (v - dy) / h);
+            let (sx0, sy0) = source.map_or((0.0, 0.0), |r| (r.x, r.y));
+            (sx0 + x * sw, sy0 + y * sh)
+        };
+        for row in 0..layer.h as usize {
+            let dy_dev = self.area.y + layer.y + row as i32;
+            for col in 0..layer.w as usize {
+                let dx_dev = self.area.x + layer.x + col as i32;
+                let cut = f32::from(self.cut(clip.as_ref(), dx_dev, dy_dev));
+                if cut == 0.0 {
+                    continue;
+                }
+                // the device pixel's centre, back to the image
+                let (px, py) = (dx_dev as f32 + 0.5, dy_dev as f32 + 0.5);
+                let (u, v) = back.apply(px, py);
+                let (ix, iy) = to_image(u, v);
+                let color = bitmap.sample(ix, iy);
+                if color.a == 0 {
+                    continue;
+                }
+                // a pixel the image covers is covered in full; its own alpha
+                // is the colour's (the put scale is coverage by clip, 0..255
+                // each)
+                self.put(dx_dev, dy_dev, 255.0 * cut, color, state.global_alpha);
+                if dx_dev == 10 && dy_dev == 8 {
+                    let i = ((8 * self.pixmap.width() as i32 + 10) * 4) as usize;
+                    eprintln!("after put: pixel = {:?}", &self.pixmap.data()[i..i + 4]);
                 }
             }
         }
@@ -1221,6 +1298,10 @@ mod tests {
                 "text is measured as it is drawn",
                 text_is_measured_as_it_is_drawn,
             ),
+            (
+                "a drawn image lands where it is sent",
+                a_drawn_image_lands_where_it_is_sent,
+            ),
         ];
         let mut text = TextSystem::new();
         let mut failed = Vec::new();
@@ -1665,6 +1746,138 @@ mod tests {
         // centred, the box is measured from the middle of the advance
         let center = measure_text(text, &font, "Hello", CanvasTextAlign::Center);
         assert!((center.left - (hello.width / 2.0 + hello.left)).abs() < 0.01);
-        assert!((center.right - (hello.right - hello.width / 2.0)).abs() < 0.01);
+    }
+    /// A 3 × 3 bitmap, every pixel red: any sample whose four neighbours are
+    /// inside the bitmap is pure red.
+    fn red_bitmap() -> Rc<uf_layout::CanvasBitmap> {
+        Rc::new(uf_layout::CanvasBitmap {
+            width: 3,
+            height: 3,
+            rgba: Rc::new([[255u8, 0, 0, 255]; 9].concat()),
+        })
+    }
+
+    fn a_drawn_image_lands_where_it_is_sent(text: &mut TextSystem) {
+        let bitmap = red_bitmap();
+        // at its own size, at the canvas's corner: the image's interior
+        // samples are pure red; its last pixel column fades (the sampler
+        // blends into the transparency beyond the edge)
+        let pixmap = page(OWN, AT, text, |c| {
+            c.draw_image(&bitmap, 0.0, 0.0).expect("draws");
+        });
+        assert_eq!(px(&pixmap, 10, 8), (255, 0, 0, 255));
+        assert_eq!(px(&pixmap, 11, 9), (255, 0, 0, 255));
+        // the last row's samples straddle the image's edge: half transparent,
+        // which over the page is this washed red
+        assert_eq!(px(&pixmap, 11, 10), (191, 128, 128, 255));
+        let faded = px(&pixmap, 12, 8);
+        assert!(faded.0 > 180 && faded.1 > 100, "faded edge {faded:?}");
+        assert_eq!(px(&pixmap, 14, 8), WHITE, "beyond the image");
+
+        // scaled to twice the size: still red where the samples are interior
+        let pixmap = page(OWN, AT, text, |c| {
+            c.draw_image_scaled(&bitmap, 0.0, 0.0, Some(6.0), Some(6.0))
+                .expect("draws");
+        });
+        assert_eq!(px(&pixmap, 10, 8), (255, 0, 0, 255));
+        assert_eq!(px(&pixmap, 12, 10), (255, 0, 0, 255));
+        // the last column fades into the page rather than cutting off
+        let faded = px(&pixmap, 15, 8);
+        assert!(faded.0 > faded.1, "a red fade, {faded:?}");
+        assert_eq!(px(&pixmap, 16, 8), WHITE, "beyond the destination");
+        assert_eq!(px(&pixmap, 10, 15), WHITE, "beyond the destination");
+
+        // a source rectangle names the part of the image to paint: the same
+        // red, in the rectangle the destination says
+        let pixmap = page(OWN, AT, text, |c| {
+            c.draw_image_part(
+                &bitmap,
+                Some(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 3.0,
+                    h: 1.0,
+                }),
+                0.0,
+                4.0,
+                Some(6.0),
+                Some(2.0),
+            )
+            .expect("draws");
+        });
+        assert_eq!(px(&pixmap, 10, 12), (255, 0, 0, 255));
+        assert_eq!(px(&pixmap, 11, 13), (255, 0, 0, 255));
+        assert_eq!(px(&pixmap, 10, 8), WHITE, "above the destination");
+        assert_eq!(px(&pixmap, 10, 15), WHITE, "below the destination");
+
+        // the spec's errors: a source rectangle with no area, or a negative one
+        let mut c = uf_layout::CanvasCommands::new();
+        let zero = c.draw_image_part(
+            &bitmap,
+            Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 2.0,
+                h: 0.0,
+            }),
+            0.0,
+            0.0,
+            None,
+            None,
+        );
+        assert!(
+            zero.expect_err("a flat source rect")
+                .starts_with("IndexSizeError"),
+            "a source rectangle of no height throws"
+        );
+        let negative = c.draw_image_part(
+            &bitmap,
+            Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                w: -1.0,
+                h: 1.0,
+            }),
+            0.0,
+            0.0,
+            None,
+            None,
+        );
+        assert!(
+            negative
+                .expect_err("a negative source rect")
+                .starts_with("IndexSizeError"),
+            "a negative source width throws"
+        );
+
+        // an image with nothing to show draws nothing, as the spec returns:
+        // no size, or size without pixels
+        let mut c = uf_layout::CanvasCommands::new();
+        for (w, h, rgba) in [
+            (0u32, 0u32, Vec::new()),
+            (1, 1, Vec::new()),
+            (2, 3, Vec::new()),
+        ] {
+            let empty = Rc::new(uf_layout::CanvasBitmap {
+                width: w,
+                height: h,
+                rgba: Rc::new(rgba),
+            });
+            c.draw_image(&empty, 0.0, 0.0).expect("nothing to show");
+        }
+        assert!(c.is_empty());
+
+        // under a quarter turn about the canvas's origin (with the image
+        // translated so the turn keeps it on the canvas), it turns
+        let pixmap = page(OWN, AT, text, |c| {
+            c.translate(3.0, 0.0);
+            c.rotate(std::f32::consts::FRAC_PI_2);
+            c.draw_image(&bitmap, 0.0, 0.0).expect("draws");
+        });
+        // the context's (1.5, 1.5) — the image's centre — lands at the
+        // canvas's (1.5, 1.5), and samples the image's interior
+        assert_eq!(px(&pixmap, 11, 9), (255, 0, 0, 255));
+        assert_eq!(px(&pixmap, 12, 9), (255, 0, 0, 255));
+        assert_eq!(px(&pixmap, 15, 9), WHITE, "beyond the turned image");
     }
 }

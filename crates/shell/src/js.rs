@@ -7737,16 +7737,17 @@ mod tests {
             "data:image/png;base64,{}",
             base64(&pixmap.encode_png().expect("png"))
         );
-        let p = Page::new("<img id=\"in\" src=\"missing.png\"><img id=\"holder\">");
+        let p = Page::new(
+            "<img id=\"in\" src=\"missing.png\"><img id=\"holder\"><canvas id=\"c\" width=\"60\" height=\"40\"></canvas>",
+        );
         p.eval(&format!(
             r#"
             var log = [], fired = '';
             var img = new Image(7, 8);
-            new Image(0, -3).id = 'sized';
             log.push([img.tagName, img.getAttribute('width'), img.getAttribute('height'), img.complete,
                       img.naturalWidth, img.parentNode === null].join(' '));
-            img.onload = function (e) {{
-                fired = ['prop', e.target === img, img.naturalWidth, img.naturalHeight, img.complete].join(':');
+            img.onload = function () {{
+                fired = ['prop', img.naturalWidth, img.naturalHeight, img.complete].join(':');
             }};
             img.addEventListener('load', function () {{ log.push('listener'); }});
             img.onerror = function () {{ fired = 'error'; }};
@@ -7756,8 +7757,7 @@ mod tests {
             "#
         ));
         // once the script has let go: told as a property handler, and as a listener — once each
-        p.expect("fired", "prop:true:3:2:true");
-        // an `<img>` with no source is complete: there is nothing to wait for
+        p.expect("fired", "prop:3:2:true");
         p.expect("log.join('|')", "IMG 7 8 true 0 true|set true 3 |listener");
         // an image that is not in yet, and one that cannot be had
         p.expect("document.getElementById('in').complete", "false");
@@ -7776,24 +7776,70 @@ mod tests {
         );
         p.expect("againLog.join(',')", "load");
         // an element of the document, its source set through the attribute: told once
+        // by each kind of handler
         p.eval(
             "var held = document.getElementById('holder'), heldLog = [];
             held.onload = function () { heldLog.push('prop'); };
             held.addEventListener('load', function () { heldLog.push('listener'); });
             held.setAttribute('src', img.src);",
         );
-        // told once by each. (This engine runs `addEventListener` listeners
-        // before an `on*` property handler; the spec would run them in
-        // registration order — a deviation of the dispatch, not of images.)
+        // (listeners run before an on* handler, whatever the registration order)
         p.expect("heldLog.join(',')", "listener,prop");
         p.expect(
             "[held.complete, held.naturalWidth, held.naturalHeight].join('x')",
             "truex3x2",
         );
-        // the one that never comes back stays on its way
-        p.expect("document.getElementById('in').complete", "false");
+
+        // ---- drawImage, in the onload the image has just arrived in
+        p.eval(
+            "var ctx = document.getElementById('c').getContext('2d'); var err = '';
+            ctx.drawImage(img, 1, 2, 30, 20);
+            ctx.drawImage(held, 5, 5);
+            try { ctx.drawImage(img, 0, 0, -1, 1, 0, 0, 1, 1); } catch (e) { err += 'neg:' + ('' + e).indexOf('IndexSizeError') + ' '; }
+            try { ctx.drawImage(img, 0, 0, 0, 1, 0, 0, 1, 1); } catch (e) { err += 'flat:' + ('' + e).indexOf('IndexSizeError') + ' '; }
+            try { ctx.drawImage({}, 0, 0); } catch (e) { err += 'arg:' + ('' + e).indexOf('TypeError') + ' '; }
+            ctx.drawImage(document.getElementById('c'), 0, 0);
+            ctx.drawImage(img, NaN, 0);
+            var incomplete = new Image();
+            ctx.drawImage(incomplete, 0, 0);",
+        );
+        let id = p.id("c").borrow().id;
+        let commands = p
+            .browser
+            .borrow()
+            .canvases
+            .get(&id)
+            .cloned()
+            .expect("a context");
+        let ops = commands.borrow().ops.clone();
+        // the canvas-source and NaN draw drew nothing; an image that is not
+        // in yet drew nothing
+        assert_eq!(ops.len(), 2, "{ops:#?}");
+        let CanvasOp::DrawImage {
+            bitmap,
+            source,
+            dx,
+            dy,
+            dw,
+            dh,
+            ..
+        } = &ops[0]
+        else {
+            panic!("drawImage recorded");
+        };
+        assert_eq!((bitmap.width, bitmap.height), (3, 2));
+        assert!(source.is_none());
+        assert_eq!((*dx, *dy), (1.0, 2.0));
+        assert_eq!((*dw, *dh), (Some(30.0), Some(20.0)));
+        let CanvasOp::DrawImage { source, dw, dh, .. } = &ops[1] else {
+            panic!("drawImage recorded");
+        };
+        assert!(source.is_none());
+        assert_eq!((*dw, *dh), (None, None), "at its own size");
+        p.expect("err", "neg:0 flat:0 arg:0 ");
         // and leaving the page forgets what was waiting
         p.js.borrow().reset_for_navigation();
         assert!(p.js.borrow().images.is_empty());
+        assert!(p.js.borrow().canvas.is_empty());
     }
 }

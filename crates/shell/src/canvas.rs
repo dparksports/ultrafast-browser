@@ -11,8 +11,8 @@ use uf_css::Color;
 use uf_dom::{Node, NodeId, NodeRef};
 use uf_js::{Array, Object, Value};
 use uf_layout::{
-    parse_font, CanvasCommands, CanvasFont, CanvasLineCap, CanvasLineJoin, CanvasTextAlign,
-    CanvasTextBaseline, Gradient, GradientKind, Matrix, PaintStyle,
+    parse_font, CanvasBitmap, CanvasCommands, CanvasFont, CanvasLineCap, CanvasLineJoin,
+    CanvasTextAlign, CanvasTextBaseline, Gradient, GradientKind, Matrix, PaintStyle,
 };
 
 use crate::js::{native, text, JsRef, JsState, Proxy};
@@ -26,19 +26,30 @@ pub(crate) struct Canvases {
     /// object carries
     gradients: RefCell<HashMap<u32, Rc<RefCell<Gradient>>>>,
     next_gradient: Cell<u32>,
+    /// the images `drawImage` has painted, by store key: one bitmap each,
+    /// however many draws use it
+    bitmaps: RefCell<HashMap<String, Rc<CanvasBitmap>>>,
 }
 
 impl Canvases {
-    /// Forget the previous document's contexts and gradients.
+    /// Forget the previous document's contexts, gradients and bitmaps.
     pub(crate) fn reset(&self) {
         self.context_of.borrow_mut().clear();
         self.gradients.borrow_mut().clear();
+        self.bitmaps.borrow_mut().clear();
+    }
+
+    /// The bitmap an image was turned into for `drawImage`, by its store key.
+    fn bitmap_of(&self, src: &str) -> Option<Rc<CanvasBitmap>> {
+        self.bitmaps.borrow().get(src).cloned()
     }
 
     /// Whether nothing is kept.
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.context_of.borrow().is_empty() && self.gradients.borrow().is_empty()
+        self.context_of.borrow().is_empty()
+            && self.gradients.borrow().is_empty()
+            && self.bitmaps.borrow().is_empty()
     }
 }
 
@@ -384,8 +395,110 @@ pub(crate) fn get(canvas: &NodeRef, key: &str, js: &JsRef) -> Result<Value, Stri
         }
         "createLinearGradient" => gradient(js, &commands, linear_kind),
         "createRadialGradient" => gradient(js, &commands, radial_kind),
+        "drawImage" => {
+            let js = Rc::clone(js);
+            let canvas = canvas.clone();
+            native("drawImage", move |_it, args| {
+                let bitmap = match image_arg(&js, args.first()) {
+                    Err(bad) => return Err(bad),
+                    Ok(None) => return Ok(Value::Undefined),
+                    Ok(Some(bitmap)) => bitmap,
+                };
+                let engine = js.borrow();
+                let Some(commands) = commands_for(&engine, &canvas) else {
+                    return Ok(Value::Undefined);
+                };
+                let mut commands = commands.borrow_mut();
+                match args.len() {
+                    // (image, dx, dy)
+                    0..=3 => commands.draw_image(&bitmap, num(&args, 1), num(&args, 2))?,
+                    // (image, dx, dy, dw, dh)
+                    4..=5 => commands.draw_image_scaled(
+                        &bitmap,
+                        num(&args, 1),
+                        num(&args, 2),
+                        some_num(&args, 3),
+                        some_num(&args, 4),
+                    )?,
+                    // (image, sx, sy, sw, sh, dx, dy, dw, dh)
+                    _ => commands.draw_image_part(
+                        &bitmap,
+                        Some(uf_layout::Rect {
+                            x: num(&args, 1),
+                            y: num(&args, 2),
+                            w: num(&args, 3),
+                            h: num(&args, 4),
+                        }),
+                        num(&args, 5),
+                        num(&args, 6),
+                        some_num(&args, 7),
+                        some_num(&args, 8),
+                    )?,
+                }
+                engine.repaint.set(true);
+                Ok(Value::Undefined)
+            })
+        }
         _ => return Ok(Value::Undefined),
     })
+}
+
+/// The number of `args[i]`, or `None` when it is missing or explicitly
+/// undefined (`drawImage`'s optional widths).
+fn some_num(args: &[Value], i: usize) -> Option<f32> {
+    match args.get(i) {
+        None | Some(Value::Undefined) => None,
+        Some(v) => Some(v.num() as f32),
+    }
+}
+
+/// The image a `drawImage()` is given: the pixels of the `<img>` element it
+/// names, as the store holds them. An element that is not an image, or one
+/// whose image is not in (not loaded, or nothing to show), draws nothing, as
+/// the spec returns; one that is not an element at all is the spec's
+/// TypeError. A canvas as the source is not taken yet — it draws nothing
+/// (the canvas's own pixels are not kept in a form this can read).
+fn image_arg(js: &JsRef, arg: Option<&Value>) -> Result<Option<Rc<CanvasBitmap>>, String> {
+    let Some(Value::DomNode(node)) = arg else {
+        return Err(
+            "TypeError: The provided value is not of type '(CanvasImageSource or ...)'."
+                .to_string(),
+        );
+    };
+    let tag = uf_dom::tag_name(node);
+    if tag != "img" {
+        return Ok(None);
+    }
+    let src = uf_dom::attr(node, "src").unwrap_or_default();
+    let src = src.trim();
+    if src.is_empty() {
+        return Ok(None);
+    }
+    // one bitmap per store key, however many draws and elements use it
+    if let Some(bitmap) = js.borrow().canvas.bitmap_of(src) {
+        return Ok((!bitmap.is_empty()).then_some(bitmap));
+    }
+    let engine = js.borrow();
+    let (dims, rgba) = {
+        let browser = engine.browser.borrow();
+        match browser.images.images.get(src) {
+            Some(image) if image.width > 0 && image.height > 0 => {
+                ((image.width, image.height), image.rgba.clone())
+            }
+            _ => return Ok(None),
+        }
+    };
+    let bitmap = Rc::new(CanvasBitmap {
+        width: dims.0,
+        height: dims.1,
+        rgba: Rc::new(rgba),
+    });
+    engine
+        .canvas
+        .bitmaps
+        .borrow_mut()
+        .insert(src.to_string(), Rc::clone(&bitmap));
+    Ok(Some(bitmap))
 }
 
 /// The text a drawing call is given, as a string.

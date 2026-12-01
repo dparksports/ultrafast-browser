@@ -13,9 +13,9 @@ mod grid;
 mod table;
 
 pub use canvas::{
-    arc_points, parse_font, CanvasCommands, CanvasFont, CanvasLineCap, CanvasLineJoin, CanvasOp,
-    CanvasState, CanvasTextAlign, CanvasTextBaseline, ClipRegion, Gradient, GradientKind, Matrix,
-    PaintStyle, Path, Subpath,
+    arc_points, parse_font, CanvasBitmap, CanvasCommands, CanvasFont, CanvasLineCap,
+    CanvasLineJoin, CanvasOp, CanvasState, CanvasTextAlign, CanvasTextBaseline, ClipRegion,
+    Gradient, GradientKind, Matrix, PaintStyle, Path, Subpath,
 };
 
 use std::cell::RefCell;
