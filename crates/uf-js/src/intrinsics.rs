@@ -161,7 +161,11 @@ impl Intrinsics {
         let mut error_protos: Vec<Object> = Vec::with_capacity(8);
         for i in 0..8 {
             // every other error prototype has `Error.prototype` above it
-            let proto = if i == 0 { object() } else { Some(Value::Object(error_protos[0].clone())) };
+            let proto = if i == 0 {
+                object()
+            } else {
+                Some(Value::Object(error_protos[0].clone()))
+            };
             error_protos.push(Obj::new_object(proto));
         }
         let global = Obj::new_object(object());
@@ -233,7 +237,13 @@ impl Intrinsics {
 }
 
 /// A built-in function object, remembered with the others.
-pub(crate) fn native_fn(intr: &mut Intrinsics, name: &str, len: u8, ctor: bool, f: NativeFn) -> Value {
+pub(crate) fn native_fn(
+    intr: &mut Intrinsics,
+    name: &str,
+    len: u8,
+    ctor: bool,
+    f: NativeFn,
+) -> Value {
     let proto = Value::Function(intr.function_proto.clone());
     intr.track(Value::Function(Function::new(FuncObj::native(
         name, len, ctor, f, proto,
@@ -242,14 +252,27 @@ pub(crate) fn native_fn(intr: &mut Intrinsics, name: &str, len: u8, ctor: bool, 
 
 /// Define a built-in on `target` (an object or a function object):
 /// writable, not enumerated, configurable.
-pub(crate) fn method(intr: &mut Intrinsics, target: &Value, name: &str, len: u8, f: NativeFn) -> Value {
+pub(crate) fn method(
+    intr: &mut Intrinsics,
+    target: &Value,
+    name: &str,
+    len: u8,
+    f: NativeFn,
+) -> Value {
     let v = native_fn(intr, name, len, false, f);
     crate::object::with_named_mut(target, |o| o.define_data(name, v.clone(), Attrs::HIDDEN));
     v
 }
 
 /// The same, under a well-known symbol.
-pub(crate) fn sym_fn(intr: &mut Intrinsics, target: &Value, wk: u8, name: &str, len: u8, f: NativeFn) -> Value {
+pub(crate) fn sym_fn(
+    intr: &mut Intrinsics,
+    target: &Value,
+    wk: u8,
+    name: &str,
+    len: u8,
+    f: NativeFn,
+) -> Value {
     let v = native_fn(intr, name, len, false, f);
     let sym = intr.wk(wk);
     crate::object::with_named_mut(target, |o| {
@@ -281,7 +304,8 @@ pub(crate) fn new_iterator(
     target: Value,
     keys: Vec<Value>,
 ) -> Value {
-    let o = Obj::new_object(Some(Value::Object(proto.clone())));    o.borrow_mut().set_internal(Internal::Iter(IterState {
+    let o = Obj::new_object(Some(Value::Object(proto.clone())));
+    o.borrow_mut().set_internal(Internal::Iter(IterState {
         kind,
         target,
         next: 0,
@@ -340,4 +364,3 @@ pub(crate) fn array_iterator_next(it: &mut Interp, this: &Value) -> Result<Value
     };
     iterator_result(it, value, false)
 }
-

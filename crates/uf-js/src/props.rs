@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 use std::rc::{Rc, Weak};
 
-use crate::interp::{strict_eq, Array, FuncInner, Function, Interp, MAX_ARRAY_GAP, Obj, Value};
+use crate::interp::{strict_eq, Array, FuncInner, Function, Interp, Obj, Value, MAX_ARRAY_GAP};
 use crate::object::{
     array_index, char_at, find_own, is_callable, is_object, same_value, with_named, with_named_mut,
     Accessor, Attrs, Desc, Internal, Key, PKey, Slot, WK_HAS_INSTANCE,
@@ -78,10 +78,7 @@ fn refuse(it: &mut Interp, throw: bool, msg: String) -> Result<bool, String> {
 /// The same, for a deletion.
 fn refuse_delete(it: &mut Interp, key: &Key<'_>, strict: bool) -> Result<bool, String> {
     if strict {
-        Err(it.type_error(format!(
-            "Cannot delete property {} of object",
-            key.show()
-        )))
+        Err(it.type_error(format!("Cannot delete property {} of object", key.show())))
     } else {
         Ok(false)
     }
@@ -150,10 +147,8 @@ impl Interp {
             }
             Value::Function(f) => self.function_slot(f, key),
             Value::Native(n) => Ok(match key {
-                Key::Str(k) if k == "name" => {
-                    Some(Slot::Data(Value::Str(n.name.clone()), Attrs::READONLY))
-                }
-                Key::Str(k) if k == "length" => Some(Slot::Data(Value::Num(0.0), Attrs::READONLY)),
+                Key::Str("name") => Some(Slot::Data(Value::Str(n.name.clone()), Attrs::READONLY)),
+                Key::Str("length") => Some(Slot::Data(Value::Num(0.0), Attrs::READONLY)),
                 _ => None,
             }),
             Value::Str(s) => {
@@ -222,11 +217,18 @@ impl Interp {
         Ok(v)
     }
 
-    /// `v.[[Prototype]]`.
+    /// `v.[[Prototype]]`. An array that was given no prototype of its own
+    /// has `Array.prototype`.
     pub(crate) fn proto_of(&self, v: &Value) -> Option<Value> {
         match v {
             Value::Object(o) => o.borrow().proto.clone(),
-            Value::Array(a) => a.borrow().obj.proto.clone(),
+            Value::Array(a) => Some(
+                a.borrow()
+                    .obj
+                    .proto
+                    .clone()
+                    .unwrap_or_else(|| Value::Object(self.intr.array_proto.clone())),
+            ),
             Value::Function(f) => f.borrow().obj.proto.clone(),
             Value::Native(_) | Value::Class(_) => {
                 Some(Value::Function(self.intr.function_proto.clone()))
@@ -248,7 +250,11 @@ impl Interp {
     pub(crate) fn get_key(&mut self, obj: &Value, key: Key<'_>) -> Result<Value, String> {
         match obj {
             Value::Undefined | Value::Null => {
-                let name = if matches!(obj, Value::Undefined) { "undefined" } else { "null" };
+                let name = if matches!(obj, Value::Undefined) {
+                    "undefined"
+                } else {
+                    "null"
+                };
                 Err(self.type_error(format!(
                     "Cannot read properties of {name} (reading {})",
                     key.show()
@@ -357,7 +363,11 @@ impl Interp {
         let strict = self.strict;
         match target {
             Value::Undefined | Value::Null => {
-                let name = if matches!(target, Value::Undefined) { "undefined" } else { "null" };
+                let name = if matches!(target, Value::Undefined) {
+                    "undefined"
+                } else {
+                    "null"
+                };
                 return Err(self.type_error(format!(
                     "Cannot set properties of {name} (setting {})",
                     key.show()
@@ -371,7 +381,10 @@ impl Interp {
                 };
                 return hook(self, target, &name, v);
             }
-            Value::Object(_) | Value::Array(_) | Value::Function(_) | Value::Native(_)
+            Value::Object(_)
+            | Value::Array(_)
+            | Value::Function(_)
+            | Value::Native(_)
             | Value::Class(_) => {}
             // a primitive: silently ignored, as sloppy mode does
             other => {
@@ -393,7 +406,10 @@ impl Interp {
                 Some(Slot::Data(_, attrs)) => {
                     if !attrs.writable {
                         return if strict {
-                            let msg = format!("Cannot assign to read only property {} of object", key.show());
+                            let msg = format!(
+                                "Cannot assign to read only property {} of object",
+                                key.show()
+                            );
                             Err(self.type_error(msg))
                         } else {
                             Ok(())
@@ -588,7 +604,11 @@ impl Interp {
         let strict = self.strict;
         match obj {
             Value::Undefined | Value::Null => {
-                let name = if matches!(obj, Value::Undefined) { "undefined" } else { "null" };
+                let name = if matches!(obj, Value::Undefined) {
+                    "undefined"
+                } else {
+                    "null"
+                };
                 return Err(self.type_error(format!("Cannot convert {name} to object")));
             }
             Value::DomNode(_) | Value::StyleProxy(_) => return Ok(true),
@@ -633,7 +653,8 @@ impl Interp {
                 };
             }
             Value::Str(_) => {
-                let fixed = key.is("length") || matches!(key, Key::Str(k) if array_index(k).is_some());
+                let fixed =
+                    key.is("length") || matches!(key, Key::Str(k) if array_index(k).is_some());
                 return if fixed {
                     refuse_delete(self, &key, strict)
                 } else {
@@ -697,17 +718,28 @@ impl Interp {
                     return refuse(
                         self,
                         throw,
-                        format!("Cannot define property {}, object is not extensible", key.show()),
+                        format!(
+                            "Cannot define property {}, object is not extensible",
+                            key.show()
+                        ),
                     );
                 }
             }
             let Some(new) = self.apply_desc(cur, desc)? else {
-                return refuse(self, throw, format!("Cannot redefine property: {}", key.show()));
+                return refuse(
+                    self,
+                    throw,
+                    format!("Cannot redefine property: {}", key.show()),
+                );
             };
             self.store_slot(obj, key, new);
             return Ok(true);
         }
-        refuse(self, throw, "Object.defineProperty called on non-object".to_string())
+        refuse(
+            self,
+            throw,
+            "Object.defineProperty called on non-object".to_string(),
+        )
     }
 
     /// DefineProperty on an array element.
@@ -964,7 +996,11 @@ impl Interp {
     /// `obj.[[OwnPropertyKeys]]`: the string keys, then the symbol keys.
     pub(crate) fn own_keys(&mut self, obj: &Value) -> Result<Vec<PKey>, String> {
         if matches!(obj, Value::Undefined | Value::Null) {
-            let name = if matches!(obj, Value::Undefined) { "undefined" } else { "null" };
+            let name = if matches!(obj, Value::Undefined) {
+                "undefined"
+            } else {
+                "null"
+            };
             return Err(self.type_error(format!("Cannot convert {name} to object")));
         }
         let mut keys: Vec<PKey> = self.own_strings(obj).into_iter().map(PKey::Str).collect();

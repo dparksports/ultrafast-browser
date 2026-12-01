@@ -4,13 +4,10 @@
 use std::rc::Rc;
 
 use crate::interp::{FuncInner, FuncObj, Function, Interp, Obj, Value};
-use crate::intrinsics::{
-    arg, array_iterator_next, iterator_result, iter_state, js_method, native_fn, set_iter_next,
-    sym_method, Intrinsics,
-};
+use crate::intrinsics::{arg, array_iterator_next, js_method, native_fn, sym_method, Intrinsics};
 use crate::object::{
-    is_object, Accessor, Attrs, Internal, Key, WK_HAS_INSTANCE, WK_ITERATOR, WK_TO_STRING_TAG,
-    MAX_CHAIN,
+    is_object, Accessor, Attrs, Internal, Key, MAX_CHAIN, WK_HAS_INSTANCE, WK_ITERATOR,
+    WK_TO_STRING_TAG,
 };
 use crate::props::same_object;
 
@@ -88,14 +85,20 @@ fn object_prototype(intr: &mut Intrinsics) {
         }
         Ok(Value::Bool(false))
     });
-    js_method!(intr, &target, "propertyIsEnumerable", 1, |it, this, args| {
-        it.coercible(&this)?;
-        let key = it.to_property_key(&arg(&args, 0))?;
-        let enumerable = it
-            .own_slot(&this, key.as_key())?
-            .is_some_and(|s| s.attrs().enumerable);
-        Ok(Value::Bool(enumerable))
-    });
+    js_method!(
+        intr,
+        &target,
+        "propertyIsEnumerable",
+        1,
+        |it, this, args| {
+            it.coercible(&this)?;
+            let key = it.to_property_key(&arg(&args, 0))?;
+            let enumerable = it
+                .own_slot(&this, key.as_key())?
+                .is_some_and(|s| s.attrs().enumerable);
+            Ok(Value::Bool(enumerable))
+        }
+    );
     js_method!(intr, &target, "toString", 0, |it, this, _args| {
         let tag = match &this {
             Value::Undefined => "Undefined".to_string(),
@@ -116,26 +119,42 @@ fn object_prototype(intr: &mut Intrinsics) {
         let s = it.get_member(&this, "toString")?;
         it.call_value(&s, Vec::new(), Some(this))
     });
-    js_method!(intr, &target, "valueOf", 0, |it, this, _args| it.to_object(&this));
+    js_method!(intr, &target, "valueOf", 0, |it, this, _args| it
+        .to_object(&this));
     // `__proto__`: the prototype, readable and replaceable
-    let get = native_fn(intr, "get __proto__", 0, false, Rc::new(|it, _args| {
-        let this = it.take_this();
-        Ok(it.proto_of(&this).unwrap_or(Value::Null))
-    }));
-    let set = native_fn(intr, "set __proto__", 1, false, Rc::new(|it, args| {
-        let this = it.take_this();
-        let v = arg(&args, 0);
-        let proto = match &v {
-            Value::Null => None,
-            v if is_object(v) => Some(v.clone()),
-            _ => return Ok(Value::Undefined),
-        };
-        it.set_proto(&this, proto)?;
-        Ok(Value::Undefined)
-    }));
+    let get = native_fn(
+        intr,
+        "get __proto__",
+        0,
+        false,
+        Rc::new(|it, _args| {
+            let this = it.take_this();
+            Ok(it.proto_of(&this).unwrap_or(Value::Null))
+        }),
+    );
+    let set = native_fn(
+        intr,
+        "set __proto__",
+        1,
+        false,
+        Rc::new(|it, args| {
+            let this = it.take_this();
+            let v = arg(&args, 0);
+            let proto = match &v {
+                Value::Null => None,
+                v if is_object(v) => Some(v.clone()),
+                _ => return Ok(Value::Undefined),
+            };
+            it.set_proto(&this, proto)?;
+            Ok(Value::Undefined)
+        }),
+    );
     proto.borrow_mut().define_accessor(
         "__proto__",
-        Accessor { get: Some(get), set: Some(set) },
+        Accessor {
+            get: Some(get),
+            set: Some(set),
+        },
         Attrs::HIDDEN_ACCESSOR,
     );
 }
@@ -157,9 +176,9 @@ pub(crate) fn function_to_string(it: &mut Interp, f: &Value) -> Result<Value, St
             }
         }
         _ => {
-            return Err(it.type_error(
-                "Function.prototype.toString requires that 'this' be a Function",
-            ))
+            return Err(
+                it.type_error("Function.prototype.toString requires that 'this' be a Function")
+            )
         }
     };
     Ok(Value::Str(text))
@@ -228,32 +247,34 @@ fn function_prototype(intr: &mut Intrinsics) {
     js_method!(intr, &target, "toString", 0, |it, this, _args| {
         function_to_string(it, &this)
     });
-    let has = sym_method!(intr, &target, WK_HAS_INSTANCE, "[Symbol.hasInstance]", 1, |it, this, args| {
-        Ok(Value::Bool(it.ordinary_has_instance(&arg(&args, 0), &this)?))
-    });
+    let has = sym_method!(
+        intr,
+        &target,
+        WK_HAS_INSTANCE,
+        "[Symbol.hasInstance]",
+        1,
+        |it, this, args| {
+            Ok(Value::Bool(
+                it.ordinary_has_instance(&arg(&args, 0), &this)?,
+            ))
+        }
+    );
     intr.has_instance = has;
 }
 
 fn iterators(intr: &mut Intrinsics) {
+    // the string iterator is installed with `String.prototype`, in
+    // `builtins_string`, which owns its `next`
     let array = Value::Object(intr.array_iter_proto.clone());
-    js_method!(intr, &array, "next", 0, |it, this, _args| array_iterator_next(it, &this));
-    sym_method!(intr, &array, WK_ITERATOR, "[Symbol.iterator]", 0, |_it, this, _args| Ok(this));
-    let string = Value::Object(intr.string_iter_proto.clone());
-    js_method!(intr, &string, "next", 0, |it, this, _args| string_iterator_next(it, &this));
-    sym_method!(intr, &string, WK_ITERATOR, "[Symbol.iterator]", 0, |_it, this, _args| Ok(this));
-}
-
-/// `next` of an iterator over a string: one code point at a time.
-fn string_iterator_next(it: &mut Interp, this: &Value) -> Result<Value, String> {
-    let Some((_, target, next, _)) = iter_state(this) else {
-        return Err(it.type_error("next called on a non-iterator"));
-    };
-    let Value::Str(s) = &target else {
-        return Err(it.type_error("next called on a non-iterator"));
-    };
-    set_iter_next(this, next + 1);
-    match s.chars().nth(next) {
-        Some(c) => iterator_result(it, Value::Str(c.to_string()), false),
-        None => iterator_result(it, Value::Undefined, true),
-    }
+    js_method!(intr, &array, "next", 0, |it, this, _args| {
+        array_iterator_next(it, &this)
+    });
+    sym_method!(
+        intr,
+        &array,
+        WK_ITERATOR,
+        "[Symbol.iterator]",
+        0,
+        |_it, this, _args| Ok(this)
+    );
 }

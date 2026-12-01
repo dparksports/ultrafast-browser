@@ -23,10 +23,11 @@ use std::ops::Deref;
 use std::rc::{Rc, Weak};
 
 use crate::intrinsics::Intrinsics;
-use crate::object::{
-    is_callable, Accessor, Attrs, Desc, ErrKind, Extra, Hint, Internal, PKey, Symbol, WK_ITERATOR,
-};
 use crate::number::{fmt_num, string_to_number};
+use crate::object::{
+    is_callable, is_object, Accessor, Attrs, Desc, ErrKind, Extra, Hint, Internal, PKey, Symbol,
+    WK_ITERATOR,
+};
 use crate::parser::{
     Arg, ArrayElem, AssignOp, ChainStep, ClassDef, ClassMember, Expr, FnKind, ForInit, ForTarget,
     FuncDef, OptChain, Param, PatElem, Pattern, Prop, PropDef, PropKey, Stmt, VarKind,
@@ -387,17 +388,7 @@ impl Arr {
     pub(crate) fn push(&mut self, v: Value) {
         let i = self.items.len();
         self.grow_to(i + 1);
-        self.items[i] = v;
-    }
-
-    /// The last element, removed: `Undefined` when there is none.
-    pub(crate) fn pop(&mut self) -> Value {
-        if self.len == 0 {
-            return Value::Undefined;
-        }
-        let v = self.get(self.len - 1).clone();
-        self.truncate(self.len - 1);
-        v
+        self.set(i, v);
     }
 
     /// Set `length`. What lies past it is dropped; what a longer length
@@ -417,38 +408,6 @@ impl Arr {
     pub(crate) fn remove_element(&mut self, i: usize) {
         self.items[i] = Value::Undefined;
         self.set_hole(i, true);
-    }
-
-    fn hole_flags(&self) -> Vec<bool> {
-        (0..self.items.len()).map(|i| self.is_hole(i)).collect()
-    }
-
-    fn remark(&mut self, holes: &[bool]) {
-        self.holes.clear();
-        for (i, hole) in holes.iter().enumerate() {
-            if *hole {
-                self.set_hole(i, true);
-            }
-        }
-    }
-
-    /// Remove the element `i`, moving the later ones down.
-    pub(crate) fn remove_at(&mut self, i: usize) -> Value {
-        let mut holes = self.hole_flags();
-        let v = self.items.remove(i);
-        holes.remove(i);
-        self.remark(&holes);
-        self.len = self.len.saturating_sub(1);
-        v
-    }
-
-    /// Make room at `i` by moving the later elements up: a hole goes there.
-    pub(crate) fn insert_hole(&mut self, i: usize) {
-        let mut holes = self.hole_flags();
-        self.items.insert(i, Value::Undefined);
-        holes.insert(i, true);
-        self.remark(&holes);
-        self.len += 1;
     }
 }
 
@@ -830,9 +789,11 @@ impl Value {
             Value::Bool(_) => "boolean",
             Value::Undefined => "undefined",
             Value::Symbol(_) => "symbol",
-            Value::Null | Value::Object(_) | Value::Array(_) | Value::DomNode(_) | Value::StyleProxy(_) => {
-                "object"
-            }
+            Value::Null
+            | Value::Object(_)
+            | Value::Array(_)
+            | Value::DomNode(_)
+            | Value::StyleProxy(_) => "object",
             Value::Function(_) | Value::Native(_) | Value::Class(_) => "function",
         }
     }
@@ -1483,7 +1444,8 @@ impl Interp {
                 // a derived constructor's `this` does not exist before `super()`
                 let this = env.lookup("this").unwrap_or(Value::Undefined);
                 if same_object(&this, &self.uninit_this) {
-                    let msg = "Must call super constructor in derived class before accessing 'this'";
+                    let msg =
+                        "Must call super constructor in derived class before accessing 'this'";
                     return Err(self.error(ErrKind::Reference, msg));
                 }
                 Ok(this)
@@ -1884,7 +1846,13 @@ impl Interp {
         }
     }
 
-    fn write_place(&mut self, place: &Place, target: &Expr, v: Value, env: &Rc<Env>) -> Result<(), String> {
+    fn write_place(
+        &mut self,
+        place: &Place,
+        target: &Expr,
+        v: Value,
+        env: &Rc<Env>,
+    ) -> Result<(), String> {
         match place {
             Place::Member(obj, key) => self.set_key(obj, key.as_key(), v),
             Place::Super(key) => {
@@ -1919,7 +1887,10 @@ impl Interp {
                 // `f = function () {}` and `o.m = class {}` name what they define
                 let name = match target {
                     Expr::Ident(name) => Some(name.clone()),
-                    Expr::Member { prop: Prop::Ident(name), .. } => Some(name.clone()),
+                    Expr::Member {
+                        prop: Prop::Ident(name),
+                        ..
+                    } => Some(name.clone()),
                     _ => None,
                 };
                 if let Some(name) = name {
@@ -2065,7 +2036,9 @@ impl Interp {
                     if matches!(key, PropKey::Name(n) if n == "__proto__") {
                         match &v {
                             Value::Null => obj.borrow_mut().proto = None,
-                            v if crate::object::is_object(v) => self.set_proto(&home, Some(v.clone()))?,
+                            v if crate::object::is_object(v) => {
+                                self.set_proto(&home, Some(v.clone()))?
+                            }
                             _ => {}
                         }
                         continue;
@@ -2094,7 +2067,13 @@ impl Interp {
                     let g = self.new_function(def.clone(), env, Some(name), Some(home.clone()));
                     match accessors.iter_mut().find(|(have, _)| pkey_eq(have, &k)) {
                         Some((_, acc)) => acc.get = Some(g),
-                        None => accessors.push((k, Accessor { get: Some(g), set: None })),
+                        None => accessors.push((
+                            k,
+                            Accessor {
+                                get: Some(g),
+                                set: None,
+                            },
+                        )),
                     }
                 }
                 PropDef::Set { key, def } => {
@@ -2103,7 +2082,13 @@ impl Interp {
                     let s = self.new_function(def.clone(), env, Some(name), Some(home.clone()));
                     match accessors.iter_mut().find(|(have, _)| pkey_eq(have, &k)) {
                         Some((_, acc)) => acc.set = Some(s),
-                        None => accessors.push((k, Accessor { get: None, set: Some(s) })),
+                        None => accessors.push((
+                            k,
+                            Accessor {
+                                get: None,
+                                set: Some(s),
+                            },
+                        )),
                     }
                 }
                 PropDef::Spread(e) => {
@@ -2126,7 +2111,11 @@ impl Interp {
     }
 
     /// An array literal; an elided element is a hole.
-    fn array_literal(&mut self, items: &[Option<ArrayElem>], env: &Rc<Env>) -> Result<Value, String> {
+    fn array_literal(
+        &mut self,
+        items: &[Option<ArrayElem>],
+        env: &Rc<Env>,
+    ) -> Result<Value, String> {
         let mut vals = Vec::with_capacity(items.len());
         let mut holes = Vec::new();
         for item in items {
@@ -2154,7 +2143,12 @@ impl Interp {
 
     /// Copy the own enumerable properties of `src` to `dst` (an object's
     /// spread and rest), except those in `skip`.
-    fn copy_own(&mut self, src: &Value, dst: &Value, skip: &[PKey]) -> Result<(), String> {
+    pub(crate) fn copy_own(
+        &mut self,
+        src: &Value,
+        dst: &Value,
+        skip: &[PKey],
+    ) -> Result<(), String> {
         // of null and undefined there is nothing to copy
         if matches!(src, Value::Undefined | Value::Null) {
             return Ok(());
@@ -2263,7 +2257,11 @@ impl Interp {
                 if let Some((target, bound_args)) = bound {
                     let mut all = bound_args;
                     all.append(&mut args);
-                    let own = if same_object(&new_target, f) { f.clone() } else { new_target };
+                    let own = if same_object(&new_target, f) {
+                        f.clone()
+                    } else {
+                        new_target
+                    };
                     return self.construct_with(&target, all, own);
                 }
                 if !fw.borrow().ctor {
@@ -2326,7 +2324,7 @@ impl Interp {
                 let saved = std::mem::replace(&mut self.constructing, new_target);
                 let out = call(self, args);
                 self.constructing = saved;
-                return out;
+                out
             }
             FuncInner::Bound {
                 target,
@@ -2335,7 +2333,7 @@ impl Interp {
             } => {
                 let mut all = bound_args;
                 all.extend(args);
-                return self.call_value(&target, all, Some(bound_this));
+                self.call_value(&target, all, Some(bound_this))
             }
             FuncInner::Code(cl) => {
                 // a generator's body runs only as it is iterated
@@ -2356,7 +2354,8 @@ impl Interp {
                 let out = if let Some(class) = class {
                     let named = name.or_else(|| cl.def.name.clone()).unwrap_or_default();
                     if matches!(new_target, Value::Undefined) {
-                        let msg = format!("Class constructor {named} cannot be invoked without 'new'");
+                        let msg =
+                            format!("Class constructor {named} cannot be invoked without 'new'");
                         Err(self.type_error(msg))
                     } else {
                         self.run_class_constructor(&cl, &class, f, &env, args, new_target)
@@ -2386,7 +2385,7 @@ impl Interp {
                     )
                 };
                 self.frames.pop();
-                return out;
+                out
             }
         }
     }
@@ -2394,12 +2393,18 @@ impl Interp {
     /// An object to construct into: `new.target.prototype` is its prototype.
     fn make_instance(&mut self, new_target: &Value, fallback: Value) -> Result<Value, String> {
         let proto = self.get_key(new_target, crate::object::Key::Str("prototype"))?;
-        let proto = if crate::object::is_object(&proto) { proto } else { fallback };
+        let proto = if crate::object::is_object(&proto) {
+            proto
+        } else {
+            fallback
+        };
         Ok(Value::Object(Obj::new_object(Some(proto))))
     }
 
     /// The body of a function, or of a plain constructor: `this` is `fresh`
-    /// when there is one, and `new.target` is `new_target`.
+    /// when there is one, and `new.target` is `new_target`. (The arguments
+    /// are the JS calling convention.)
+    #[allow(clippy::too_many_arguments)]
     fn run_plain_function(
         &mut self,
         cl: &Closure,
@@ -2421,14 +2426,17 @@ impl Interp {
             (None, t) => t,
         };
         let strict = cl.def.strict;
-        let out =
-            self.in_strict(strict, |it| it.run_body(cl, env, home, args, this, new_target, callee));
+        let out = self.in_strict(strict, |it| {
+            it.run_body(cl, env, home, args, this, new_target, callee)
+        });
         let (v, flow) = out?;
         Ok(match (&v, flow, fresh) {
             // a constructor returning an object yields the object it built
             (v, Flow::Return, Some(_)) if crate::object::is_object(v) => v.clone(),
             (_, _, Some(f)) => f,
-            _ => v,
+            // a body that does not `return` yields undefined
+            (_, Flow::Return, None) => v,
+            (_, _, None) => Value::Undefined,
         })
     }
 
@@ -2438,7 +2446,12 @@ impl Interp {
             if p.rest {
                 // the remaining arguments, as an array
                 let rest: Vec<Value> = args.iter().skip(i).cloned().collect();
-                self.bind(&p.pattern, Value::Array(Array::new(rest)), VarKind::Var, env)?;
+                self.bind(
+                    &p.pattern,
+                    Value::Array(Array::new(rest)),
+                    VarKind::Var,
+                    env,
+                )?;
                 break;
             }
             // a missing argument, or an undefined one, takes the default value
@@ -2458,6 +2471,7 @@ impl Interp {
 
     /// Bind parameters, `this`, `new.target`, `super`'s home and
     /// `arguments`, then run the body.
+    #[allow(clippy::too_many_arguments)]
     fn run_body(
         &mut self,
         cl: &Closure,
@@ -2523,7 +2537,9 @@ impl Interp {
         args: Vec<Value>,
         new_target: Value,
     ) -> Result<Value, String> {
-        let out = self.in_strict(true, |it| it.class_body(cl, class, f, env, args, new_target));
+        let out = self.in_strict(true, |it| {
+            it.class_body(cl, class, f, env, args, new_target)
+        });
         let (v, flow) = out?;
         let this = env.lookup("this").unwrap_or(Value::Undefined);
         if same_object(&this, &self.uninit_this) {
@@ -2607,7 +2623,12 @@ impl Interp {
     }
 
     /// Initialize the instance fields of a class on `this`, in order.
-    fn init_fields(&mut self, class: &Rc<ClassInfo>, this: &Value, scope: &Rc<Env>) -> Result<(), String> {
+    fn init_fields(
+        &mut self,
+        class: &Rc<ClassInfo>,
+        this: &Value,
+        scope: &Rc<Env>,
+    ) -> Result<(), String> {
         let fields: Vec<FieldInit> = class.fields.borrow().iter().cloned().collect();
         for field in &fields {
             let v = match &field.init {
@@ -2620,9 +2641,9 @@ impl Interp {
                     PKey::Sym(s) => s.to_symbol_string(),
                     PKey::Str(s) => s.clone(),
                 };
-                return Err(self.type_error(format!(
-                    "Cannot initialize {name} twice on the same object"
-                )));
+                return Err(
+                    self.type_error(format!("Cannot initialize {name} twice on the same object"))
+                );
             }
             self.define_prop(this, field.key.as_key(), &Desc::data(v, Attrs::DATA), true)?;
         }
@@ -2631,7 +2652,13 @@ impl Interp {
 
     /// Evaluate a field initializer or run code with the class as `this`:
     /// `this` and `super`'s home are given, and the code is strict.
-    fn eval_field(&mut self, e: &Expr, this: &Value, home: &Option<Value>, scope: &Rc<Env>) -> Result<Value, String> {
+    fn eval_field(
+        &mut self,
+        e: &Expr,
+        this: &Value,
+        home: &Option<Value>,
+        scope: &Rc<Env>,
+    ) -> Result<Value, String> {
         let fenv = Env::new_function(Some(scope.clone()));
         fenv.declare("this", this.clone());
         fenv.declare("new.target", Value::Undefined);
@@ -2674,7 +2701,11 @@ impl Interp {
             }
         }
         let ctor_def = match def.members.iter().find_map(|m| match m {
-            ClassMember::Method { key: PropKey::Name(n), def: f, is_static: false } if n == "constructor" => Some(f.clone()),
+            ClassMember::Method {
+                key: PropKey::Name(n),
+                def: f,
+                is_static: false,
+            } if n == "constructor" => Some(f.clone()),
             _ => None,
         }) {
             Some(f) => f,
@@ -2713,36 +2744,70 @@ impl Interp {
         let mut accessors: Vec<(bool, PKey, Accessor)> = Vec::new();
         for m in &def.members {
             match m {
-                ClassMember::Method { key, def: f, is_static } => {
+                ClassMember::Method {
+                    key,
+                    def: f,
+                    is_static,
+                } => {
                     // a computed key is evaluated as the class is defined
                     let k = self.eval_key(key, &scope)?;
                     let target = if *is_static { &class } else { &proto };
                     let func = self.new_function(f.clone(), &scope, None, Some(target.clone()));
-                    let attrs = if k.as_str().is_some() { Attrs::HIDDEN } else { Attrs::DATA };
+                    let attrs = if k.as_str().is_some() {
+                        Attrs::HIDDEN
+                    } else {
+                        Attrs::DATA
+                    };
                     self.define_prop(target, k.as_key(), &Desc::data(func, attrs), true)?;
                 }
-                ClassMember::Get { key, def: f, is_static } => {
+                ClassMember::Get {
+                    key,
+                    def: f,
+                    is_static,
+                } => {
                     let k = self.eval_key(key, &scope)?;
-                    let home = if *is_static { class.clone() } else { proto.clone() };
+                    let home = if *is_static {
+                        class.clone()
+                    } else {
+                        proto.clone()
+                    };
                     let name = format!("get {}", Self::key_display(&k));
                     let func = self.new_function(f.clone(), &scope, Some(name), Some(home));
                     upsert_accessor(&mut accessors, *is_static, k, Some(func), None);
                 }
-                ClassMember::Set { key, def: f, is_static } => {
+                ClassMember::Set {
+                    key,
+                    def: f,
+                    is_static,
+                } => {
                     let k = self.eval_key(key, &scope)?;
-                    let home = if *is_static { class.clone() } else { proto.clone() };
+                    let home = if *is_static {
+                        class.clone()
+                    } else {
+                        proto.clone()
+                    };
                     let name = format!("set {}", Self::key_display(&k));
                     let func = self.new_function(f.clone(), &scope, Some(name), Some(home));
                     upsert_accessor(&mut accessors, *is_static, k, None, Some(func));
                 }
-                ClassMember::Field { key, init, is_static } => {
+                ClassMember::Field {
+                    key,
+                    init,
+                    is_static,
+                } => {
                     let k = self.eval_key(key, &scope)?;
                     if *is_static {
-                        let v = match init { Some(e) => self.eval_field(e, &class, &Some(class.clone()), &scope)?, None => Value::Undefined };
+                        let v = match init {
+                            Some(e) => self.eval_field(e, &class, &Some(class.clone()), &scope)?,
+                            None => Value::Undefined,
+                        };
                         self.define_prop(&class, k.as_key(), &Desc::data(v, Attrs::DATA), true)?;
                     } else {
                         let info = ctor.borrow().class.clone().unwrap();
-                        info.fields.borrow_mut().push(FieldInit { key: k, init: init.clone() });
+                        info.fields.borrow_mut().push(FieldInit {
+                            key: k,
+                            init: init.clone(),
+                        });
                     }
                 }
                 ClassMember::StaticBlock(stmts) => {
@@ -2870,7 +2935,12 @@ impl Interp {
                             left.push(v);
                         }
                     }
-                    self.destructure(&rest.target, Value::Array(Array::new(left)), env, &mut *bind)?;
+                    self.destructure(
+                        &rest.target,
+                        Value::Array(Array::new(left)),
+                        env,
+                        &mut *bind,
+                    )?;
                 }
                 Ok(())
             }
@@ -2952,10 +3022,13 @@ impl Interp {
                 Err(format!("{} is not iterable", self.describe(v)))
             }
             _ => {
-                if let Some(m) = self.sym_method(v, WK_ITERATOR)? {
-                    return Ok(Items::Iterator {
-                        obj: self.iterator_from(&m, v)?,
-                    });
+                // only an object can have a Symbol.iterator
+                if is_object(v) {
+                    if let Some(m) = self.sym_method(v, WK_ITERATOR)? {
+                        return Ok(Items::Iterator {
+                            obj: self.iterator_from(&m, v)?,
+                        });
+                    }
                 }
                 Err(format!("{} is not iterable", self.describe(v)))
             }
@@ -3090,7 +3163,9 @@ fn stmt_use(s: &Stmt) -> bool {
         Stmt::If { c, t, e } => {
             expr_use(c) || stmt_use(t) || e.as_ref().is_some_and(|s| stmt_use(s))
         }
-        Stmt::While { c, body, .. } | Stmt::DoWhile { c, body, .. } => expr_use(c) || stmt_use(body),
+        Stmt::While { c, body, .. } | Stmt::DoWhile { c, body, .. } => {
+            expr_use(c) || stmt_use(body)
+        }
         Stmt::Switch { disc, cases } => {
             expr_use(disc)
                 || cases
@@ -3110,10 +3185,7 @@ fn stmt_use(s: &Stmt) -> bool {
                 || stmt_use(body)
         }
         Stmt::ForIn {
-            target,
-            obj,
-            body,
-            ..
+            target, obj, body, ..
         }
         | Stmt::ForOf {
             target,
@@ -3166,9 +3238,7 @@ fn pattern_use(p: &Pattern) -> bool {
         Pattern::Ident(_) => false,
         Pattern::Member { obj, prop } => expr_use(obj) || prop_use(prop),
         Pattern::Object { props, rest } => {
-            props
-                .iter()
-                .any(|(k, e)| propkey_use(k) || elem_use(e))
+            props.iter().any(|(k, e)| propkey_use(k) || elem_use(e))
                 || rest.as_ref().is_some_and(|r| elem_use(r))
         }
         Pattern::Array { elems, rest } => {
@@ -3208,10 +3278,9 @@ fn class_use(c: &ClassDef) -> bool {
 }
 
 fn args_use(args: &[Arg]) -> bool {
-    args.iter()
-        .any(|a| match a {
-            Arg::Expr(e) | Arg::Spread(e) => expr_use(e),
-        })
+    args.iter().any(|a| match a {
+        Arg::Expr(e) | Arg::Spread(e) => expr_use(e),
+    })
 }
 
 fn expr_use(e: &Expr) -> bool {
@@ -3251,9 +3320,7 @@ fn expr_use(e: &Expr) -> bool {
         }),
         Expr::Class(c) => class_use(c),
         // another function has an `arguments` of its own; an arrow reads this function's
-        Expr::Func(f) => {
-            f.kind == FnKind::Arrow && (params_use(&f.params) || stmts_use(&f.body))
-        }
+        Expr::Func(f) => f.kind == FnKind::Arrow && (params_use(&f.params) || stmts_use(&f.body)),
         Expr::Yield { arg, .. } => arg.as_ref().is_some_and(|a| expr_use(a)),
         _ => false,
     }
@@ -3302,17 +3369,6 @@ pub(crate) fn js_pow(a: f64, b: f64) -> f64 {
     a.powf(b)
 }
 
-/// A host-style native function: no properties of its own beyond its name.
-pub(crate) fn native<F>(name: &str, f: F) -> Value
-where
-    F: Fn(&mut Interp, Vec<Value>) -> Result<Value, String> + 'static,
-{
-    Value::Native(Rc::new(NativeVal {
-        name: name.to_string(),
-        f: Rc::new(f),
-    }))
-}
-
 /// The items of an iterable, one at a time.
 pub(crate) enum Items {
     /// An array's elements, each read as it is reached.
@@ -3331,7 +3387,7 @@ pub(crate) enum Items {
 }
 
 /// An array being iterated, and how far it has got.
-struct Elements {
+pub(crate) struct Elements {
     arr: Array,
     next: usize,
 }
@@ -3389,4 +3445,3 @@ pub struct ClassVal {
     pub statics: Vec<(String, FuncDef)>,
     pub env: Rc<Env>,
 }
-

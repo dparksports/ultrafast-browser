@@ -104,7 +104,10 @@ fn constructor(intr: &mut Intrinsics) {
         for v in &args {
             // a code unit: a lone surrogate has no character to be
             let unit = it.to_uint32(v)? & 0xffff;
-            it.push_str(&mut out, &char::from_u32(unit).unwrap_or('\u{FFFD}').to_string())?;
+            it.push_str(
+                &mut out,
+                &char::from_u32(unit).unwrap_or('\u{FFFD}').to_string(),
+            )?;
         }
         Ok(Value::Str(out))
     });
@@ -225,7 +228,11 @@ fn escape(s: &str) -> String {
         } else {
             // a surrogate pair, as UTF-16 would have written it
             let v = cp - 0x10000;
-            out.push_str(&format!("%u{:04X}%u{:04X}", 0xd800 + (v >> 10), 0xdc00 + (v & 0x3ff)));
+            out.push_str(&format!(
+                "%u{:04X}%u{:04X}",
+                0xd800 + (v >> 10),
+                0xdc00 + (v & 0x3ff)
+            ));
         }
     }
     out
@@ -238,7 +245,13 @@ fn unescape(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         let long = b[i] == b'%' && b.get(i + 1) == Some(&b'u');
-        let (width, take) = if long { (2, 4) } else if b[i] == b'%' { (1, 2) } else { (0, 0) };
+        let (width, take) = if long {
+            (2, 4)
+        } else if b[i] == b'%' {
+            (1, 2)
+        } else {
+            (0, 0)
+        };
         let hex: Option<u32> = if width == 0 {
             None
         } else {
@@ -263,9 +276,16 @@ fn unescape(s: &str) -> String {
     out
 }
 
+/// One URI function: its name, its length, and what it does.
+type UriFn = (
+    &'static str,
+    u8,
+    fn(&mut Interp, Vec<Value>) -> Result<Value, String>,
+);
+
 /// The URI functions and Annex B's `escape`/`unescape`.
 fn uri_functions(intr: &mut Intrinsics) {
-    let pairs: [(&'static str, u8, fn(&mut Interp, Vec<Value>) -> Result<Value, String>); 6] = [
+    let pairs: [UriFn; 6] = [
         ("encodeURIComponent", 1, |it, args| {
             let s = it.arg_str(&args, 0)?;
             Ok(Value::Str(encode_uri(&s, "")))
@@ -386,7 +406,11 @@ fn replacement_text(
         let matched = Value::Str(s[from..to].to_string());
         let index = Value::Num(cp_count(s, from) as f64);
         let whole = Value::Str(s.to_string());
-        let out = it.call_value(replacement, vec![matched, index, whole], Some(Value::Undefined))?;
+        let out = it.call_value(
+            replacement,
+            vec![matched, index, whole],
+            Some(Value::Undefined),
+        )?;
         return it.to_string(&out);
     }
     let template = it.to_string(replacement)?;
@@ -483,12 +507,16 @@ fn prototype(intr: &mut Intrinsics) {
     js_method!(intr, &target, "charAt", 1, |it, this, args| {
         let s = this_string(it, &this, "charAt")?;
         let i = it.to_integer(&arg(&args, 0))?;
-        Ok(Value::Str(cp_at(&s, i).map_or_else(String::new, |c| c.to_string())))
+        Ok(Value::Str(
+            cp_at(&s, i).map_or_else(String::new, |c| c.to_string()),
+        ))
     });
     js_method!(intr, &target, "charCodeAt", 1, |it, this, args| {
         let s = this_string(it, &this, "charCodeAt")?;
         let i = it.to_integer(&arg(&args, 0))?;
-        Ok(Value::Num(cp_at(&s, i).map_or(f64::NAN, |c| f64::from(c as u32))))
+        Ok(Value::Num(
+            cp_at(&s, i).map_or(f64::NAN, |c| f64::from(c as u32)),
+        ))
     });
     js_method!(intr, &target, "codePointAt", 1, |it, this, args| {
         let s = this_string(it, &this, "codePointAt")?;
@@ -498,8 +526,7 @@ fn prototype(intr: &mut Intrinsics) {
     js_method!(intr, &target, "at", 1, |it, this, args| {
         let s = this_string(it, &this, "at")?;
         let i = relative_index(it.to_integer(&arg(&args, 0))?, s.chars().count() as f64);
-        Ok(s
-            .chars()
+        Ok(s.chars()
             .nth(i)
             .map_or(Value::Undefined, |c| Value::Str(c.to_string())))
     });
@@ -526,7 +553,9 @@ fn prototype(intr: &mut Intrinsics) {
         let search = it.to_string(&arg(&args, 0))?;
         let len = s.chars().count();
         let end = pos_in(it, &arg(&args, 1), len)?;
-        let at = (0..=end).rev().find(|&i| s[cp_offset(&s, i)..].starts_with(&search));
+        let at = (0..=end)
+            .rev()
+            .find(|&i| s[cp_offset(&s, i)..].starts_with(&search));
         Ok(Value::Num(match at {
             Some(i) => i as f64,
             None => -1.0,
@@ -554,7 +583,9 @@ fn prototype(intr: &mut Intrinsics) {
         };
         let want = search.chars().count();
         let start = end.saturating_sub(want);
-        Ok(Value::Bool(start + want == end && s[cp_offset(&s, start)..cp_offset(&s, end)] == search))
+        Ok(Value::Bool(
+            start + want == end && s[cp_offset(&s, start)..cp_offset(&s, end)] == search,
+        ))
     });
     js_method!(intr, &target, "slice", 2, |it, this, args| {
         let s = this_string(it, &this, "slice")?;
@@ -573,7 +604,11 @@ fn prototype(intr: &mut Intrinsics) {
         let s = this_string(it, &this, "substr")?;
         let len = s.chars().count() as f64;
         let start = it.to_integer(&arg(&args, 0))?;
-        let start = if start < 0.0 { (start + len).max(0.0) } else { start };
+        let start = if start < 0.0 {
+            (start + len).max(0.0)
+        } else {
+            start
+        };
         let count = match args.get(1) {
             None | Some(Value::Undefined) => f64::INFINITY,
             Some(v) => it.to_integer(v)?,
@@ -606,7 +641,12 @@ fn prototype(intr: &mut Intrinsics) {
         let s = this_string(it, &this, "trim")?;
         Ok(Value::Str(s.trim().to_string()))
     });
-    for (name, how) in [("trimStart", 0), ("trimLeft", 0), ("trimEnd", 1), ("trimRight", 1)] {
+    for (name, how) in [
+        ("trimStart", 0),
+        ("trimLeft", 0),
+        ("trimEnd", 1),
+        ("trimRight", 1),
+    ] {
         proto_method!(intr, &target, name, 0, |it, this, _args| {
             let s = this_string(it, &this, name)?;
             Ok(Value::Str(match how {
@@ -640,9 +680,6 @@ fn prototype(intr: &mut Intrinsics) {
             if wanted <= len {
                 return Ok(Value::Str(s));
             }
-            if wanted > it.max_string_len() {
-                return Err(it.error(crate::object::ErrKind::Range, "Invalid string length"));
-            }
             let fill = match args.get(1) {
                 None | Some(Value::Undefined) => " ".to_string(),
                 Some(v) => it.to_string(v)?,
@@ -650,12 +687,28 @@ fn prototype(intr: &mut Intrinsics) {
             if fill.is_empty() {
                 return Ok(Value::Str(s));
             }
-            let pad: String = fill.chars().cycle().take(wanted - len).collect();
-            Ok(Value::Str(if at_end {
-                format!("{s}{pad}")
-            } else {
-                format!("{pad}{s}")
-            }))
+            // the string is built under the length limit, so that a
+            // multi-byte fill cannot slip past it
+            let need = wanted - len;
+            let mut out = String::new();
+            if at_end {
+                it.push_str(&mut out, &s)?;
+            }
+            let mut buf = [0u8; 4];
+            let mut count = 0usize;
+            'pad: loop {
+                for c in fill.chars() {
+                    if count == need {
+                        break 'pad;
+                    }
+                    it.push_str(&mut out, c.encode_utf8(&mut buf))?;
+                    count += 1;
+                }
+            }
+            if !at_end {
+                it.push_str(&mut out, &s)?;
+            }
+            Ok(Value::Str(out))
         });
     }
     js_method!(intr, &target, "localeCompare", 1, |it, this, args| {
@@ -704,13 +757,18 @@ fn prototype(intr: &mut Intrinsics) {
             Some(v) => it.to_uint32(v)?,
         };
         let separator = match args.first() {
-            None | Some(Value::Undefined) => return Ok(Value::Array(crate::interp::Array::new(vec![Value::Str(s)]))),
+            None | Some(Value::Undefined) => {
+                return Ok(Value::Array(crate::interp::Array::new(vec![Value::Str(s)])))
+            }
             Some(v) => it.to_string(v)?,
         };
         let parts: Vec<Value> = if limit == 0 {
             Vec::new()
         } else if separator.is_empty() {
-            s.chars().take(limit as usize).map(|c| Value::Str(c.to_string())).collect()
+            s.chars()
+                .take(limit as usize)
+                .map(|c| Value::Str(c.to_string()))
+                .collect()
         } else {
             s.split(&separator)
                 .take(limit as usize)
@@ -751,13 +809,27 @@ fn prototype(intr: &mut Intrinsics) {
             Ok(Value::Str(format!("<{tag}>{s}</{tag}>")))
         });
     }
-    sym_method!(intr, &target, WK_ITERATOR, "[Symbol.iterator]", 0, |it, this, _args| {
-        let s = this_string(it, &this, "[Symbol.iterator]")?;
-        let proto = it.intr.string_iter_proto.clone();
-        Ok(new_iterator(&proto, IterKind::String, Value::Str(s), Vec::new()))
-    });
+    sym_method!(
+        intr,
+        &target,
+        WK_ITERATOR,
+        "[Symbol.iterator]",
+        0,
+        |it, this, _args| {
+            let s = this_string(it, &this, "[Symbol.iterator]")?;
+            let proto = it.intr.string_iter_proto.clone();
+            Ok(new_iterator(
+                &proto,
+                IterKind::String,
+                Value::Str(s),
+                Vec::new(),
+            ))
+        }
+    );
     let iter = Value::Object(intr.string_iter_proto.clone());
-    js_method!(intr, &iter, "next", 0, |it, this, _args| string_iterator_next(it, &this));
+    js_method!(intr, &iter, "next", 0, |it, this, _args| {
+        string_iterator_next(it, &this)
+    });
 }
 
 pub(crate) fn install(intr: &mut Intrinsics) {

@@ -60,7 +60,11 @@ fn error_with(it: &Interp, kind: ErrKind, message: Option<String>, proto: Value)
 
 /// The error object for an error in flight (`Interp::error`). It runs no
 /// script, so it cannot fail.
-pub(crate) fn make_error(it: &Interp, kind: ErrKind, message: Option<String>) -> Result<Value, String> {
+pub(crate) fn make_error(
+    it: &Interp,
+    kind: ErrKind,
+    message: Option<String>,
+) -> Result<Value, String> {
     let proto = Value::Object(it.intr.error_protos[kind.index()].clone());
     Ok(error_with(it, kind, message, proto))
 }
@@ -108,9 +112,17 @@ pub(crate) fn install(intr: &mut Intrinsics) {
             js_method!(intr, &target, "toString", 0, |it, this, _args| {
                 let is_string = |v: &Value| matches!(v, Value::Str(_));
                 let name = it.get_member(&this, "name")?;
-                let name = if is_string(&name) { it.to_string(&name)? } else { "Error".to_string() };
+                let name = if is_string(&name) {
+                    it.to_string(&name)?
+                } else {
+                    "Error".to_string()
+                };
                 let message = it.get_member(&this, "message")?;
-                let message = if is_string(&message) { it.to_string(&message)? } else { String::new() };
+                let message = if is_string(&message) {
+                    it.to_string(&message)?
+                } else {
+                    String::new()
+                };
                 Ok(Value::Str(match (name.is_empty(), message.is_empty()) {
                     (true, true) => String::new(),
                     (false, true) => name,
@@ -118,18 +130,34 @@ pub(crate) fn install(intr: &mut Intrinsics) {
                     (false, false) => format!("{name}: {message}"),
                 }))
             });
-            proto.borrow_mut().define_data("name", Value::Str("Error".into()), Attrs::HIDDEN);
-            proto.borrow_mut().define_data("message", Value::Str(String::new()), Attrs::HIDDEN);
+            proto
+                .borrow_mut()
+                .define_data("name", Value::Str("Error".into()), Attrs::HIDDEN);
+            proto
+                .borrow_mut()
+                .define_data("message", Value::Str(String::new()), Attrs::HIDDEN);
         } else {
-            proto.borrow_mut().define_data("name", Value::Str(kind.name().into()), Attrs::HIDDEN);
+            proto
+                .borrow_mut()
+                .define_data("name", Value::Str(kind.name().into()), Attrs::HIDDEN);
         }
         // callable without `new`, like every error constructor
-        let ctor = native_fn(intr, kind.name(), if kind == ErrKind::Aggregate { 2 } else { 1 }, true, {
-            Rc::new(move |it, args| construct_error(it, kind, args))
-        });
-        proto.borrow_mut().define_data("constructor", ctor.clone(), Attrs::HIDDEN);
+        let ctor = native_fn(
+            intr,
+            kind.name(),
+            if kind == ErrKind::Aggregate { 2 } else { 1 },
+            true,
+            Rc::new(move |it, args| construct_error(it, kind, args)),
+        );
+        proto
+            .borrow_mut()
+            .define_data("constructor", ctor.clone(), Attrs::HIDDEN);
         if let Value::Function(f) = &ctor {
-            f.borrow_mut().obj.define_data("prototype", Value::Object(proto.clone()), Attrs::LOCKED);
+            f.borrow_mut().obj.define_data(
+                "prototype",
+                Value::Object(proto.clone()),
+                Attrs::LOCKED,
+            );
         }
         intr.global(kind.name(), ctor);
     }

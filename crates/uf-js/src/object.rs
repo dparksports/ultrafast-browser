@@ -52,18 +52,11 @@ impl SymbolVal {
 }
 
 pub(crate) const WK_ITERATOR: u8 = 1;
-pub(crate) const WK_ASYNC_ITERATOR: u8 = 2;
+// the indices of the other well-known symbols live in `WELL_KNOWN` below
 pub(crate) const WK_HAS_INSTANCE: u8 = 3;
 pub(crate) const WK_TO_STRING_TAG: u8 = 4;
 pub(crate) const WK_TO_PRIMITIVE: u8 = 5;
-pub(crate) const WK_SPECIES: u8 = 6;
 pub(crate) const WK_IS_CONCAT_SPREADABLE: u8 = 7;
-pub(crate) const WK_UNSCOPABLES: u8 = 8;
-pub(crate) const WK_MATCH: u8 = 9;
-pub(crate) const WK_REPLACE: u8 = 10;
-pub(crate) const WK_SEARCH: u8 = 11;
-pub(crate) const WK_SPLIT: u8 = 12;
-pub(crate) const WK_MATCH_ALL: u8 = 13;
 
 /// The descriptions of the well-known symbols, by their `WK_*` number.
 pub(crate) const WELL_KNOWN: [&str; 14] = [
@@ -252,13 +245,12 @@ impl Slot {
             Slot::Data(_, a) | Slot::Accessor(_, a) => *a,
         }
     }
-
-    fn is_data(&self) -> bool {
-        matches!(self, Slot::Data(..))
-    }
 }
 
 /// What an object is besides its properties: the state a built-in keeps.
+/// The Map, Set, WeakMap, WeakSet and Date slots are kept ready for those
+/// modules, which are installed in a later step of this change.
+#[allow(dead_code)]
 pub(crate) enum Internal {
     /// `globalThis`: its properties are the global variables.
     Global,
@@ -289,6 +281,9 @@ pub(crate) struct IterState {
     pub keys: Vec<Value>,
 }
 
+/// Which entries an iterator yields. The Map and Set kinds are kept ready
+/// for those modules, which are installed in a later step of this change.
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IterKind {
     ArrayKey,
@@ -302,7 +297,10 @@ pub(crate) enum IterKind {
     Set,
 }
 
-/// How a map or set matches keys: primitives by value, the rest by identity.
+/// How a map or set matches keys: primitives by value, the rest by
+/// identity. Used by the Map and Set modules, which are installed in a
+/// later step of this change.
+#[allow(dead_code)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum MapKey {
     Num(u64),
@@ -314,6 +312,7 @@ pub(crate) enum MapKey {
 }
 
 impl MapKey {
+    #[allow(dead_code)]
     pub(crate) fn of(v: &Value) -> MapKey {
         match v {
             // SameValueZero: NaN equals NaN, and -0 equals +0
@@ -328,7 +327,9 @@ impl MapKey {
     }
 }
 
-/// The identity a value has as a key: `None` for a primitive.
+/// The identity a value has as a key: `None` for a primitive. Used by the
+/// Map and Set modules, which are installed in a later step of this change.
+#[allow(dead_code)]
 pub(crate) fn value_addr(v: &Value) -> Option<usize> {
     match v {
         Value::Object(o) => Some(Rc::as_ptr(o.deref()) as usize),
@@ -345,7 +346,9 @@ pub(crate) fn value_addr(v: &Value) -> Option<usize> {
 use std::ops::Deref;
 
 /// An insertion-ordered map with delete: the entries in order, each still
-/// present or deleted, and where each key's entry is.
+/// present or deleted, and where each key's entry is. The storage of a
+/// `Map` or a `Set`, which are installed in a later step of this change.
+#[allow(dead_code)]
 #[derive(Default)]
 pub(crate) struct OrderedMap {
     pub entries: Vec<Option<(Value, Value)>>,
@@ -353,6 +356,7 @@ pub(crate) struct OrderedMap {
     live: usize,
 }
 
+#[allow(dead_code)]
 impl OrderedMap {
     pub(crate) fn len(&self) -> usize {
         self.live
@@ -416,7 +420,10 @@ impl OrderedMap {
     }
 }
 
-/// A weak reference a weak collection holds to its key.
+/// A weak reference a weak collection holds to its key. Used by the
+/// WeakMap and WeakSet modules, which are installed in a later step of
+/// this change.
+#[allow(dead_code)]
 pub(crate) enum WeakKey {
     Obj(Weak<RefCell<Obj>>),
     Arr(Weak<RefCell<Arr>>),
@@ -424,6 +431,7 @@ pub(crate) enum WeakKey {
     Nat(Weak<NativeVal>),
 }
 
+#[allow(dead_code)]
 impl WeakKey {
     /// The weak reference to `v`, with the address it is keyed by.
     pub(crate) fn new(v: &Value) -> Option<(usize, WeakKey)> {
@@ -449,11 +457,15 @@ impl WeakKey {
 
 /// What a `WeakMap` or `WeakSet` holds, by the address of each key. An
 /// entry whose key is gone is stale: it is dropped when it is next met.
+/// Used by the WeakMap and WeakSet modules, which are installed in a later
+/// step of this change.
+#[allow(dead_code)]
 #[derive(Default)]
 pub(crate) struct WeakTable {
     table: HashMap<usize, (WeakKey, Value)>,
 }
 
+#[allow(dead_code)]
 impl WeakTable {
     pub(crate) fn get(&mut self, addr: usize) -> Option<&Value> {
         if self.table.get(&addr).is_some_and(|(w, _)| !w.alive()) {
@@ -607,7 +619,8 @@ pub(crate) fn find_own(o: &Obj, key: Key<'_>) -> Option<Slot> {
             extra
                 .accessors
                 .get(k)
-                .map(|a| Slot::Accessor(a.clone(), attrs))        }
+                .map(|a| Slot::Accessor(a.clone(), attrs))
+        }
         Key::Sym(s) => o.find_sym(s),
     }
 }
@@ -692,21 +705,34 @@ impl Obj {
     /// Create or replace `k` as a data property with the attributes `a`.
     pub(crate) fn define_data(&mut self, k: &str, v: Value, a: Attrs) {
         if self.props.insert(k.to_string(), v).is_none() {
-            let fresh = self.extra.as_ref().is_none_or(|x| !x.accessors.contains_key(k));
+            let fresh = self
+                .extra
+                .as_ref()
+                .is_none_or(|x| !x.accessors.contains_key(k));
             if fresh {
                 self.order.push(k.to_string());
             }
         }
-        if let Some(x) = &mut self.extra {
+        if a == Attrs::DATA {
+            // the attributes need no record
+            if let Some(x) = &mut self.extra {
+                x.accessors.remove(k);
+                x.attrs.remove(k);
+            }
+        } else {
+            let x = self.extras_mut();
             x.accessors.remove(k);
-            set_attrs(&mut x.attrs, k, a);
+            x.attrs.insert(k.to_string(), a);
         }
     }
 
     /// Create or replace `k` as an accessor property with the attributes `a`.
     pub(crate) fn define_accessor(&mut self, k: &str, acc: Accessor, a: Attrs) {
         if self.props.remove(k).is_none()
-            && self.extra.as_ref().is_none_or(|x| !x.accessors.contains_key(k))
+            && self
+                .extra
+                .as_ref()
+                .is_none_or(|x| !x.accessors.contains_key(k))
         {
             self.order.push(k.to_string());
         }
@@ -790,6 +816,9 @@ pub(crate) enum Hint {
     Default,
 }
 
+// The `to_*` conversions take `&mut self`: a conversion may run script
+// (an object's `valueOf`), which needs the whole interpreter.
+#[allow(clippy::wrong_self_convention)]
 impl Interp {
     /// An error object of the given kind, now in flight as a thrown value;
     /// the string returned is what the error travels as.
@@ -918,9 +947,7 @@ impl Interp {
             Value::Undefined => Ok("undefined".to_string()),
             Value::Null => Ok("null".to_string()),
             Value::Symbol(_) => Err(self.type_error("Cannot convert a Symbol value to a string")),
-            Value::DomNode(_) | Value::StyleProxy(_) => {
-                v.str_value_limited(self.max_string_len())
-            }
+            Value::DomNode(_) | Value::StyleProxy(_) => v.str_value_limited(self.max_string_len()),
             other => match self.to_primitive(other, Hint::String)? {
                 Value::Symbol(_) => {
                     Err(self.type_error("Cannot convert a Symbol value to a string"))
@@ -940,7 +967,10 @@ impl Interp {
 
     /// The string form of `v` for concatenation: the string itself when it
     /// is one, so that joining strings copies each of them only once.
-    pub(crate) fn text_of<'a>(&mut self, v: &'a Value) -> Result<std::borrow::Cow<'a, str>, String> {
+    pub(crate) fn text_of<'a>(
+        &mut self,
+        v: &'a Value,
+    ) -> Result<std::borrow::Cow<'a, str>, String> {
         match v {
             Value::Str(s) => Ok(std::borrow::Cow::Borrowed(s)),
             other => self.to_string(other).map(std::borrow::Cow::Owned),
@@ -970,7 +1000,11 @@ impl Interp {
             Value::Undefined | Value::Null => {
                 return Err(self.type_error(format!(
                     "Cannot convert {} to object",
-                    if matches!(v, Value::Undefined) { "undefined" } else { "null" }
+                    if matches!(v, Value::Undefined) {
+                        "undefined"
+                    } else {
+                        "null"
+                    }
                 )));
             }
             Value::Str(_) => self.intr.string_proto.clone(),
@@ -1035,7 +1069,11 @@ impl Interp {
     /// `requireObjectCoercible`: `undefined` and `null` have no properties.
     pub(crate) fn coercible(&mut self, v: &Value) -> Result<(), String> {
         if matches!(v, Value::Undefined | Value::Null) {
-            let name = if matches!(v, Value::Undefined) { "undefined" } else { "null" };
+            let name = if matches!(v, Value::Undefined) {
+                "undefined"
+            } else {
+                "null"
+            };
             return Err(self.type_error(format!("Cannot convert {name} to object")));
         }
         Ok(())
@@ -1048,25 +1086,6 @@ impl Interp {
             Some(v) => self.to_integer(v)?,
         };
         Ok(relative_index(n, len))
-    }
-
-    /// The name of a function or class as `fn.name` gives it.
-    pub(crate) fn function_name(&self, v: &Value) -> String {
-        match v {
-            Value::Function(f) => f.borrow().name(),
-            Value::Native(n) => n.name.clone(),
-            Value::Class(c) => c.name.clone(),
-            _ => String::new(),
-        }
-    }
-
-    /// `fn.length`, for a function; `None` for anything else.
-    pub(crate) fn function_length(&self, v: &Value) -> Option<f64> {
-        match v {
-            Value::Function(f) => Some(f.borrow().length() as f64),
-            Value::Native(_) | Value::Class(_) => Some(0.0),
-            _ => None,
-        }
     }
 }
 

@@ -465,9 +465,7 @@ pub(crate) fn string_to_number(s: &str) -> f64 {
         return f64::NAN;
     }
     // validated above, so this reads neither "inf" nor "nan"
-    body.parse::<f64>()
-        .map(|v| sign * v)
-        .unwrap_or(f64::NAN)
+    body.parse::<f64>().map(|v| sign * v).unwrap_or(f64::NAN)
 }
 
 /// Whether `s` is a decimal literal: digits, one dot at most, an exponent.
@@ -631,4 +629,3 @@ pub(crate) fn parse_float(s: &str) -> f64 {
         .map(|v| sign * v)
         .unwrap_or(f64::NAN)
 }
-

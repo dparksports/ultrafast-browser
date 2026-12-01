@@ -10,9 +10,7 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 
 use crate::interp::{Array, Interp, Value};
-use crate::intrinsics::{
-    arg, js_fn, js_method, native_fn, new_iterator, sym_method, Intrinsics,
-};
+use crate::intrinsics::{arg, js_fn, js_method, native_fn, new_iterator, sym_method, Intrinsics};
 use crate::object::{
     is_callable, is_object, relative_index, same_value_zero, Attrs, Desc, IterKind, Key,
     WK_IS_CONCAT_SPREADABLE, WK_ITERATOR,
@@ -22,7 +20,9 @@ use crate::props::{is_constructor, same_object, MAX_DENSE};
 /// The largest `length` an array can have.
 const MAX_LENGTH: f64 = 4294967295.0;
 
-/// How deep `join` follows nested arrays before it refuses.
+/// How deep `join` follows nested arrays before it writes nothing: the
+/// nesting limit of string conversion. Without one, an array that
+/// contains itself never ran out of levels.
 const MAX_JOIN_DEPTH: usize = 64;
 
 // ---------------------------------------------------------------- helpers
@@ -117,25 +117,24 @@ pub(crate) fn this_arg(args: &[Value]) -> Option<Value> {
 
 /// The string `join` writes for an element: an array that still uses the
 /// built-in `join` is written here, anything else is what it says it is.
-fn element_text(it: &mut Interp, v: &Value, sep: &str, depth: usize) -> Result<String, String> {
+/// A nested array joins its own elements with commas, whatever separator
+/// the array it is in was given.
+fn element_text(it: &mut Interp, v: &Value, depth: usize) -> Result<String, String> {
     if let Value::Array(_) = v {
         let joined = it.get_key(v, Key::Str("join"))?;
         if same_object(&joined, &it.intr.array_join) {
-            return join(it, v, sep, depth + 1);
+            return join(it, v, ",", depth + 1);
         }
     }
     it.to_string(v)
 }
 
 /// `join` of an array-like. Nested arrays that still use the built-in
-/// `join` are written in Rust, down to `MAX_JOIN_DEPTH`: deeper, or a
-/// cycle, is an error rather than an overflow.
+/// `join` are written in Rust, nested no deeper than `MAX_JOIN_DEPTH`:
+/// deeper, or a cycle, writes nothing, as string conversion does.
 fn join(it: &mut Interp, o: &Value, sep: &str, depth: usize) -> Result<String, String> {
-    if depth > MAX_JOIN_DEPTH {
-        return Err(it.error(
-            crate::object::ErrKind::Range,
-            "maximum call depth exceeded",
-        ));
+    if depth >= MAX_JOIN_DEPTH {
+        return Ok(String::new());
     }
     let len = get_len(it, o)?;
     let mut out = String::new();
@@ -146,7 +145,7 @@ fn join(it: &mut Interp, o: &Value, sep: &str, depth: usize) -> Result<String, S
         // a hole, undefined and null all write nothing
         if let Some(v) = element(it, o, i)? {
             if !matches!(v, Value::Undefined | Value::Null) {
-                let text = element_text(it, &v, sep, depth)?;
+                let text = element_text(it, &v, depth)?;
                 it.push_str(&mut out, &text)?;
             }
         }
@@ -186,14 +185,22 @@ fn collect_into(it: &mut Interp, this: &Value, len: usize) -> Result<(Value, boo
     let subclassed = is_constructor(this) && !same_object(this, &it.intr.array_ctor);
     if subclassed {
         let a = this.clone();
-        Ok((it.construct_with(this, vec![Value::Num(len as f64)], a)?, true))
+        Ok((
+            it.construct_with(this, vec![Value::Num(len as f64)], a)?,
+            true,
+        ))
     } else {
         Ok((Value::Array(Array::default()), false))
     }
 }
 
 /// Put the collected values on the result of `collect_into`.
-fn collect_put(it: &mut Interp, a: &Value, defined: bool, values: Vec<Value>) -> Result<Value, String> {
+fn collect_put(
+    it: &mut Interp,
+    a: &Value,
+    defined: bool,
+    values: Vec<Value>,
+) -> Result<Value, String> {
     if !defined {
         return Ok(Value::Array(Array::new(values)));
     }
@@ -215,7 +222,9 @@ fn constructor(intr: &mut Intrinsics) {
     crate::object::with_named_mut(&ctor, |o| {
         o.define_data("prototype", proto.clone(), Attrs::LOCKED);
     });
-    js_fn!(intr, &ctor, "isArray", 1, |_it, args| Ok(Value::Bool(matches!(arg(&args, 0), Value::Array(_)))));
+    js_fn!(intr, &ctor, "isArray", 1, |_it, args| Ok(Value::Bool(
+        matches!(arg(&args, 0), Value::Array(_))
+    )));
     js_fn!(intr, &ctor, "of", 0, |it, args| {
         let this = it.take_this();
         let (a, defined) = collect_into(it, &this, args.len())?;
@@ -335,7 +344,11 @@ fn mutators(intr: &mut Intrinsics, target: &Value) {
         let o = receiver(it, &this)?;
         let len = get_len(it, &o)?;
         let start = it.rel_index(args.first(), len)?;
-        let items = if args.len() > 2 { args[2..].to_vec() } else { Vec::new() };
+        let items = if args.len() > 2 {
+            args[2..].to_vec()
+        } else {
+            Vec::new()
+        };
         let remove_count = match args.get(1) {
             None => 0.0,
             Some(Value::Undefined) => len - start as f64,
@@ -455,7 +468,13 @@ fn slice_of(it: &mut Interp, o: &Value, start: usize, end: usize) -> Result<Valu
 
 /// `splice` at `start`: `count` elements go, `items` come in their place.
 /// The removed elements are the first of what comes back.
-fn splice_at(it: &mut Interp, o: &Value, start: usize, count: usize, items: &[Value]) -> Result<(Value, usize), String> {
+fn splice_at(
+    it: &mut Interp,
+    o: &Value,
+    start: usize,
+    count: usize,
+    items: &[Value],
+) -> Result<(Value, usize), String> {
     let len = get_len(it, o)? as usize;
     let mut removed = Vec::new();
     for k in 0..count {
@@ -466,29 +485,29 @@ fn splice_at(it: &mut Interp, o: &Value, start: usize, count: usize, items: &[Va
     if items_len < count {
         for k in start + count..len {
             it.burn()?;
-            match element(it, &o, k)? {
-                Some(v) => it.set_element(&o, k - count + items_len, v)?,
+            match element(it, o, k)? {
+                Some(v) => it.set_element(o, k - count + items_len, v)?,
                 None => {
-                    remove(it, &o, k - count + items_len)?;
+                    remove(it, o, k - count + items_len)?;
                 }
             }
         }
         for k in (len - count + items_len..len).rev() {
-            remove(it, &o, k)?;
+            remove(it, o, k)?;
         }
     } else if items_len > count {
         for k in (start + count..len).rev() {
             it.burn()?;
-            match element(it, &o, k)? {
-                Some(v) => it.set_element(&o, k - count + items_len, v)?,
+            match element(it, o, k)? {
+                Some(v) => it.set_element(o, k - count + items_len, v)?,
                 None => {
-                    remove(it, &o, k - count + items_len)?;
+                    remove(it, o, k - count + items_len)?;
                 }
             }
         }
     }
     for (j, v) in items.iter().enumerate() {
-        it.set_element(&o, start + j, v.clone())?;
+        it.set_element(o, start + j, v.clone())?;
     }
     let new_len = len - count + items_len;
     set_len(it, o, new_len as f64)?;
@@ -614,15 +633,26 @@ fn array_from_pairs(len: usize, present: Vec<(usize, Value)>) -> Value {
 }
 
 /// `reduce` and `reduceRight`: the elements folded into one value.
-fn reduce_body(it: &mut Interp, this: Value, args: Vec<Value>, right: bool) -> Result<Value, String> {
+fn reduce_body(
+    it: &mut Interp,
+    this: Value,
+    args: Vec<Value>,
+    right: bool,
+) -> Result<Value, String> {
     let o = receiver(it, &this)?;
     let len = get_len(it, &o)? as usize;
     let (cb, mut acc) = (arg(&args, 0), args.get(1).cloned());
     let range = 0..scan_len(&o, len);
-    let indexes: Vec<usize> = if right { range.rev().collect() } else { range.collect() };
+    let indexes: Vec<usize> = if right {
+        range.rev().collect()
+    } else {
+        range.collect()
+    };
     for k in indexes {
         it.burn()?;
-        let Some(v) = element(it, &o, k)? else { continue };
+        let Some(v) = element(it, &o, k)? else {
+            continue;
+        };
         acc = Some(match acc {
             // with no initial value, the first element is it
             None => v,
@@ -637,12 +667,22 @@ fn reduce_body(it: &mut Interp, this: Value, args: Vec<Value>, right: bool) -> R
 
 /// `find`, `findIndex` and their `...Last` forms: the first element the
 /// predicate accepts, or its index.
-fn find_body(it: &mut Interp, this: Value, args: Vec<Value>, last: bool, index: bool) -> Result<Value, String> {
+fn find_body(
+    it: &mut Interp,
+    this: Value,
+    args: Vec<Value>,
+    last: bool,
+    index: bool,
+) -> Result<Value, String> {
     let o = receiver(it, &this)?;
     let len = get_len(it, &o)? as usize;
     let (cb, this_arg) = (arg(&args, 0), this_arg(&args));
     let range = 0..scan_len(&o, len);
-    let indexes: Vec<usize> = if last { range.rev().collect() } else { range.collect() };
+    let indexes: Vec<usize> = if last {
+        range.rev().collect()
+    } else {
+        range.collect()
+    };
     for k in indexes {
         it.burn()?;
         // a hole is not skipped: the predicate sees `undefined` for it
@@ -652,12 +692,21 @@ fn find_body(it: &mut Interp, this: Value, args: Vec<Value>, last: bool, index: 
             return Ok(if index { k } else { v });
         }
     }
-    Ok(if index { Value::Num(-1.0) } else { Value::Undefined })
+    Ok(if index {
+        Value::Num(-1.0)
+    } else {
+        Value::Undefined
+    })
 }
 
 /// `FlattenIntoArray`: the elements of `src`, one level for an array in it
 /// while `depth` lasts, appended to `out`.
-fn flatten_into(it: &mut Interp, src: &Value, depth: f64, out: &mut Vec<Value>) -> Result<(), String> {
+fn flatten_into(
+    it: &mut Interp,
+    src: &Value,
+    depth: f64,
+    out: &mut Vec<Value>,
+) -> Result<(), String> {
     // a level of nesting is a level of recursion, whatever made it
     it.enter()?;
     let r = flatten_level(it, src, depth, out);
@@ -665,7 +714,12 @@ fn flatten_into(it: &mut Interp, src: &Value, depth: f64, out: &mut Vec<Value>) 
     r
 }
 
-fn flatten_level(it: &mut Interp, src: &Value, depth: f64, out: &mut Vec<Value>) -> Result<(), String> {
+fn flatten_level(
+    it: &mut Interp,
+    src: &Value,
+    depth: f64,
+    out: &mut Vec<Value>,
+) -> Result<(), String> {
     let len = get_len(it, src)? as usize;
     for k in 0..scan_len(src, len) {
         it.burn()?;
@@ -808,14 +862,21 @@ fn iteration(intr: &mut Intrinsics, target: &Value) {
             it.burn()?;
             // a hole is not skipped: the callback sees `undefined` for it
             let v = element(it, &o, k)?.unwrap_or(Value::Undefined);
-            let hit = call_cb(it, &cb, &this_arg, vec![v.clone(), Value::Num(k as f64), o.clone()])?;
+            let hit = call_cb(
+                it,
+                &cb,
+                &this_arg,
+                vec![v.clone(), Value::Num(k as f64), o.clone()],
+            )?;
             if hit.truthy() {
                 kept.push(v);
             }
         }
         Ok(Value::Array(Array::new(kept)))
     });
-    js_method!(intr, target, "reduce", 1, |it, this, args| reduce_body(it, this, args, false));
+    js_method!(intr, target, "reduce", 1, |it, this, args| reduce_body(
+        it, this, args, false
+    ));
     js_method!(intr, target, "reduceRight", 1, |it, this, args| {
         reduce_body(it, this, args, true)
     });
@@ -849,7 +910,9 @@ fn iteration(intr: &mut Intrinsics, target: &Value) {
         }
         Ok(Value::Bool(true))
     });
-    js_method!(intr, target, "find", 1, |it, this, args| find_body(it, this, args, false, false));
+    js_method!(intr, target, "find", 1, |it, this, args| find_body(
+        it, this, args, false, false
+    ));
     js_method!(intr, target, "findIndex", 1, |it, this, args| {
         find_body(it, this, args, false, true)
     });
@@ -887,7 +950,9 @@ fn iteration(intr: &mut Intrinsics, target: &Value) {
         }
         Ok(Value::Array(Array::new(out)))
     });
-    js_method!(intr, target, "sort", 1, |it, this, args| sort_body(it, this, args));
+    js_method!(intr, target, "sort", 1, |it, this, args| sort_body(
+        it, this, args
+    ));
     intr.array_join = js_method!(intr, target, "join", 1, |it, this, args| {
         let o = receiver(it, &this)?;
         let sep = match args.first() {
@@ -923,9 +988,15 @@ fn iterators(intr: &mut Intrinsics, target: &Value) {
         Ok(new_iterator(&proto, IterKind::ArrayEntry, o, Vec::new()))
     });
     let proto = intr.array_iter_proto.clone();
-    sym_method!(intr, target, WK_ITERATOR, "[Symbol.iterator]", 0, |it, this, _args| {
-        let o = receiver(it, &this)?;
-        Ok(new_iterator(&proto, IterKind::ArrayValue, o, Vec::new()))
-    });
+    sym_method!(
+        intr,
+        target,
+        WK_ITERATOR,
+        "[Symbol.iterator]",
+        0,
+        |it, this, _args| {
+            let o = receiver(it, &this)?;
+            Ok(new_iterator(&proto, IterKind::ArrayValue, o, Vec::new()))
+        }
+    );
 }
-
