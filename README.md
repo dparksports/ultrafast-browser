@@ -162,3 +162,9 @@ scrollbar and without `scroll` events on the element. A form control shows
 what its markup says: typing into it changes
 nothing. This is an engine, not
 a Chrome replacement — the "reading web", not the app web.
+
+---
+
+Copyright © 2026 Dan Park.
+Released under the [Apache License 2.0](LICENSE).
+Made with ❤️ in California.
