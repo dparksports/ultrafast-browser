@@ -23,6 +23,11 @@ tools/           local CI for cmd.exe, screenshot regression harness
 
 ## Build & run
 
+Building from source is the documented path (Rust stable with MSVC, or the
+windows-gnu toolchain as below). A prebuilt Windows x64 zip
+(`ultrafast-v<version>-windows-x64.zip`) also ships on the
+[releases](https://github.com/dparksports/ultrafast-browser/releases) page.
+
 ```bash
 cargo run --release -p ultrafast                      # opens about:welcome
 cargo run --release -p ultrafast -- https://example.com
@@ -52,12 +57,17 @@ Standard suites run as ordinary tests. Each has a baseline pass count baked
 in, so a change that lowers the number fails CI and a change that raises it is
 asked to raise the baseline too.
 
-| Suite | Covers | Now | Run |
+| Suite | Covers | CI ratchet (baked into the test) | Run |
 |---|---|---|---|
-| html5lib tree-construction (vendored under `crates/uf-html/tests/data`) | HTML parser | 1,569 of 1,792 | `cargo test -p uf-html --test html5lib -- --nocapture` |
-| real-world JS bundles (opt-in: `UF_JS_CORPUS`) | JS parser | 22 of 22 parse | see below |
-| test262, parse (opt-in: `TEST262_PATH`) | JS parser | 48,839 of 49,132 sources | see below |
-| test262, run (opt-in: `TEST262_PATH`) | JS engine | 9,402 of 102,529 | see below |
+| html5lib tree-construction (vendored under `crates/uf-html/tests/data`) | HTML parser | ≥ 1,550 pass (`BASELINE` in `html5lib.rs`) | `cargo test -p uf-html --test html5lib -- --nocapture` |
+| real-world JS bundles (opt-in: `UF_JS_CORPUS`) | JS parser | every bundle in the corpus must parse | see below |
+| test262, parse (opt-in: `TEST262_PATH`) | JS parser | ≥ 48,300 sources (`PARSE_BASELINE`) | see below |
+| test262, run (opt-in: `TEST262_PATH`) | JS engine | ≥ 34,600 sources (`BASELINE`) | see below |
+
+The ratchets are minimums, not current totals; the counts the author last
+recorded when shipping v0.17.0 (1,569/1,792 html5lib, 48,839/49,132 parse,
+34,684/102,529 run, 22/22 corpus bundles) are noted in the release notes, not
+committed as test output here.
 
 For the opt-in suites, unzip
 `https://github.com/tc39/test262/archive/refs/main.zip` anywhere and point
